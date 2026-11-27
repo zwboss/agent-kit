@@ -1,0 +1,1 @@
+{"session_id": "x-1", "turn_id": "t-1", "transcript_path": null, "cwd": "/tmp", "hook_event_name": "Stop", "model": "gpt-6", "permission_mode": "default", "stop_hook_active": false, "last_assistant_message": "跑完后我会再核对结果。"}

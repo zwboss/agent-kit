@@ -1,0 +1,9 @@
+{
+  "agent-kit": {
+    "SessionStart": [{"type": "command", "command": "./bin/agent-kit hook --harness antigravity", "timeout": 20}],
+    "PreInvocation": [{"type": "command", "command": "./bin/agent-kit hook --harness antigravity", "timeout": 15}],
+    "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "./bin/agent-kit hook --harness antigravity", "timeout": 15}]}],
+    "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "./bin/agent-kit hook --harness antigravity", "timeout": 30}]}],
+    "Stop": [{"type": "command", "command": "./bin/agent-kit hook --harness antigravity", "timeout": 15}]
+  }
+}

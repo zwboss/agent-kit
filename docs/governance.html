@@ -1,0 +1,160 @@
+<!doctype html><meta charset="utf-8">
+<style>html,body{margin:0;background:#f7f8fa}svg{display:block;font-family:"PingFang SC","Helvetica Neue",sans-serif}</style>
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1250" viewBox="0 0 1400 1250">
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#3a4658"/></marker>
+</defs>
+<rect width="1400" height="1250" fill="#f7f8fa"/>
+<text x="40" y="46" font-size="26" font-weight="600" fill="#17202e">治理会话怎么治理：一个收件箱，六类收件，每件结束都要留下东西（1、2 档）</text>
+<text x="40" y="74" font-size="15" fill="#5b6778">核心在事件发生时自动写收件箱；机器能核对的由代码做，治理会话只处理要判断的事；它只做治理，不做项目工作。单会话（0 档）时这些都在后台，用户感知不到</text>
+
+<!-- actors -->
+<g font-size="13" fill="#5b6778">
+<rect x="40" y="96" width="420" height="84" rx="8" fill="#fff" stroke="#3a4658"/>
+<text x="58" y="122" font-size="16" font-weight="600" fill="#17202e">工作会话（多个，平级）</text>
+<text x="58" y="145">干项目的活；能写记忆和自己的待办，规则只能提议</text>
+<text x="58" y="165">新工位默认自动纳入；严格档下纳入前只读</text>
+<rect x="490" y="96" width="420" height="84" rx="8" fill="#17202e"/>
+<text x="508" y="122" font-size="16" font-weight="600" fill="#fff">每个会话里都跑着的核心</text>
+<text x="508" y="145" fill="#c9d2de">动作前拦截、写入后检查、回复结束时检查</text>
+<text x="508" y="165" fill="#c9d2de">事件发生时把要判断的事写进收件箱</text>
+<rect x="940" y="96" width="420" height="84" rx="8" fill="#fff" stroke="#3a4658"/>
+<text x="958" y="122" font-size="16" font-weight="600" fill="#17202e">用户</text>
+<text x="958" y="145">说出长期要求、纠正、否定</text>
+<text x="958" y="165">严格档下治理会话不在线时可直接批准纳入</text>
+</g>
+<line x1="700" y1="182" x2="700" y2="214" stroke="#3a4658" stroke-width="1.5" marker-end="url(#a)"/>
+
+<!-- inbox table -->
+<rect x="40" y="216" width="1320" height="640" rx="10" fill="#eaf0f8" stroke="#2c5d9b" stroke-width="1.5"/>
+<g font-size="14" font-weight="600" fill="#1e4575">
+<text x="60" y="244">谁产生</text>
+<text x="335" y="244">收件</text>
+<text x="590" y="244">治理会话做什么（判断）</text>
+<text x="1040" y="244">结束时必须留下 → 写进共享文件</text>
+</g>
+
+<g font-size="13" fill="#17202e">
+<!-- row template: y0 -->
+<!-- 1 -->
+<rect x="60" y="258" width="245" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="72" y="282">新会话启动，按名字、再按</text><text x="72" y="301">目录查登记表，都查不到</text>
+<rect x="335" y="258" width="225" height="90" rx="6" fill="#2c5d9b"/>
+<text x="350" y="285" font-size="15" font-weight="600" fill="#fff">① 纳入请求</text>
+<rect x="350" y="300" width="132" height="22" rx="11" fill="#c0392b"/><text x="416" y="316" text-anchor="middle" font-size="12" fill="#fff">严格档：马上处理</text>
+<text x="490" y="316" font-size="12" fill="#dbe6f3">默认：补审</text>
+<rect x="590" y="258" width="420" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="604" y="282">定职责：做什么、不做什么、能不能提交代码</text><text x="604" y="301">严格档还给标记；和已有工位重叠的写清分界</text><text x="604" y="320" fill="#5b6778">用途没说明的登记成通用工作会话，不为此问用户</text>
+<rect x="1040" y="258" width="300" height="90" rx="6" fill="#fff" stroke="#3d7a4f"/>
+<text x="1054" y="282">工位登记表一条</text><text x="1054" y="301">职责发给对方（严格档解除只读）</text>
+
+<!-- 2 -->
+<rect x="60" y="356" width="245" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="72" y="380">用户说出长期要求，或纠正</text><text x="72" y="399">（“以后……”“不合理”“重来”）</text><text x="72" y="418">工作会话提议规则</text>
+<rect x="335" y="356" width="225" height="90" rx="6" fill="#2c5d9b"/>
+<text x="350" y="383" font-size="15" font-weight="600" fill="#fff">② 规则提议、纠正</text>
+<text x="350" y="414" font-size="12" fill="#dbe6f3">回合之间批量处理</text>
+<rect x="590" y="356" width="420" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="604" y="380">三问：错了能挽回吗？会反复犯吗？机器看得出吗？</text><text x="604" y="399">定层级：结构 ＞ 代码拦截 ＞ 提醒/试运行 ＞ 文字</text><text x="604" y="418" fill="#5b6778">个人的进策略；通用的转插件维护者</text>
+<rect x="1040" y="356" width="300" height="90" rx="6" fill="#fff" stroke="#3d7a4f"/>
+<text x="1054" y="380">规则 + 回归测试 + 登记</text><text x="1054" y="399">（三项字段）+ 错误记录一条</text><text x="1054" y="418" fill="#5b6778">或写明不做的理由</text>
+
+<!-- 3 -->
+<rect x="60" y="454" width="245" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="72" y="478">其他会话改了记忆</text><text x="72" y="497">（提交自动带会话名）</text>
+<rect x="335" y="454" width="225" height="90" rx="6" fill="#2c5d9b"/>
+<text x="350" y="481" font-size="15" font-weight="600" fill="#fff">③ 记忆改动</text>
+<text x="350" y="512" font-size="12" fill="#dbe6f3">回合之间批量处理</text>
+<rect x="590" y="454" width="420" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="604" y="478">每天查前后矛盾、重复、过期</text><text x="604" y="497">格式：只留最终结论，规则不放记忆，待办能核对</text><text x="604" y="516" fill="#5b6778">不核实内容本身对不对</text>
+<rect x="1040" y="454" width="300" height="90" rx="6" fill="#fff" stroke="#3d7a4f"/>
+<text x="1054" y="478">不符合的直接修好</text><text x="1054" y="497">标记已审到这次提交</text>
+
+<!-- 4 -->
+<rect x="60" y="552" width="245" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="72" y="576">每日实测失败</text><text x="72" y="595">（真去触发一次，没拦住）</text>
+<rect x="335" y="552" width="225" height="90" rx="6" fill="#2c5d9b"/>
+<text x="350" y="579" font-size="15" font-weight="600" fill="#fff">④ 自检失败</text>
+<rect x="350" y="594" width="92" height="22" rx="11" fill="#c0392b"/><text x="396" y="610" text-anchor="middle" font-size="12" fill="#fff">马上处理</text>
+<text x="450" y="610" font-size="12" fill="#dbe6f3">保护可能失效</text>
+<rect x="590" y="552" width="420" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="604" y="576">规则坏了 → 修</text><text x="604" y="595">环境坏了 → 转给负责的工位</text><text x="604" y="614">规则过时 → 退掉</text>
+<rect x="1040" y="552" width="300" height="90" rx="6" fill="#fff" stroke="#3d7a4f"/>
+<text x="1054" y="576">修复 + 测试，或退役记录</text><text x="1054" y="595">或对方小节下一条待办</text><text x="1054" y="614">错误记录一条</text>
+
+<!-- 5 -->
+<rect x="60" y="650" width="245" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="72" y="674">拦截之后被用户否定</text><text x="72" y="693">或被换个写法绕开</text><text x="72" y="712" fill="#5b6778">（拦截记录里看得出）</text>
+<rect x="335" y="650" width="225" height="90" rx="6" fill="#2c5d9b"/>
+<text x="350" y="677" font-size="15" font-weight="600" fill="#fff">⑤ 疑似误拦</text>
+<text x="350" y="708" font-size="12" fill="#dbe6f3">回合之间批量处理</text>
+<rect x="590" y="650" width="420" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="604" y="674">对照拦截记录判断是不是误拦</text><text x="604" y="693">是：收窄规则；绕开的是真违规：堵住绕法</text>
+<rect x="1040" y="650" width="300" height="90" rx="6" fill="#fff" stroke="#3d7a4f"/>
+<text x="1054" y="674">规则改动</text><text x="1054" y="693">+ 反例测试（误拦不再出现）</text>
+
+<!-- 6 -->
+<rect x="60" y="748" width="245" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="72" y="772">任何会话：有件事要</text><text x="72" y="791">别的工位来做或牵头</text>
+<rect x="335" y="748" width="225" height="90" rx="6" fill="#2c5d9b"/>
+<text x="350" y="775" font-size="15" font-weight="600" fill="#fff">⑥ 跨工位的事</text>
+<text x="350" y="806" font-size="12" fill="#dbe6f3">回合之间批量处理</text>
+<rect x="590" y="748" width="420" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="604" y="772">按登记的职责指定牵头工位</text><text x="604" y="791">只记一条，不在多处重复</text>
+<rect x="1040" y="748" width="300" height="90" rx="6" fill="#fff" stroke="#3d7a4f"/>
+<text x="1054" y="772">牵头工位小节下一条待办</text><text x="1054" y="791">对方做完后删除</text>
+</g>
+<g stroke="#3a4658" stroke-width="1.5" marker-end="url(#a)">
+<line x1="306" y1="303" x2="332" y2="303"/><line x1="561" y1="303" x2="587" y2="303"/><line x1="1011" y1="303" x2="1037" y2="303"/>
+<line x1="306" y1="401" x2="332" y2="401"/><line x1="561" y1="401" x2="587" y2="401"/><line x1="1011" y1="401" x2="1037" y2="401"/>
+<line x1="306" y1="499" x2="332" y2="499"/><line x1="561" y1="499" x2="587" y2="499"/><line x1="1011" y1="499" x2="1037" y2="499"/>
+<line x1="306" y1="597" x2="332" y2="597"/><line x1="561" y1="597" x2="587" y2="597"/><line x1="1011" y1="597" x2="1037" y2="597"/>
+<line x1="306" y1="695" x2="332" y2="695"/><line x1="561" y1="695" x2="587" y2="695"/><line x1="1011" y1="695" x2="1037" y2="695"/>
+<line x1="306" y1="793" x2="332" y2="793"/><line x1="561" y1="793" x2="587" y2="793"/><line x1="1011" y1="793" x2="1037" y2="793"/>
+</g>
+
+<!-- lower band: periodic / authority / code guarantees -->
+<g font-size="13" fill="#17202e">
+<rect x="40" y="880" width="420" height="178" rx="10" fill="#f3eef8" stroke="#6b4a9b" stroke-width="1.5"/>
+<text x="60" y="908" font-size="16" font-weight="600" fill="#4a3170">每天和每周（收件箱之外）</text>
+<text x="60" y="934">· 每天：治理一遍记忆（矛盾、重复、过期）</text>
+<text x="60" y="953">· 每周：复盘错误记录找共同根因</text>
+<text x="60" y="977">· 每周：清理已不存在的工位</text>
+<text x="60" y="1001">· 每周：试运行规则问一次是否转正</text>
+<text x="60" y="1025">· 规范不做例行治理，只在纠错时改</text>
+
+<rect x="490" y="880" width="420" height="178" rx="10" fill="#fdf3e6" stroke="#b5731f" stroke-width="1.5"/>
+<text x="510" y="908" font-size="16" font-weight="600" fill="#7a4a0e">落地权限（按规则的来源）</text>
+<text x="510" y="934">· 用户亲口说的长期要求 → 直接落地</text>
+<text x="510" y="958">· 从犯错里推出、用户没说过的 → 先落地，</text>
+<text x="524" y="977">在汇报里列出，用户不同意就撤</text>
+<text x="510" y="1001">· 用户策略里列为必须先问的事</text>
+<text x="524" y="1020">（例如动钱、删数据、改业务语义）</text>
+<text x="524" y="1039">→ 先问用户</text>
+
+<rect x="940" y="880" width="420" height="178" rx="10" fill="#e9f4ec" stroke="#3d7a4f" stroke-width="1.5"/>
+<text x="960" y="908" font-size="16" font-weight="600" fill="#24512f">代码保证（不靠治理会话自觉）</text>
+<text x="960" y="934">· 规则、规范、hook、登记表只有治理会话能写</text>
+<text x="960" y="958">· 每条消息前提示收件箱未处理件数</text>
+<text x="960" y="982">· 每日检查超期未处理的收件</text>
+<text x="960" y="1006">· 规则登记缺三项字段 → 登记被拦</text>
+<text x="960" y="1030">· 收件关闭时没留下应有的东西 → 关不掉</text>
+</g>
+
+<!-- shared files -->
+<rect x="40" y="1082" width="1320" height="140" rx="10" fill="#fff" stroke="#3d7a4f" stroke-width="1.5"/>
+<text x="60" y="1110" font-size="16" font-weight="600" fill="#24512f">六份共享文件（~/.agent-kit/，三家 harness、所有会话共用；所有会话可读；记忆、待办各会话可写，其余只有治理会话能改）</text>
+<g font-size="13" fill="#17202e">
+<rect x="60" y="1124" width="196" height="40" rx="6" fill="#e9f4ec"/><text x="158" y="1149" text-anchor="middle">规则登记表＋策略、脚本</text>
+<rect x="266" y="1124" width="150" height="40" rx="6" fill="#e9f4ec"/><text x="341" y="1149" text-anchor="middle">工位登记表</text>
+<rect x="426" y="1124" width="150" height="40" rx="6" fill="#e9f4ec"/><text x="501" y="1149" text-anchor="middle">记忆库</text>
+<rect x="586" y="1124" width="150" height="40" rx="6" fill="#e9f4ec"/><text x="661" y="1149" text-anchor="middle">待办</text>
+<rect x="746" y="1124" width="150" height="40" rx="6" fill="#e9f4ec"/><text x="821" y="1149" text-anchor="middle">错误记录</text>
+<rect x="906" y="1124" width="150" height="40" rx="6" fill="#e9f4ec"/><text x="981" y="1149" text-anchor="middle">拦截记录</text>
+<rect x="1080" y="1124" width="260" height="78" rx="6" fill="#17202e"/>
+<text x="1096" y="1146" fill="#fff" font-weight="600">错误分流</text>
+<text x="1096" y="1167" fill="#c9d2de" font-size="12">个人的进用户自己的策略和脚本</text>
+<text x="1096" y="1187" fill="#c9d2de" font-size="12">通用的交插件维护者改核心或场景包</text>
+<text x="60" y="1192" font-size="12" fill="#5b6778">只开一个会话时，它兼任治理：标“马上处理”的收件立刻做，其余在回合之间或每天第一次对话时批量做。治理会话坏了可以换一个会话接任，状态都在文件里。</text>
+</g>
+</svg>

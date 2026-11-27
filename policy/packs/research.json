@@ -1,0 +1,13 @@
+{
+ "rules": [
+  {"id": "PK-raw-data", "on": "write", "action": "block", "paths": ["*/data/raw/*", "*/raw_data/*"],
+   "message": "Raw data is read-only: write derived data elsewhere, so every result can be reproduced from the originals.",
+   "fields": {"reversible": "no: originals are lost", "evidence": "cleaned files overwrote raw inputs", "detect": "writes under data/raw"},
+   "examples": {"block": ["/work/proj/data/raw/prices.csv"], "pass": ["/work/proj/data/derived/prices.csv"]}},
+  {"id": "PK-results-claims", "on": "reply", "action": "remind",
+   "match": "(?:显著|大幅|明显)(?:提升|改善|优于)|\\bsignificantly (?:better|improves?)\\b",
+   "message": "A claim of improvement should name the result file or run it comes from, and the period it was measured on.",
+   "fields": {"reversible": "yes", "evidence": "claims without the run behind them", "detect": "improvement words in the reply"},
+   "examples": {"block": ["新方法显著提升了收益"], "pass": ["收益见 runs/2026-11-28/summary.json"]}}
+ ]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "agent-kit",
+  "version": "0.1.0",
+  "description": "Rules that grow from corrections, memory that stays clean, to-dos checked daily, one governance session over the rest. Works with Claude Code, Codex and Antigravity.",
+  "author": {"name": "zwboss"},
+  "homepage": "https://github.com/zwboss/agent-kit",
+  "repository": "https://github.com/zwboss/agent-kit",
+  "license": "MIT",
+  "keywords": ["memory", "rules", "hooks", "governance", "todo"],
+  "hooks": "./plugins/claude/hooks.json",
+  "skills": "./skills/"
+}

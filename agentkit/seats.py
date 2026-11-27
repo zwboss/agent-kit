@@ -1,0 +1,199 @@
+"""Seats: who a session is. A seat is a named session (a name given by the user's launcher) or a project
+directory. The registry (seats.json) holds each seat's duty and tags; one seat is the governance seat.
+
+Tiers unfold by use: 0 = one seat (it governs itself in the background); 1 = several seats, new ones are
+admitted automatically and reviewed later; 2 = strict (policy "strict": true), new seats are read-only
+until admitted.
+"""
+import fnmatch
+import glob
+import os
+import subprocess
+from pathlib import Path
+
+from . import config, store
+
+REGISTRY = 'seats.json'
+
+
+def registry():
+    r = store.read_json(store.path(REGISTRY), {})
+    r.setdefault('governance', '')
+    r.setdefault('seats', {})
+    r.setdefault('pending', {})
+    # A registry the user already keeps elsewhere ({name: {duty, research|tags}}) is read in as named
+    # seats, so an existing tool can stay the place where seats are registered (policy "seat_registry_import").
+    src = config.policy().get('seat_registry_import') or ''
+    if src:
+        for name, v in store.read_json(config.expand(src), {}).items():
+            if isinstance(v, dict):
+                tags = list(v.get('tags') or []) + (['research'] if v.get('research') else [])
+                r['seats'].setdefault(f'name:{name}', {'duty': v.get('duty', ''), 'tags': tags, 'since': v.get('since', ''),
+                                                       'by': 'import'})
+    return r
+
+
+def project_root(cwd):
+    cwd = cwd or os.getcwd()
+    try:
+        p = subprocess.run(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], capture_output=True, text=True, timeout=3)
+        if p.returncode == 0 and p.stdout.strip():
+            return str(Path(p.stdout.strip()).resolve())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return str(Path(cwd).expanduser().resolve())
+
+
+def seat_name(session_id):
+    """A launcher names a session either by writing its session id to <name>.id (policy
+    "seat_session_files", a glob) or by exporting a variable (policy "seat_name_env")."""
+    pol = config.policy()
+    pattern = pol.get('seat_session_files') or ''
+    if pattern and session_id:
+        for f in glob.glob(str(config.expand(pattern))):
+            try:
+                if Path(f).read_text().strip() == session_id:
+                    return Path(f).stem
+            except OSError:
+                continue
+    for var in pol.get('seat_name_env') or []:
+        if os.environ.get(var):
+            return os.environ[var]
+    return ''
+
+
+def identify(e, s):
+    """Seat id of the session behind event `e` ('name:<n>' or 'dir:<project root>'), cached per session."""
+    if s.get('seat') and s.get('seat_cwd') == e.get('cwd'):
+        return s['seat']
+    name = seat_name(e.get('session', ''))
+    root = project_root(e.get('cwd'))
+    s['project'] = root
+    s['seat'] = f'name:{name}' if name else f'dir:{root}'
+    s['seat_cwd'] = e.get('cwd')
+    return s['seat']
+
+
+def label(seat):
+    kind, _, key = seat.partition(':')
+    return key if kind == 'name' else f'{Path(key).name} ({key})'
+
+
+def policy_governance():
+    g = config.policy().get('governance_seat') or ''
+    return f'name:{g}' if g and ':' not in g else g
+
+
+def governance():
+    return policy_governance() or registry()['governance']
+
+
+def is_governance(seat):
+    g = governance()
+    return bool(g) and seat == g
+
+
+def strict():
+    return bool(config.policy().get('strict'))
+
+
+def tier():
+    if strict():
+        return 2
+    return 1 if len(registry()['seats']) > 1 else 0
+
+
+def strict_applies(seat):
+    """Strict tier covers every seat, or only named ones (policy "strict_scope": "named"), so sessions a
+    user opens ad hoc in a terminal keep working while the long-running named windows are governed."""
+    return strict() and not (config.policy().get('strict_scope') == 'named' and seat.startswith('dir:'))
+
+
+def registered(seat, session_id=''):
+    if seat == governance() or seat in named_in_policy():
+        return True
+    if strict() and not strict_applies(seat):
+        return True
+    entry = registry()['seats'].get(seat)
+    if not entry:
+        return False
+    if strict() and seat.startswith('dir:') and not config.policy().get('inherit_dir_sessions', True):
+        return session_id in entry.get('sessions', [])
+    return True
+
+
+def named_in_policy():
+    """Seats the policy names (governance, permission holders): a damaged registry cannot lock them out."""
+    names = set()
+    for holders in (config.policy().get('permissions') or {}).values():
+        names.update(f'name:{h}' for h in holders)
+    g = policy_governance()
+    if g:
+        names.add(g)
+    return names
+
+
+def has_permission(seat, perm):
+    holders = (config.policy().get('permissions') or {}).get(perm, [])
+    return seat.startswith('name:') and seat[5:] in holders
+
+
+def tags(seat):
+    return registry()['seats'].get(seat, {}).get('tags', [])
+
+
+def duty(seat):
+    return registry()['seats'].get(seat, {}).get('duty', '')
+
+
+def admit(seat, duty_text='', tags_=None, by='governance', session_id=''):
+    with store.update_json(store.path(REGISTRY)) as r:
+        r.setdefault('seats', {})
+        r.setdefault('pending', {})
+        entry = r['seats'].setdefault(seat, {})
+        entry.update(duty=duty_text or entry.get('duty', ''), tags=list(tags_ if tags_ is not None else entry.get('tags', [])),
+                     since=entry.get('since', store.today()), by=by)
+        if session_id:
+            entry.setdefault('sessions', [])
+            if session_id not in entry['sessions']:
+                entry['sessions'].append(session_id)
+        r['pending'].pop(seat, None)
+    store.commit(f'seats: admit {label(seat)}', by)
+
+
+def drop(seat):
+    with store.update_json(store.path(REGISTRY)) as r:
+        r.setdefault('seats', {}).pop(seat, None)
+        if r.get('governance') == seat:
+            r['governance'] = ''
+    store.commit(f'seats: drop {label(seat)}')
+
+
+def set_governance(seat):
+    with store.update_json(store.path(REGISTRY)) as r:
+        r['governance'] = seat
+        r.setdefault('seats', {}).setdefault(seat, {'duty': '', 'tags': [], 'since': store.today(), 'by': 'first'})
+    store.commit(f'seats: governance is {label(seat)}')
+
+
+def on_session_start(seat, session_id, asked=''):
+    """Returns 'governance' | 'known' | 'admitted' | 'pending'."""
+    if not governance():
+        set_governance(seat)
+        return 'governance'
+    if seat == governance() or seat in named_in_policy():
+        return 'known'
+    if seat in registry()['seats'] and registered(seat, session_id):
+        return 'known'
+    if strict_applies(seat):
+        with store.update_json(store.path(REGISTRY)) as r:
+            r.setdefault('pending', {})[seat] = {'since': store.now(), 'asked': asked, 'session': session_id}
+        return 'pending'
+    admit(seat, '', [], by='auto', session_id=session_id)
+    return 'admitted'
+
+
+def matches(seat, patterns):
+    """True when the seat's name (or project directory) matches one of the glob patterns."""
+    key = seat.partition(':')[2]
+    return any(fnmatch.fnmatch(key, p) or fnmatch.fnmatch(Path(key).name, p) for p in patterns or [])

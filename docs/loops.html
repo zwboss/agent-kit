@@ -1,0 +1,144 @@
+<!doctype html><meta charset="utf-8">
+<style>html,body{margin:0;background:#f7f8fa}svg{display:block;font-family:"PingFang SC","Helvetica Neue",sans-serif}</style>
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1150" viewBox="0 0 1400 1150">
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#3a4658"/></marker>
+<marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#c0392b"/></marker>
+<g id="new"><rect x="0" y="-12" width="22" height="16" rx="4" fill="#e67e22"/><text x="11" y="1" text-anchor="middle" font-size="11" fill="#fff">新</text></g>
+</defs>
+<rect width="1400" height="1150" fill="#f7f8fa"/>
+<text x="40" y="46" font-size="26" font-weight="600" fill="#17202e">三个闭环：纠错、规范和记忆的执行、待办</text>
+<text x="40" y="74" font-size="15" fill="#5b6778">代码负责发现和不让人忘，治理会话只负责判断。</text>
+
+
+<!-- ===== Panel 1: correction loop ===== -->
+<rect x="40" y="96" width="1320" height="378" rx="10" fill="#eaf0f8" stroke="#2c5d9b" stroke-width="1.5"/>
+<text x="60" y="124" font-size="18" font-weight="600" fill="#1e4575">一、纠错：犯一次就不再犯</text>
+<g font-size="16" font-weight="600" fill="#fff" text-anchor="middle">
+<rect x="60" y="140" width="220" height="44" rx="8" fill="#2c5d9b"/><text x="170" y="168">① 发现</text>
+<rect x="320" y="140" width="220" height="44" rx="8" fill="#2c5d9b"/><text x="430" y="168">② 记录</text>
+<rect x="580" y="140" width="220" height="44" rx="8" fill="#2c5d9b"/><text x="690" y="168">③ 分流（治理会话）</text>
+<rect x="840" y="140" width="220" height="44" rx="8" fill="#2c5d9b"/><text x="950" y="168">④ 落地</text>
+<rect x="1100" y="140" width="240" height="44" rx="8" fill="#2c5d9b"/><text x="1220" y="168">⑤ 验证</text>
+</g>
+<g stroke="#3a4658" stroke-width="1.5" marker-end="url(#a)">
+<line x1="282" y1="162" x2="317" y2="162"/><line x1="542" y1="162" x2="577" y2="162"/><line x1="802" y1="162" x2="837" y2="162"/><line x1="1062" y1="162" x2="1097" y2="162"/>
+</g>
+<g font-size="13" fill="#17202e">
+<rect x="60" y="194" width="220" height="226" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="74" y="216" fill="#5b6778">代码自动抓，不靠自觉上报：</text>
+<text x="74" y="240">· 你的否定、纠正</text>
+<text x="74" y="262">· 规则拦截</text>
+<text x="74" y="284">· 自检失败</text>
+<text x="74" y="306">· agent 收回说过的话</text>
+<text x="74" y="328">· 反复返工、提交被回滚</text>
+<text x="74" y="350">· 被同一规则连续拦</text>
+<text x="74" y="372">· 别的会话发现的错</text>
+<text x="74" y="394">· 超出职责的动作</text>
+
+<rect x="320" y="194" width="220" height="226" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="334" y="220">· 错误记录开一条</text>
+<text x="334" y="244" fill="#5b6778">附上下文：会话、项目、</text>
+<text x="334" y="264" fill="#5b6778">你的原话、最近几个动作</text>
+<text x="334" y="294">· 拦截记录记一行</text>
+<text x="334" y="318" fill="#5b6778">统计命中、发现误拦、</text>
+<text x="334" y="338" fill="#5b6778">找出可以退掉的规则</text>
+
+<rect x="580" y="194" width="220" height="226" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="594" y="216" fill="#5b6778">找根因，定去向：</text>
+<text x="594" y="240">· 缺规则 → 规范或 hook</text>
+<text x="594" y="262">· 缺事实 → 记忆</text>
+<text x="594" y="284">· 一次性 → 写明理由关掉</text>
+<text x="594" y="314" fill="#5b6778">再看归谁：</text>
+<text x="594" y="338">· 个人的 → 你的策略</text>
+<text x="594" y="360">· 通用的 → 插件维护者</text>
+
+<rect x="840" y="194" width="220" height="226" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="854" y="220">· 规则带回归测试</text>
+<text x="854" y="240" fill="#5b6778">（复现这个错，测试集</text>
+<text x="854" y="260" fill="#5b6778">就是错题本）</text>
+<text x="854" y="288">· 删掉被推翻的旧规定</text>
+<text x="854" y="312">· 告诉发起的会话</text>
+<text x="854" y="336">· 推给所有运行中的会话</text>
+
+<rect x="1100" y="194" width="240" height="226" rx="6" fill="#fff" stroke="#9fb3cc"/>
+<text x="1114" y="220">· 每日实测真去触发一遍</text>
+<text x="1114" y="244">· 失败 → 治理收件箱</text>
+<text x="1114" y="268">· 每周简报给你</text>
+<text x="1114" y="290" fill="#5b6778">犯了哪些错、落了什么、</text>
+<text x="1114" y="310" fill="#5b6778">哪些在升级、退掉了什么</text>
+</g>
+<path d="M1220 420 V452 H690 V424" fill="none" stroke="#c0392b" stroke-width="2" marker-end="url(#r)"/>
+<rect x="770" y="440" width="380" height="24" rx="12" fill="#c0392b"/>
+<text x="960" y="457" text-anchor="middle" font-size="13" fill="#fff">⑥ 同一种错再犯 → 自动提出升一层：文字 → 提醒 → 拦截</text>
+
+
+<!-- ===== Panel 2: execution ===== -->
+<rect x="40" y="494" width="1320" height="290" rx="10" fill="#f3eef8" stroke="#6b4a9b" stroke-width="1.5"/>
+<text x="60" y="522" font-size="18" font-weight="600" fill="#4a3170">二、已有的规范和记忆怎么确保执行</text>
+<text x="420" y="522" font-size="13" fill="#5b6778">要“执行”的只有规范；记忆只要读到、而且是对的。记忆里写“要这样做”会被拦，它属于规范。</text>
+<g font-size="13" fill="#17202e">
+<rect x="60" y="536" width="630" height="232" rx="8" fill="#fff" stroke="#6b4a9b"/>
+<text x="78" y="562" font-size="16" font-weight="600" fill="#4a3170">规范（CLAUDE.md 等，必读）</text>
+<rect x="78" y="576" width="96" height="30" rx="6" fill="#6b4a9b"/><text x="126" y="596" text-anchor="middle" fill="#fff">读到</text>
+<text x="188" y="596">会话开始注入；压缩后提醒；一改就推给所有运行中的会话</text>
+<rect x="78" y="616" width="96" height="48" rx="6" fill="#6b4a9b"/><text x="126" y="645" text-anchor="middle" fill="#fff">照做</text>
+<text x="188" y="636">能拦的 → hook，确定执行</text>
+<text x="188" y="656">只有文字的 → 违反一次就是一个错，进纠错闭环，再犯升级成 hook</text>
+<rect x="78" y="674" width="96" height="30" rx="6" fill="#6b4a9b"/><text x="126" y="694" text-anchor="middle" fill="#fff">机制没坏</text>
+<text x="188" y="694">每天真去触发每个 hook，失败马上进治理收件箱</text>
+<rect x="78" y="714" width="96" height="44" rx="6" fill="#6b4a9b"/><text x="126" y="741" text-anchor="middle" fill="#fff">心里有数</text>
+<text x="188" y="732">doctor 列出每条是拦截、提醒还是只有文字</text>
+<text x="188" y="752" fill="#5b6778">“只有文字”就是风险清单，治理会话让它越来越短</text>
+
+<rect x="710" y="536" width="630" height="232" rx="8" fill="#fff" stroke="#6b4a9b"/>
+<text x="728" y="562" font-size="16" font-weight="600" fill="#4a3170">记忆（全局一份 + 每个项目一份）</text>
+<rect x="728" y="576" width="110" height="30" rx="6" fill="#8e6cbf"/><text x="783" y="596" text-anchor="middle" fill="#fff">读到</text>
+<text x="852" y="596">注入全局和当前项目的索引，需要时读全文</text>
+<rect x="728" y="616" width="110" height="48" rx="6" fill="#8e6cbf"/><text x="783" y="645" text-anchor="middle" fill="#fff">用到时想起</text>
+<text x="852" y="636">要动记忆里提到的路径或命令之前，</text>
+<text x="852" y="656">自动提示“有一条相关记忆”</text>
+<rect x="728" y="674" width="110" height="84" rx="6" fill="#8e6cbf"/><text x="783" y="721" text-anchor="middle" fill="#fff">内容是对的</text>
+<text x="852" y="694">每条必填“它会因为什么变错”，填不出就写不进：</text>
+<text x="852" y="716">· 核对命令 → 每天跑</text>
+<text x="852" y="736">· 到期日 → 到期提醒</text>
+<text x="1040" y="716">· 来源（谁定的、哪天）</text>
+<text x="1040" y="736" fill="#5b6778">　新决定写入时提示改旧的</text>
+</g>
+
+<!-- ===== Panel 3: to-dos ===== -->
+<rect x="40" y="804" width="1320" height="320" rx="10" fill="#e9f4ec" stroke="#3d7a4f" stroke-width="1.5"/>
+<text x="60" y="832" font-size="18" font-weight="600" fill="#24512f">三、待办：怎么记、怎么清</text>
+<g font-size="13" fill="#17202e">
+<rect x="60" y="848" width="400" height="256" rx="8" fill="#fff" stroke="#3d7a4f"/>
+<text x="78" y="874" font-size="15" font-weight="600" fill="#24512f">自动进来</text>
+<text x="78" y="902">· 回复里说了“之后我会……”却没记</text>
+<text x="92" y="922" fill="#5b6778">→ 回复结束不了</text>
+<text x="78" y="952">· 请别的工位做的事</text>
+<text x="92" y="972" fill="#5b6778">→ 自动记到对方的小节下</text>
+<text x="78" y="1002">· 要你决定的事</text>
+<text x="92" y="1022" fill="#5b6778">→ 标“等用户”，每周简报里用选项问你</text>
+
+<rect x="500" y="848" width="400" height="256" rx="8" fill="#3d7a4f"/>
+<text x="518" y="874" font-size="15" font-weight="600" fill="#fff">待办文件</text>
+<text x="518" y="902" fill="#e9f4ec">每个项目一份 + 全局一份，按工位分小节</text>
+<text x="518" y="936" fill="#fff" font-weight="600">每条写清：</text>
+<text x="518" y="960" fill="#e9f4ec">做什么 · 谁做 · 怎样算做完</text>
+<text x="518" y="994" fill="#fff" font-weight="600">“怎样算做完”三选一：</text>
+<text x="518" y="1018" fill="#e9f4ec">核对命令 ｜ 到期日 ｜ 等用户</text>
+<text x="518" y="1052" fill="#c9e3d0" font-size="12">核对命令只自动执行用户批准过的</text>
+
+<rect x="940" y="848" width="400" height="256" rx="8" fill="#fff" stroke="#3d7a4f"/>
+<text x="958" y="874" font-size="15" font-weight="600" fill="#24512f">清掉</text>
+<text x="958" y="902">· 做完 → 直接删，不打勾（历史在 git）</text>
+<text x="958" y="930">· 核对显示已完成 → 提醒负责的工位确认后删</text>
+<text x="958" y="958">· 到期 → 提醒</text>
+<text x="958" y="986">· 没核对、没到期、几天没人动</text>
+<text x="972" y="1006" fill="#5b6778">→ 提醒补上“怎样算做完”或删掉</text>
+<text x="958" y="1034">· 工位撤掉 → 转给治理会话重新分配</text>
+<text x="958" y="1062">· 汇报里不留“等你决定”的尾巴</text>
+</g>
+<g stroke="#3a4658" stroke-width="1.5" marker-end="url(#a)">
+<line x1="462" y1="976" x2="497" y2="976"/><line x1="902" y1="976" x2="937" y2="976"/>
+</g>
+</svg>

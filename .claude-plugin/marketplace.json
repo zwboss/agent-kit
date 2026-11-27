@@ -1,0 +1,11 @@
+{
+  "name": "agent-kit",
+  "owner": {"name": "zwboss"},
+  "plugins": [
+    {
+      "name": "agent-kit",
+      "source": "./",
+      "description": "Rules that grow from corrections, memory that stays clean, to-dos checked daily."
+    }
+  ]
+}

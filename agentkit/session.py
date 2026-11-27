@@ -1,0 +1,67 @@
+"""Per-session turn state, kept by the core itself so stop-time checks never parse a harness transcript.
+
+One JSON file per session under state/sessions/. A user turn resets the turn fields; tool events add to
+them. Notes queued for the agent (reminders, feedback Antigravity could not deliver) wait in `pending`.
+"""
+import hashlib
+import time
+
+from . import store
+
+TURN_FIELDS = dict(turn_start=0.0, prompt='', pushed=False, ci_checked=False, touched_todo=False, touched_durable=False,
+                   proposed=False, stop_blocked=[], blocks={}, edits={}, signals=[])
+
+
+def _file(sid):
+    key = hashlib.sha1((sid or 'unknown').encode()).hexdigest()[:20]
+    return store.state('sessions', f'{key}.json')
+
+
+def load(sid):
+    s = store.read_json(_file(sid), {})
+    for k, v in TURN_FIELDS.items():
+        s.setdefault(k, v if not isinstance(v, (list, dict)) else type(v)())
+    s.setdefault('pending', [])
+    s.setdefault('seen', {})
+    return s
+
+
+def save(sid, s):
+    s['touched'] = time.time()
+    store.write_json(_file(sid), s)
+
+
+def new_turn(s, prompt):
+    for k, v in TURN_FIELDS.items():
+        s[k] = v if not isinstance(v, (list, dict)) else type(v)()
+    s['turn_start'] = time.time()
+    s['prompt'] = prompt or ''
+
+
+def queue(s, text):
+    if text and text not in s['pending']:
+        s['pending'].append(text)
+
+
+def take(s):
+    out, s['pending'] = s['pending'], []
+    return out
+
+
+def once(s, key):
+    """True the first time `key` is seen in this session."""
+    if key in s['seen']:
+        return False
+    s['seen'][key] = time.time()
+    return True
+
+
+def prune(days=14):
+    cutoff = time.time() - days * 86400
+    d = store.state('sessions')
+    for f in d.glob('*.json') if d.exists() else []:
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError:
+            pass

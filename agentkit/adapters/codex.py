@@ -1,0 +1,51 @@
+"""Codex: the same snake_case events as Claude Code; replies are strict JSON on stdout (unknown keys are
+rejected), so every reply uses only the keys of Codex's hook output schema."""
+import json
+
+from . import claude, patch_paths, shell_text, tool
+
+SHELL = ('Bash', 'shell', 'local_shell', 'exec_command', 'unified_exec', 'container.exec')
+
+
+def to_tool(name, inp):
+    inp = inp or {}
+    if name in SHELL or (name not in claude.WRITE and ('command' in inp or 'cmd' in inp)
+                         and 'Begin Patch' not in shell_text(inp.get('command', ''))):
+        return tool(name, 'shell', command=shell_text(inp.get('command', inp.get('cmd', ''))))
+    patch = inp.get('input') or inp.get('patch') or (shell_text(inp.get('command')) if 'command' in inp else '')
+    if name == 'apply_patch' or '*** Begin Patch' in str(patch):
+        return tool(name, 'write', paths=patch_paths(str(patch)), text=str(patch))
+    return claude.to_tool(name, inp)
+
+
+def parse(data):
+    e = claude.parse(data)
+    e['harness'] = 'codex'
+    if e['event'] in ('before_tool', 'after_tool'):
+        e['tool'] = to_tool(data.get('tool_name', ''), data.get('tool_input'))
+    if e['event'] == 'turn_stop':
+        e['reply'] = data.get('last_assistant_message') or ''
+    if e['event'] == 'session_start' and e.get('reason') == 'fork':
+        e['reason'] = 'resume'
+    return e
+
+
+EVENT_NAME = {'session_start': 'SessionStart', 'user_turn': 'UserPromptSubmit', 'before_tool': 'PreToolUse',
+              'after_tool': 'PostToolUse'}
+
+
+def render(e, r):
+    ev = e['event']
+    out = {}
+    if ev == 'before_tool' and r.get('block'):
+        reason = '\n'.join(f'[{rule}] {msg}' for rule, msg in r['block'])
+        out = {'decision': 'block', 'reason': reason,
+               'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                      'permissionDecisionReason': reason}}
+    elif ev == 'turn_stop' and r.get('block'):
+        out = {'decision': 'block', 'reason': '\n'.join(f'[{rule}] {msg}' for rule, msg in r['block'])}
+    elif ev == 'after_tool' and r.get('feedback'):
+        out = {'decision': 'block', 'reason': '\n'.join(r['feedback'] + r.get('inject', []))}
+    elif ev in EVENT_NAME and r.get('inject'):
+        out = {'hookSpecificOutput': {'hookEventName': EVENT_NAME[ev], 'additionalContext': '\n'.join(r['inject'])}}
+    return (json.dumps(out, ensure_ascii=False) if out else ''), '', 0

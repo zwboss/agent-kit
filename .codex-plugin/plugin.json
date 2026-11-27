@@ -1,0 +1,18 @@
+{
+  "name": "agent-kit",
+  "version": "0.1.0",
+  "description": "Rules that grow from corrections, memory that stays clean, to-dos checked daily, one governance session over the rest.",
+  "author": {"name": "zwboss"},
+  "license": "MIT",
+  "keywords": ["memory", "rules", "hooks", "governance", "todo"],
+  "skills": "./skills/",
+  "hooks": "./plugins/codex/hooks.json",
+  "interface": {
+    "displayName": "agent-kit",
+    "shortDescription": "Rules from corrections, clean memory, checked to-dos",
+    "developerName": "zwboss",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://github.com/zwboss/agent-kit"
+  }
+}

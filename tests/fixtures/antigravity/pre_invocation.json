@@ -1,0 +1,1 @@
+{"conversationId": "a-1", "workspacePaths": ["/tmp"], "transcriptPath": "", "modelName": "auto", "lastUserInput": "from now on always run the tests first", "hookEventName": "PreInvocation", "cwd": "/tmp", "invocationNum": 0, "initialNumSteps": 1}

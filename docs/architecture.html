@@ -1,0 +1,110 @@
+<!doctype html><meta charset="utf-8">
+<style>html,body{margin:0;background:#f7f8fa}svg{display:block;font-family:"PingFang SC","Helvetica Neue",sans-serif}</style>
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1060" viewBox="0 0 1400 1060">
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#3a4658"/></marker>
+</defs>
+<rect width="1400" height="1060" fill="#f7f8fa"/>
+<text x="40" y="46" font-size="26" font-weight="600" fill="#17202e">agent-kit 架构：一个核心，三家薄壳，一个数据目录</text>
+<text x="40" y="74" font-size="15" fill="#5b6778">仓库根目录同时是三家的插件根；hook 命令都是一行 agent-kit hook --harness &lt;名字&gt;；逻辑、规则和数据只有一份，三家共用</text>
+
+<g font-size="13" fill="#5b6778">
+<rect x="40" y="96" width="413" height="96" rx="8" fill="#17202e"/>
+<text x="60" y="126" font-size="18" font-weight="600" fill="#fff">Claude Code</text>
+<text x="60" y="150" fill="#c9d2de">.claude-plugin/plugin.json → plugins/claude/hooks.json</text>
+<text x="60" y="172" fill="#c9d2de">拦截：exit 2；注入：stdout / additionalContext</text>
+<rect x="493" y="96" width="414" height="96" rx="8" fill="#17202e"/>
+<text x="513" y="126" font-size="18" font-weight="600" fill="#fff">Codex</text>
+<text x="513" y="150" fill="#c9d2de">.codex-plugin/plugin.json → plugins/codex/hooks.json</text>
+<text x="513" y="172" fill="#c9d2de">严格 JSON；装好后在 /hooks 信任一次</text>
+<rect x="947" y="96" width="413" height="96" rx="8" fill="#17202e"/>
+<text x="967" y="126" font-size="18" font-weight="600" fill="#fff">Antigravity</text>
+<text x="967" y="150" fill="#c9d2de">.antigravity-plugin/plugin.json + 根目录 hooks.json</text>
+<text x="967" y="172" fill="#c9d2de">写后反馈留到下一步；放行时不输出</text>
+</g>
+<g stroke="#3a4658" stroke-width="1.5" marker-end="url(#a)" marker-start="url(#a)">
+<line x1="246" y1="194" x2="246" y2="236"/><line x1="700" y1="194" x2="700" y2="236"/><line x1="1153" y1="194" x2="1153" y2="236"/>
+</g>
+<text x="262" y="220" font-size="13" fill="#5b6778">hook 载荷 ↓　放行、拦截、注入 ↑</text>
+
+<rect x="40" y="238" width="1320" height="92" rx="10" fill="#f3eef8" stroke="#6b4a9b" stroke-width="1.5"/>
+<text x="60" y="266" font-size="17" font-weight="600" fill="#4a3170">适配层 agentkit/adapters：三家的载荷和回复格式 ⇄ 同一套事件</text>
+<g font-size="13" fill="#17202e">
+<rect x="60" y="280" width="200" height="34" rx="6" fill="#fff" stroke="#6b4a9b"/><text x="160" y="302" text-anchor="middle">session_start（含压缩后）</text>
+<rect x="272" y="280" width="200" height="34" rx="6" fill="#fff" stroke="#6b4a9b"/><text x="372" y="302" text-anchor="middle">user_turn</text>
+<rect x="484" y="280" width="200" height="34" rx="6" fill="#fff" stroke="#6b4a9b"/><text x="584" y="302" text-anchor="middle">before_tool</text>
+<rect x="696" y="280" width="200" height="34" rx="6" fill="#fff" stroke="#6b4a9b"/><text x="796" y="302" text-anchor="middle">after_tool</text>
+<rect x="908" y="280" width="200" height="34" rx="6" fill="#fff" stroke="#6b4a9b"/><text x="1008" y="302" text-anchor="middle">step（Antigravity）</text>
+<rect x="1120" y="280" width="220" height="34" rx="6" fill="#fff" stroke="#6b4a9b"/><text x="1230" y="302" text-anchor="middle">turn_stop</text>
+</g>
+<line x1="700" y1="332" x2="700" y2="366" stroke="#3a4658" stroke-width="1.5" marker-end="url(#a)" marker-start="url(#a)"/>
+
+<rect x="40" y="368" width="1320" height="330" rx="10" fill="#eaf0f8" stroke="#2c5d9b" stroke-width="1.5"/>
+<text x="60" y="396" font-size="17" font-weight="600" fill="#1e4575">核心 agentkit/（纯 Python 标准库，3.9 起；任何内部错误都放行并记日志，不挡人干活）</text>
+<g font-size="13" fill="#17202e">
+<rect x="60" y="412" width="300" height="128" rx="8" fill="#fff" stroke="#2c5d9b"/>
+<text x="76" y="436" font-size="15" font-weight="600">hook.py 一次事件的流程</text>
+<text x="76" y="460">认出工位 → 跑规则 → 拦截或提醒</text>
+<text x="76" y="482">写入后检查记忆、待办、规范、策略</text>
+<text x="76" y="504">记本轮状态，结束时按它检查</text>
+<text x="76" y="526" fill="#5b6778">`agent-kit off` 时只记录不拦</text>
+<rect x="376" y="412" width="300" height="128" rx="8" fill="#fff" stroke="#2c5d9b"/>
+<text x="392" y="436" font-size="15" font-weight="600">rules.py / builtin.py 规则</text>
+<text x="392" y="460">内置通用规则（钩子、强推、私钥……）</text>
+<text x="392" y="482">策略里的声明式规则（命令、路径、回复）</text>
+<text x="392" y="504">用户自己的规则脚本</text>
+<text x="392" y="526" fill="#5b6778">每条带三项登记字段和例子，每天自测</text>
+<rect x="692" y="412" width="300" height="128" rx="8" fill="#fff" stroke="#2c5d9b"/>
+<text x="708" y="436" font-size="15" font-weight="600">memory / todo / norms</text>
+<text x="708" y="460">记忆：一事一文件，写入即检查、索引、提交</text>
+<text x="708" y="482">待办：写清怎样算做完，每天核对</text>
+<text x="708" y="504">规范：两级，写进各家原生文件的标记段</text>
+<text x="708" y="526" fill="#5b6778">全部有固定的大小上限</text>
+<rect x="1008" y="412" width="332" height="128" rx="8" fill="#fff" stroke="#2c5d9b"/>
+<text x="1024" y="436" font-size="15" font-weight="600">seats / govern 工位和治理</text>
+<text x="1024" y="460">按名字或目录认工位；0/1/2 档渐进展开</text>
+<text x="1024" y="482">治理收件箱：关闭要写明留下了什么</text>
+<text x="1024" y="504">错误记录、再犯升级、用户授权</text>
+<text x="1024" y="526" fill="#5b6778">每周简报交给用户</text>
+<rect x="60" y="556" width="440" height="122" rx="8" fill="#fff" stroke="#2c5d9b"/>
+<text x="76" y="580" font-size="15" font-weight="600">daily.py 每日任务（定时任务触发）</text>
+<text x="76" y="604">待办核对（只跑只读或用户批准过的命令）</text>
+<text x="76" y="626">记忆治理请求、规则自测、每周简报</text>
+<text x="76" y="648">拦截记录按月滚动，旧的错误记录清理</text>
+<rect x="516" y="556" width="400" height="122" rx="8" fill="#fff" stroke="#2c5d9b"/>
+<text x="532" y="580" font-size="15" font-weight="600">install.py / doctor.py</text>
+<text x="532" y="604">init：问三件事，装三家壳、定时任务</text>
+<text x="532" y="626">接管已有规范和记忆前先打快照</text>
+<text x="532" y="648">doctor：各家心跳、规则生效方式、用量</text>
+<rect x="932" y="556" width="408" height="122" rx="8" fill="#fff" stroke="#2c5d9b"/>
+<text x="948" y="580" font-size="15" font-weight="600">skills/agent-kit/SKILL.md（三家共用）</text>
+<text x="948" y="604">怎么写记忆和待办、怎么提议规则</text>
+<text x="948" y="626">治理会话怎么处理收件箱</text>
+<text x="948" y="648">怎么给新用户安装</text>
+</g>
+<line x1="700" y1="700" x2="700" y2="734" stroke="#3a4658" stroke-width="1.5" marker-end="url(#a)" marker-start="url(#a)"/>
+
+<rect x="40" y="736" width="860" height="240" rx="10" fill="#e9f4ec" stroke="#3d7a4f" stroke-width="1.5"/>
+<text x="60" y="764" font-size="17" font-weight="600" fill="#24512f">数据目录 ~/.agent-kit/（三家共用，git 仓库，每次改动自动提交）</text>
+<g font-size="13" fill="#17202e" font-family="Menlo,monospace">
+<text x="60" y="794">norms.md  policy.json  seats.json  config.json</text>
+<text x="60" y="818">rules/*.py</text>
+<text x="60" y="842">global/memory/   global/todo.md</text>
+<text x="60" y="866">projects/&lt;项目&gt;/memory/   projects/&lt;项目&gt;/todo.md</text>
+<text x="60" y="890">governance/inbox.json  errors.json  blocks.jsonl  digests/</text>
+<text x="60" y="914">import/&lt;日期&gt;/   （接管前的快照）</text>
+<text x="60" y="938">state/   （会话状态、心跳、锁；不进 git）</text>
+</g>
+
+<rect x="920" y="736" width="440" height="110" rx="10" fill="#fdf3e6" stroke="#b5731f" stroke-width="1.5"/>
+<text x="940" y="764" font-size="16" font-weight="600" fill="#7a4a0e">个人策略（不进插件仓库）</text>
+<text x="940" y="790" font-size="13" fill="#17202e">policy.json：严格档、权限、上限、声明式规则</text>
+<text x="940" y="812" font-size="13" fill="#17202e">rules/*.py：配置表达不了的个人规则</text>
+<text x="940" y="834" font-size="13" fill="#5b6778">只由治理会话改；约束它自己的部分要用户授权</text>
+<rect x="920" y="862" width="440" height="114" rx="10" fill="#fff" stroke="#3a4658"/>
+<text x="940" y="890" font-size="16" font-weight="600" fill="#17202e">各家原生的规范文件</text>
+<text x="940" y="916" font-size="13" fill="#17202e">~/.claude/CLAUDE.md · ~/.codex/AGENTS.md</text><text x="940" y="936" font-size="13" fill="#17202e">~/.gemini/GEMINI.md</text>
+<text x="1090" y="936" font-size="13" fill="#17202e">：norms.md 写进 agent-kit 标记段</text>
+<text x="940" y="960" font-size="13" fill="#5b6778">标记段之外是用户自己的内容，不碰</text>
+<text x="40" y="1010" font-size="13" fill="#5b6778">一个会话在 0 档时感知不到治理和工位；开第二个项目进 1 档，自动纳入、事后补审；严格档（2 档）由用户在策略里打开。治理流程见 governance.png，三个闭环见 loops.png。</text>
+</svg>

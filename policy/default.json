@@ -1,0 +1,58 @@
+{
+ "strict": false,
+ "strict_scope": "all",
+ "inherit_dir_sessions": true,
+ "seat_name_env": [
+  "AGENT_KIT_SEAT"
+ ],
+ "seat_session_files": "",
+ "permissions": {},
+ "packs": [],
+ "notify_command": "",
+ "must_ask": [
+  "deleting data that cannot be recovered",
+  "pushing or publishing anything outside this machine",
+  "spending money or touching a trading or payment account",
+  "changing a production system"
+ ],
+ "budgets": {
+  "session_total": 10000,
+  "global_norms": 5000,
+  "project_norms": 1500,
+  "memory_notes": 30,
+  "memory_description": 80,
+  "memory_note": 3000,
+  "todo_items": 10,
+  "todo_item": 200,
+  "norm_line": 340,
+  "errors_days": 90,
+  "todo_stale_days": 7
+ },
+ "norms_clean_check": true,
+ "test_tools": "pytest|unittest|jest|vitest|mocha|go test|cargo test|ctest|npm (?:run )?test|pnpm test|yarn test|make test",
+ "read_commands_extra": [],
+ "patterns": {
+  "promise": [
+   "(?:之后|稍后|回头|随后|完成后|结束后|做完后|跑完后|出来后|明天|下次|下一步)[^。\\n；]{0,20}我(?:会|再|就|来|去|按|把|将)",
+   "我(?:会|再|将)[^。\\n；]{0,8}(?:跟进|处理|补上|补齐|去做|报告|汇报|检查|核对|更新|加进|改成|通知你)",
+   "等[^。\\n；]{1,20}(?:后|之后|完)[^。\\n；]{0,6}我",
+   "\\bI(?:'ll| will) (?:follow up|get back to you|check (?:back|again|later)|report back|update you|come back to)",
+   "\\b(?:later|tomorrow|next time|(?:after|once|when) [^.\\n]{1,60} (?:finishes|is done|completes|lands|passes|is back|comes back)),? I(?:'ll| will)\\b"
+  ],
+  "auto_followup": "自动(?:通知|收到|提醒|跟进)|会通知我|会直接通知|告诉我|\\bnotif(?:y|ies|ied) (?:me|you) automatically\\b|\\byou(?:'ll| will) be notified\\b",
+  "standing": "以后|今后|往后|从现在起|每次都?|一律|都要|都得|不要再|别再|不许|永远|记住|记得要|规定|\\bfrom now on\\b|\\balways\\b|\\bnever again\\b|\\bevery time\\b|\\bremember to\\b|\\bdon'?t ever\\b|\\bgoing forward\\b",
+  "correction": "不对|不合理|错了|不是这样|重来|搞错|别这样|不要这样|为什么又|又忘了|说过多少次|\\bthat'?s (?:wrong|not right|not what i)\\b|\\byou got it wrong\\b|\\bredo (?:it|this)\\b|\\bwhy did you\\b|\\bi told you\\b|\\bnot what i asked\\b",
+  "retraction": "我(?:之前|刚才|上面)?说错了|我(?:之前|刚才)搞错了|更正一下|我刚才的(?:说法|结论)不对|\\bI was wrong\\b|\\bI made a mistake\\b|\\bmy mistake\\b|\\bI misspoke\\b|\\bcorrection:",
+  "revert": "\\bgit\\s+(?:revert|reset\\s+--hard)\\b"
+ },
+ "rules": [],
+ "features": {
+  "memory": true,
+  "todo": true,
+  "norms": true,
+  "session_context": true
+ },
+ "todo_files_extra": [],
+ "durable_paths_extra": [],
+ "seat_registry_import": ""
+}

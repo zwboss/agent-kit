@@ -1,0 +1,1 @@
+{"conversationId": "a-1", "workspacePaths": ["/tmp"], "transcriptPath": "", "modelName": "auto", "lastUserInput": "push it", "hookEventName": "PreToolUse", "cwd": "/tmp", "toolCall": {"id": "toolu_01", "name": "run_command", "args": {"CommandLine": "git push --force"}}, "stepIdx": 3}
