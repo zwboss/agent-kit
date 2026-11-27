@@ -208,6 +208,14 @@ class Core(Home):
         self.assertNotIn('RAN', out + err)
         from agentkit import __version__
         self.assertEqual(out.strip(), __version__)
+        for how in (['bin/agent-kit'], ['./bin/agent-kit']):  # called by a relative path, and through a link
+            p = subprocess.run(how + ['version'], cwd=str(REPO), capture_output=True, text=True)
+            self.assertEqual(p.stdout.strip(), __version__, p.stderr)
+        link = self.tmp / 'bin' / 'agent-kit'
+        link.parent.mkdir()
+        os.symlink(os.path.relpath(REPO / 'bin' / 'agent-kit', link.parent.resolve()), link)
+        p = subprocess.run([str(link), 'version'], capture_output=True, text=True)
+        self.assertEqual(p.stdout.strip(), __version__, p.stderr)
 
     def test_one_broken_rule_leaves_the_others_working(self):
         self.start()
