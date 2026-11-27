@@ -152,7 +152,8 @@ class Core(Home):
         self.assertEqual(code, 0)
 
     def test_new_window_registration_and_scope(self):
-        self.policy(scope_temp=['/tmp/'])  # the test's own folders live in the system temp directory
+        scratch = self.other('scratch')
+        self.policy(scope_temp=[str(scratch)])  # the test's own folders live in the system temp directory
         self.start()
         self.govern_here()
         code, out, err = self.cli('seat', 'new', 'lab', '--duty', 'research on prices', '--scope', str(self.other('lab')))
@@ -168,7 +169,7 @@ class Core(Home):
         self.assertIn('AK-seat-scope', err)
         _, _, code = self.write(lab / 'x.py', 's2', lab, post=False)
         self.assertEqual(code, 0)
-        _, _, code = self.write('/tmp/scratch.txt', 's2', lab, post=False)
+        _, _, code = self.write(scratch / 'x.txt', 's2', lab, post=False)
         self.assertEqual(code, 0)
         _, err, code = self.bash(f'cp a.txt {self.project}/a.txt', 's2', lab)
         self.assertEqual(code, 2)
