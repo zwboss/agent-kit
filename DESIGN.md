@@ -228,6 +228,7 @@ agent-kit/                      仓库根目录同时是三家的插件根
 - 单测覆盖每一条行为（含审查发现的每个问题的复现），契约测试用三家的真实事件样本，安装测试在隔离的用户目录里跑。
 - 三家实机冒烟：拦截、开场注入、回复结束时的检查；Claude 另测了压缩后补注入和分叉回答。
 - 面板插件用 `claude plugin validate` 和 `claude plugin test` 验证。
+- 还没在真实用户目录里验收的：Antigravity 通过全局插件目录（`~/.gemini/config/plugins/`）加载插件，冒烟测试用的是项目级 `.agents/hooks.json`；Codex 的压缩事件只在协议里核对过，测试里触发不了压缩。
 
 ## 来源
 
