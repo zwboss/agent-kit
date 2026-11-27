@@ -146,3 +146,46 @@ def session_text(harness, project_root):
         if agents.exists() and not claude_md.exists():
             parts.append(t('norms.project-inject', f=agents) + '\n' + agents.read_text().strip())
     return parts
+
+
+# ------------------------------------------------------------------ norms are the top layer: what enforces each one
+
+REF = re.compile(r'[（(]\s*(?:规则|rules?)\s*[:：]\s*([A-Za-z0-9_.,\s-]+)[)）]', re.I)
+EXTERNAL = re.compile(r'[（(][^()（）]*(?:hook|钩子|代码|code)[^()（）]*(?:检查|拦截|check|enforced)[^()（）]*[)）]', re.I)
+ITEM = re.compile(r'^\s*(?:[-*]|\d+\.)\s+(.+)$')
+STRENGTH = {'block': 4, 'remind': 3, 'trial': 2, 'off': 1}
+
+
+def items(path):
+    """Norm items (list lines) of a norms file: [(line, text, [rule ids], external)]."""
+    try:
+        text = BLOCK.sub('', Path(path).read_text())
+    except OSError:
+        return []
+    out = []
+    for n, line in enumerate(text.splitlines(), 1):
+        m = ITEM.match(line)
+        if not m:
+            continue
+        refs = [x.strip() for r in REF.findall(line) for x in r.split(',') if x.strip()]
+        out.append((n, m.group(1).strip(), refs, bool(EXTERNAL.search(line))))
+    return out
+
+
+def coverage(project_root=None, rule_list=None):
+    """Each norm item with the strength it actually has: block | remind | trial | external | text | broken."""
+    from . import rules as rules_mod
+    by_id = {r.id: r for r in (rule_list if rule_list is not None else rules_mod.all_rules())}
+    rows = []
+    for f in [global_file()] + project_files(project_root):
+        for n, text, refs, external in items(f):
+            missing = [r for r in refs if r not in by_id]
+            live = [by_id[r].action for r in refs if r in by_id]
+            if missing:
+                force = 'broken'
+            elif live:
+                force = max(live, key=lambda a: STRENGTH.get(a, 0))
+            else:
+                force = 'external' if external else 'text'
+            rows.append({'file': str(f), 'line': n, 'text': text[:160], 'rules': refs, 'missing': missing, 'force': force})
+    return rows

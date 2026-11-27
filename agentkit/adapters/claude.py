@@ -19,7 +19,9 @@ def to_tool(name, inp):
         text = inp.get('content') or inp.get('new_string') or inp.get('new_source') or ''
         if name == 'MultiEdit':
             text = '\n'.join(e.get('new_string', '') for e in inp.get('edits', []) if isinstance(e, dict))
-        return tool(name, 'write', paths=[inp.get('file_path') or inp.get('notebook_path') or ''], text=text)
+        t = tool(name, 'write', paths=[inp.get('file_path') or inp.get('notebook_path') or ''], text=text)
+        t['old'] = inp.get('old_string') or ''
+        return t
     if name in READ:
         return tool(name, 'read', paths=[inp.get('file_path') or inp.get('path') or ''])
     return tool(name, 'other', text=json.dumps(inp, ensure_ascii=False)[:2000])

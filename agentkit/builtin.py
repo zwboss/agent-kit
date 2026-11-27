@@ -133,14 +133,20 @@ def running_script(e, ctx):
 # ------------------------------------------------------------ norms, policy and registry belong to governance
 
 def governed_paths(ctx):
-    """Files only the governance seat writes: the global norms, the policy, rule scripts, the seat registry,
-    the governance files, and the project's norm files (AGENTS.md, CLAUDE.md, GEMINI.md at its root)."""
+    """Files only the governance seat writes: the norms (global and the project's AGENTS.md, CLAUDE.md,
+    GEMINI.md), global memory, the policy, rule scripts, the seat registry and the governance files —
+    and every other seat's memory and to-dos (each seat writes only its own)."""
+    from .memory import seat_key
     h = store.home()
     out = [str(h / 'norms.md'), str(h / 'policy.json'), str(h / 'seats.json'), str(h / 'rules') + '/',
-           str(h / 'governance') + '/']
+           str(h / 'governance') + '/', str(h / 'global') + '/']
     root = ctx.get('project') or ''
     if root and config.feature('norms'):
         out += [str(Path(root) / n) for n in ('AGENTS.md', 'CLAUDE.md', 'GEMINI.md')]
+    seats_dir = h / 'seats'
+    if seats_dir.exists() and ctx.get('seat'):
+        mine = seat_key(ctx['seat'])
+        out += [str(p) + '/' for p in seats_dir.iterdir() if p.is_dir() and p.name != mine]
     return out
 
 
@@ -151,14 +157,14 @@ def touches(paths_or_cmd, governed, is_cmd=False):
     for p in paths_or_cmd:
         rp = str(Path(p).expanduser().resolve()) if p else ''
         for g in governed:
-            rg = str(Path(g).expanduser().resolve()) + ('/' if g.endswith('/') else '')
+            rg = str(Path(g.rstrip('/')).expanduser().resolve()) + ('/' if g.endswith('/') else '')
             if (g.endswith('/') and rp.startswith(rg)) or rp == rg:
                 hits.append(g)
     return hits
 
 
 GOVERNANCE_CLI = re.compile(r'\bagent-kit\s+(?:seat\s+(?:admit|drop|duty|governance)|inbox\s+close|grant|norms\s+render|'
-                            r'error\s+classify|import-memory)\b')
+                            r'error\s+classify|import-memory|ask|tell|memory\s+(?:promote|confirm|reject)|todo\s+assign)\b')
 
 
 def governance_files(e, ctx):
@@ -173,7 +179,7 @@ def governance_files(e, ctx):
         m = GOVERNANCE_CLI.search(cmd)
         if m:
             return t('rule.governance-cli', cmd=m.group(0))
-        hits = [] if read_only(cmd) or re.search(r'\bagent-kit\s+(?:propose|error|todo|memory)\b', cmd) else touches(cmd, gov, True)
+        hits = [] if read_only(cmd) or re.search(r'\bagent-kit\s+(?:propose|error\s+report|reply)\b', cmd) else touches(cmd, gov, True)
     else:
         return None
     if hits:

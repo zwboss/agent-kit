@@ -54,7 +54,7 @@ class Install(Home):
         self.assertEqual(Path(self.tmp / 'home' / '.claude' / 'CLAUDE.md').read_text().strip(), '')
         snap = list(store.path('import').rglob('CLAUDE.md'))
         self.assertTrue(snap and 'Reply in Chinese.' in snap[0].read_text())
-        d = memory.project_dir(str(self.project.resolve()))
+        d = memory.seat_dir(f'dir:{self.project.resolve()}')
         self.assertTrue((d / 'deploy.md').exists())
         fm, _ = memory.parse(d / 'style.md')
         self.assertEqual(fm['type'], 'decision')

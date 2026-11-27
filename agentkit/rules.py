@@ -15,7 +15,8 @@ from . import config, store
 
 ACTIONS = ('block', 'remind', 'trial', 'off')
 FIELDS = ('reversible', 'evidence', 'detect')
-DECLARATIVE_ON = {'shell': 'before_tool', 'write': 'before_tool', 'reply': 'turn_stop', 'prompt': 'user_turn'}
+DECLARATIVE_ON = {'shell': ['before_tool'], 'write': ['before_tool'], 'reply': ['turn_stop'], 'prompt': ['user_turn'],
+                  'all': ['before_tool', 'user_turn', 'turn_stop']}
 
 
 class Rule:
@@ -120,35 +121,75 @@ def builtin():
     return list(b.RULES)
 
 
+OPERATORS = {
+    'regex_match': lambda v, p: re.search(p, v, re.I | re.S) is not None,
+    'contains': lambda v, p: p in v,
+    'not_contains': lambda v, p: p not in v,
+    'equals': lambda v, p: v == p,
+    'starts_with': lambda v, p: v.startswith(p),
+    'ends_with': lambda v, p: v.endswith(p),
+}
+
+
+def field_value(e, field):
+    """A named field of a unified event, for condition rules (the names Hookify uses work too)."""
+    t = e.get('tool') or {}
+    if field == 'command':
+        return t.get('command', '') if t.get('kind') == 'shell' else None
+    if field == 'file_path':
+        return '\n'.join(t.get('paths', [])) if t.get('kind') == 'write' else None
+    if field in ('new_text', 'new_string', 'content'):
+        return t.get('text', '') if t.get('kind') == 'write' else None
+    if field in ('old_text', 'old_string'):
+        return t.get('old', '') if t.get('kind') == 'write' else None
+    if field in ('user_prompt', 'prompt'):
+        return e.get('prompt') if e.get('event') == 'user_turn' else None
+    if field in ('reply', 'transcript'):
+        return e.get('reply') if e.get('event') == 'turn_stop' else None
+    return None
+
+
 def declarative(spec):
-    """A policy rule: {"id", "on": shell|write|reply|prompt, "match", "unless", "paths", "action", "message", ...}."""
+    """A policy rule: {"id", "on": shell|write|reply|prompt|all, "match", "unless", "paths", "conditions",
+    "action", "message", ...}. "conditions" is a list of {field, operator, pattern} that must all hold."""
     on = spec.get('on', 'shell')
     match = re.compile(spec['match'], re.I | re.S) if spec.get('match') else None
     unless = re.compile(spec['unless'], re.I | re.S) if spec.get('unless') else None
     paths = spec.get('paths') or []
+    conditions = spec.get('conditions') or []
 
-    def check(e, ctx):
+    def text_for(e):
+        t = e.get('tool') or {}
         if on == 'shell':
-            t = e.get('tool') or {}
-            if t.get('kind') != 'shell':
-                return None
-            text = t.get('command', '')
-        elif on == 'write':
-            t = e.get('tool') or {}
+            return t.get('command', '') if t.get('kind') == 'shell' else None
+        if on == 'write':
             if t.get('kind') != 'write' and not (t.get('kind') == 'shell' and paths and any(
                     path_glob_in(p, t.get('command', '')) for p in paths) and not read_only(t.get('command', ''))):
                 return None
             hits = [p for p in t.get('paths', []) if any(path_matches(p, g) for g in paths)] if paths else t.get('paths', [])
             if t.get('kind') == 'write' and paths and not hits:
                 return None
-            text = '\n'.join(t.get('paths', [])) + '\n' + t.get('command', '')
-        elif on == 'reply':
-            text = e.get('reply', '')
-        else:
-            text = e.get('prompt', '')
+            return '\n'.join(t.get('paths', [])) + '\n' + t.get('command', '')
+        if on == 'reply':
+            return e.get('reply', '') if e.get('event') == 'turn_stop' else None
+        if on == 'prompt':
+            return e.get('prompt', '') if e.get('event') == 'user_turn' else None
+        return ''  # 'all': only the conditions decide
+
+    def check(e, ctx):
+        text = text_for(e)
+        if text is None:
+            return None
         if match and not match.search(text):
             return None
         if unless and unless.search(text):
+            return None
+        for c in conditions:
+            v = field_value(e, c.get('field', ''))
+            op = OPERATORS.get(c.get('operator', 'regex_match'))
+            if v is None or op is None or not op(v, str(c.get('pattern', ''))):
+                return None
+        if on == 'all' and not conditions and not match:
             return None
         return spec.get('message') or spec['id']
 
@@ -157,7 +198,10 @@ def declarative(spec):
         for ex in (spec.get('examples') or {}).get(expect, []):
             examples.append((example_event(on, ex), expect))
     scope = {k: spec[k] for k in ('seats', 'except_seats', 'tags', 'except_tags', 'permission', 'min_tier') if k in spec}
-    return Rule(spec['id'], [DECLARATIVE_ON.get(on, 'before_tool')], check, spec.get('action', 'block'),
+    action = spec.get('action', 'remind')
+    if spec.get('pending') and action in ('block', 'remind'):
+        action = 'trial'  # waiting for the user's confirmation: record what it would do, change nothing
+    return Rule(spec['id'], DECLARATIVE_ON.get(on, ['before_tool']), check, action,
                 spec.get('message', ''), scope, spec.get('fields'), examples, 'policy', spec.get('title', ''))
 
 
@@ -172,6 +216,8 @@ def example_event(on, ex):
         return {'event': 'before_tool', 'tool': tool('Write', 'write', paths=[ex])}
     if on == 'reply':
         return {'event': 'turn_stop', 'reply': ex}
+    if on == 'all':
+        return {'event': 'before_tool', 'tool': tool('Bash', 'shell', command=ex)}
     return {'event': 'user_turn', 'prompt': ex}
 
 
@@ -213,9 +259,36 @@ def _broken(name, exc):
     return check
 
 
+EVENT_ALIASES = {'bash': 'shell', 'file': 'write', 'stop': 'reply', 'user_prompt': 'prompt'}
+
+
+def from_entry(spec, source):
+    spec = dict(spec)
+    spec['on'] = EVENT_ALIASES.get(spec.get('on', 'shell'), spec.get('on', 'shell'))
+    r = declarative(spec)
+    r.source = source
+    r.file = spec.get('file', '')
+    return r
+
+
+def pack_rules():
+    """Rules shipped in the enabled packs: policy/packs/<pack>/*.md, same format as global memory."""
+    from . import memory
+    out = []
+    for name in config.policy().get('packs') or []:
+        d = config.PACKS / name
+        for p in memory.notes(d):
+            raw, body = memory.parse_raw(p)
+            if raw is not None and memory.triggered(memory.front.flat(raw)):
+                out.append(from_entry(memory.spec_of(memory.front.flat(raw), body, p), f'pack:{name}'))
+    return out
+
+
 def all_rules():
+    """Built-in rules, the rules in global memory, the enabled packs, and the user's rule scripts."""
+    from . import memory
     pol = config.policy()
-    rules = builtin() + [declarative(s) for s in pol.get('rules', []) if s.get('id')] + scripts()
+    rules = builtin() + [from_entry(s, 'global') for s in memory.global_rules()] + pack_rules() + scripts()
     overrides = pol.get('rule_overrides') or {}
     for r in rules:
         o = overrides.get(r.id) or {}

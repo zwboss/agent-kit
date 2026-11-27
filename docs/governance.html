@@ -12,7 +12,7 @@
 <g font-size="13" fill="#5b6778">
 <rect x="40" y="96" width="420" height="84" rx="8" fill="#fff" stroke="#3a4658"/>
 <text x="58" y="122" font-size="16" font-weight="600" fill="#17202e">工作会话（多个，平级）</text>
-<text x="58" y="145">干项目的活；能写记忆和自己的待办，规则只能提议</text>
+<text x="58" y="145">干项目的活；只写自己的记忆和待办，其余只能提议</text>
 <text x="58" y="165">新工位默认自动纳入；严格档下纳入前只读</text>
 <rect x="490" y="96" width="420" height="84" rx="8" fill="#17202e"/>
 <text x="508" y="122" font-size="16" font-weight="600" fill="#fff">每个会话里都跑着的核心</text>
@@ -57,18 +57,18 @@
 <rect x="590" y="356" width="420" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
 <text x="604" y="380">三问：错了能挽回吗？会反复犯吗？机器看得出吗？</text><text x="604" y="399">定层级：结构 ＞ 代码拦截 ＞ 提醒/试运行 ＞ 文字</text><text x="604" y="418" fill="#5b6778">个人的进策略；通用的转插件维护者</text>
 <rect x="1040" y="356" width="300" height="90" rx="6" fill="#fff" stroke="#3d7a4f"/>
-<text x="1054" y="380">规则 + 回归测试 + 登记</text><text x="1054" y="399">（三项字段）+ 错误记录一条</text><text x="1054" y="418" fill="#5b6778">或写明不做的理由</text>
+<text x="1054" y="380">带力度的全局记忆</text><text x="1054" y="399">（when + 三项字段 + 例子）+ 错误记录</text><text x="1054" y="418" fill="#5b6778">或写明不做的理由</text>
 
 <!-- 3 -->
 <rect x="60" y="454" width="245" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
-<text x="72" y="478">其他会话改了记忆</text><text x="72" y="497">（提交自动带会话名）</text>
+<text x="72" y="478">每日任务（或手动 review）</text><text x="72" y="497">规范、全局和各窗口记忆、回看</text>
 <rect x="335" y="454" width="225" height="90" rx="6" fill="#2c5d9b"/>
-<text x="350" y="481" font-size="15" font-weight="600" fill="#fff">③ 记忆改动</text>
+<text x="350" y="481" font-size="15" font-weight="600" fill="#fff">③ 每日巡检</text>
 <text x="350" y="512" font-size="12" fill="#dbe6f3">回合之间批量处理</text>
 <rect x="590" y="454" width="420" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
-<text x="604" y="478">每天查前后矛盾、重复、过期</text><text x="604" y="497">格式：只留最终结论，规则不放记忆，待办能核对</text><text x="604" y="516" fill="#5b6778">不核实内容本身对不对</text>
+<text x="604" y="478">改了哪个窗口的就通知它；拿不准就 ask 它</text><text x="604" y="497">规范力度；全局：过期、等确认、没命中；窗口：可提为全局的</text><text x="604" y="516" fill="#5b6778">回看：昨天的纠正和长期要求都落地了吗</text>
 <rect x="1040" y="454" width="300" height="90" rx="6" fill="#fff" stroke="#3d7a4f"/>
-<text x="1054" y="478">不符合的直接修好</text><text x="1054" y="497">标记已审到这次提交</text>
+<text x="1054" y="478">修好后关闭，写明改了什么</text><text x="1054" y="497">被改的窗口自动收到通知</text>
 
 <!-- 4 -->
 <rect x="60" y="552" width="245" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
@@ -102,7 +102,7 @@
 <rect x="590" y="748" width="420" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
 <text x="604" y="772">按登记的职责指定牵头工位</text><text x="604" y="791">只记一条，不在多处重复</text>
 <rect x="1040" y="748" width="300" height="90" rx="6" fill="#fff" stroke="#3d7a4f"/>
-<text x="1054" y="772">牵头工位小节下一条待办</text><text x="1054" y="791">对方做完后删除</text>
+<text x="1054" y="772">对方待办里一条</text><text x="1054" y="791">并自动通知对方</text>
 </g>
 <g stroke="#3a4658" stroke-width="1.5" marker-end="url(#a)">
 <line x1="306" y1="303" x2="332" y2="303"/><line x1="561" y1="303" x2="587" y2="303"/><line x1="1011" y1="303" x2="1037" y2="303"/>
@@ -121,7 +121,7 @@
 <text x="60" y="953">· 每周：复盘错误记录找共同根因</text>
 <text x="60" y="977">· 每周：清理已不存在的工位</text>
 <text x="60" y="1001">· 每周：试运行规则问一次是否转正</text>
-<text x="60" y="1025">· 规范不做例行治理，只在纠错时改</text>
+<text x="60" y="1025">· 每天：规范也一起巡检（力度、只有文字的）</text>
 
 <rect x="490" y="880" width="420" height="178" rx="10" fill="#fdf3e6" stroke="#b5731f" stroke-width="1.5"/>
 <text x="510" y="908" font-size="16" font-weight="600" fill="#7a4a0e">落地权限（按规则的来源）</text>
@@ -134,20 +134,20 @@
 
 <rect x="940" y="880" width="420" height="178" rx="10" fill="#e9f4ec" stroke="#3d7a4f" stroke-width="1.5"/>
 <text x="960" y="908" font-size="16" font-weight="600" fill="#24512f">代码保证（不靠治理会话自觉）</text>
-<text x="960" y="934">· 规则、规范、hook、登记表只有治理会话能写</text>
+<text x="960" y="934">· 规范、全局记忆、登记表只有治理会话能写</text>
 <text x="960" y="958">· 每条消息前提示收件箱未处理件数</text>
 <text x="960" y="982">· 每日检查超期未处理的收件</text>
-<text x="960" y="1006">· 规则登记缺三项字段 → 登记被拦</text>
+<text x="960" y="1006">· 带力度的全局记忆缺字段或例子 → 写不进</text>
 <text x="960" y="1030">· 收件关闭时没留下应有的东西 → 关不掉</text>
 </g>
 
 <!-- shared files -->
 <rect x="40" y="1082" width="1320" height="140" rx="10" fill="#fff" stroke="#3d7a4f" stroke-width="1.5"/>
-<text x="60" y="1110" font-size="16" font-weight="600" fill="#24512f">六份共享文件（~/.agent-kit/，三家 harness、所有会话共用；所有会话可读；记忆、待办各会话可写，其余只有治理会话能改）</text>
+<text x="60" y="1110" font-size="16" font-weight="600" fill="#24512f">六份共享文件（~/.agent-kit/，三家 harness、所有会话共用；所有会话可读；各窗口只写自己的记忆和待办，其余只有治理会话能改）</text>
 <g font-size="13" fill="#17202e">
-<rect x="60" y="1124" width="196" height="40" rx="6" fill="#e9f4ec"/><text x="158" y="1149" text-anchor="middle">规则登记表＋策略、脚本</text>
+<rect x="60" y="1124" width="196" height="40" rx="6" fill="#e9f4ec"/><text x="158" y="1149" text-anchor="middle">规范＋全局记忆（含规则）</text>
 <rect x="266" y="1124" width="150" height="40" rx="6" fill="#e9f4ec"/><text x="341" y="1149" text-anchor="middle">工位登记表</text>
-<rect x="426" y="1124" width="150" height="40" rx="6" fill="#e9f4ec"/><text x="501" y="1149" text-anchor="middle">记忆库</text>
+<rect x="426" y="1124" width="150" height="40" rx="6" fill="#e9f4ec"/><text x="501" y="1149" text-anchor="middle">各窗口记忆</text>
 <rect x="586" y="1124" width="150" height="40" rx="6" fill="#e9f4ec"/><text x="661" y="1149" text-anchor="middle">待办</text>
 <rect x="746" y="1124" width="150" height="40" rx="6" fill="#e9f4ec"/><text x="821" y="1149" text-anchor="middle">错误记录</text>
 <rect x="906" y="1124" width="150" height="40" rx="6" fill="#e9f4ec"/><text x="981" y="1149" text-anchor="middle">拦截记录</text>

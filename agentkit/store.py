@@ -97,6 +97,7 @@ def ensure_repo():
     ignore = h / '.gitignore'
     if not ignore.exists():
         ignore.write_text('state/\n')
+    (h / 'global' / 'memory').mkdir(parents=True, exist_ok=True)
 
 
 def commit(message, who='agent-kit'):

@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 from . import __version__, config, govern, memory, norms, rules, seats, store, todo
 from .i18n import t
@@ -21,17 +22,7 @@ def resolve_seat(text):
 
 
 def user_said(quote, seat=None):
-    """The quote appears in a user message of the last 30 minutes (of `seat` when given)."""
-    quote = (quote or '').strip()
-    if len(quote) < 4:
-        return False
-    fresh = time.time() - 1800
-    d = store.state('sessions')
-    for f in d.glob('*.json') if d.exists() else []:
-        s = store.read_json(f, {})
-        if s.get('turn_start', 0) > fresh and quote in s.get('prompt', '') and (seat is None or s.get('seat') == seat):
-            return True
-    return False
+    return govern.user_said(quote, seat)
 
 
 def caller_seat():
@@ -158,7 +149,7 @@ def cmd_seat(a):
         seats.drop(seat)
         g = seats.governance()
         if g:
-            todo.reassign(todo.section_of(seat), todo.section_of(g))
+            todo.reassign(seat, g)
     elif a.action == 'duty':
         seats.admit(seat, a.duty or '', None, by='governance')
     elif a.action == 'governance':
@@ -176,10 +167,65 @@ def govern_close_admit(seat):
             govern.close(it['id'], f'seat:{seat}', 'admitted')
 
 
+def dump(rows, as_json):
+    if as_json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+    return 0
+
+
 def cmd_memory(a):
-    roots = memory.all_stores() if not a.dir else [config.expand(a.dir)]
+    if a.action == 'list':
+        if a.all:
+            dirs = memory.all_stores()
+        elif a.globally:
+            dirs = [memory.global_dir()]
+        else:
+            seat = resolve_seat(a.seat) if a.seat else caller_seat()
+            dirs = [memory.global_dir(), memory.seat_dir(seat)]
+        rows = []
+        for d in dirs:
+            for r in memory.summary(d):
+                r['store'] = 'global' if memory.is_global(d) else seats.label(memory.seat_of_home(d.parent))
+                rows.append(r)
+        if a.json:
+            return dump(rows, True)
+        for r in rows:
+            tag = r['action'] + (' (pending)' if r['pending'] else '') if r['action'] else r['type']
+            when = r['expires'] and f"expires {r['expires']}" or r['verify'] and 'verify' or r['source'] and 'source' or ''
+            print(f"{r['store']:>14} {r['name']:28} {tag:16} {when:20} used {r['last_used'][:10] or '-':10} {r['description'][:70]}")
+        return 0
+    if a.action == 'promote':
+        for f in a.names:
+            dst = memory.promote(f)
+            own = memory.seat_of_home(Path(f).expanduser().parent.parent)
+            if own:
+                govern.tell(own, t('seatbox.promoted', f=Path(f).name, dst=dst))
+            print(dst)
+        store.commit('memory: promote to global')
+        return 0
+    if a.action in ('confirm', 'reject'):
+        if not human() and not user_said(a.quote):
+            print(t('cli.need-user-quote'))
+            return 1
+        from . import front
+        for name in a.names:
+            p = memory.global_dir() / f'{name}.md'
+            if not p.exists():
+                print(t('inbox.no-item', id=name))
+                continue
+            if a.action == 'reject':
+                p.unlink()
+            else:
+                raw, body = front.parse(p.read_text())
+                raw.pop('pending', None)
+                raw['confirmed'] = f'{store.today()} user: {a.quote}'
+                store.write_text(p, '---\n' + front.dump(raw) + '\n---\n' + body)
+        memory.index(memory.global_dir())
+        store.commit(f'memory: {a.action} {", ".join(a.names)}')
+        print(t('cli.done'))
+        return 0
     code = 0
-    for d in roots:
+    for d in (memory.all_stores() if not a.dir else [config.expand(a.dir)]):
         if a.action == 'index':
             memory.index(d)
         errors, warnings = memory.lint(d)
@@ -201,9 +247,23 @@ def cmd_todo(a):
         todo.approve(a.text)
         print(t('cli.done'))
         return 0
+    if a.action == 'assign':
+        seat = resolve_seat(a.seat)
+        todo.add(seat, a.text, a.done_when or 'waiting: user')
+        govern.tell(seat, t('seatbox.assigned', title=a.text))
+        print(t('cli.done'))
+        return 0
     if a.action == 'check':
         for r in todo.check_all():
-            print(f"[{r['state']}] {r['section']}: {r['title']} ({r['output']})")
+            print(f"[{r['state']}] {seats.label(r['seat'])}: {r['title']} ({r['output']})")
+        return 0
+    if a.action == 'list':
+        seat = resolve_seat(a.seat) if a.seat else caller_seat()
+        rows = todo.mine(seat)
+        if a.json:
+            return dump(rows, True)
+        for r in rows:
+            print(f"- {r['title']}  ({r.get('verify') and 'verify' or r.get('due') or r.get('waiting') and 'waiting' or '-'})")
         return 0
     code = 0
     for f in todo.all_files():
@@ -217,10 +277,17 @@ def cmd_norms(a):
     if a.action == 'render':
         print('\n'.join(norms.render(config.config().get('harnesses'))) or t('cli.nothing'))
         return 0
+    root = seats.project_root(os.getcwd())
+    if a.action == 'list':
+        rows = norms.coverage(root)
+        if a.json:
+            return dump(rows, True)
+        for r in rows:
+            print(f"{r['force']:9} {Path(r['file']).name}:{r['line']:<4} {r['text'][:90]}" + (f"  [{', '.join(r['rules'])}]" if r['rules'] else ''))
+        return 0
     code = 0
-    files = [norms.global_file()] + norms.project_files(seats.project_root(os.getcwd()))
-    for f in files:
-        k = norms.kind(f, seats.project_root(os.getcwd()))
+    for f in [norms.global_file()] + norms.project_files(root):
+        k = norms.kind(f, root)
         for x in norms.problems(f, k or 'project'):
             print(x)
             code = 1
@@ -234,29 +301,42 @@ def cmd_rules(a):
             print(f'FAIL {r} want={e} {ex}')
         print(t('doctor.selftest', n=len(fails)))
         return 1 if fails else 0
+    from .daily import rule_hits
+    hits = rule_hits()
     for r in rules.all_rules():
-        print(f'{r.id:26} {r.action:7} {r.source:18} {", ".join(sorted(r.on))}')
+        print(f'{r.id:26} {r.action:7} {r.source:16} hits(90d)={hits.get(r.id, 0):<4} {", ".join(sorted(r.on))}')
     return 0
 
 
 def cmd_import_memory(a):
-    """Copy notes from another directory into a store, in the house format (governance tool)."""
+    """Copy notes from another directory into global memory or a seat's memory (governance tool)."""
     from . import install
     src = config.expand(a.src)
-    target = memory.project_dir(a.project) if a.project else memory.global_dir()
+    target = memory.seat_dir(resolve_seat(a.seat)) if a.seat else memory.global_dir()
     n = 0
     for p in sorted(src.glob('*.md')):
         if p.name == 'MEMORY.md':
             continue
         fm, body = memory.parse(p)
         fm = fm or {}
-        typ = install.TYPE_MAP.get(fm.get('type', ''), 'project')
+        typ = install.TYPE_MAP.get(fm.get('type', ''), 'fact')
         extra = {k: fm[k] for k in memory.STALE_KEYS if fm.get(k)} or {'source': f'imported from {p} on {store.today()}'}
         memory.write_note(target, fm.get('name') or p.stem, fm.get('description', p.stem), typ, body, **extra)
         n += 1
     memory.index(target)
     store.commit(f'memory: import {n} notes from {src}')
     print(t('init.memory-imported', n=n, src=src, dst=target))
+    return 0
+
+
+def cmd_message(a):
+    if a.cmd == 'reply':
+        err = govern.reply(caller_seat(), a.id, a.text)
+        print(err or t('cli.done'))
+        return 1 if err else 0
+    seat = resolve_seat(a.seat)
+    mid = govern.ask(seat, a.text) if a.cmd == 'ask' else govern.tell(seat, a.text)
+    print(mid)
     return 0
 
 
@@ -308,18 +388,35 @@ def main(argv=None):
     p = sub.add_parser('grant')
     p.add_argument('quote')
     p = sub.add_parser('memory')
-    p.add_argument('action', nargs='?', choices=['lint', 'index'], default='lint')
+    p.add_argument('action', nargs='?', choices=['list', 'lint', 'index', 'promote', 'confirm', 'reject'], default='list')
+    p.add_argument('names', nargs='*')
     p.add_argument('--dir')
+    p.add_argument('--seat')
+    p.add_argument('--global', dest='globally', action='store_true')
+    p.add_argument('--all', action='store_true')
+    p.add_argument('--json', action='store_true')
+    p.add_argument('--quote', default='')
     p = sub.add_parser('todo')
-    p.add_argument('action', nargs='?', choices=['lint', 'check', 'approve'], default='lint')
+    p.add_argument('action', nargs='?', choices=['list', 'lint', 'check', 'approve', 'assign'], default='list')
+    p.add_argument('seat', nargs='?', default='')
     p.add_argument('text', nargs='?', default='')
+    p.add_argument('--done-when', dest='done_when', default='')
+    p.add_argument('--json', action='store_true')
     p = sub.add_parser('norms')
-    p.add_argument('action', nargs='?', choices=['check', 'render'], default='check')
+    p.add_argument('action', nargs='?', choices=['list', 'check', 'render'], default='list')
+    p.add_argument('--json', action='store_true')
     p = sub.add_parser('rules')
     p.add_argument('action', nargs='?', choices=['list', 'test'], default='list')
     p = sub.add_parser('import-memory')
     p.add_argument('src')
-    p.add_argument('--project')
+    p.add_argument('--seat')
+    for name in ('ask', 'tell'):
+        p = sub.add_parser(name)
+        p.add_argument('seat')
+        p.add_argument('text')
+    p = sub.add_parser('reply')
+    p.add_argument('id')
+    p.add_argument('text')
     sub.add_parser('version')
     sub.add_parser('help')
     a = ap.parse_args(argv)
@@ -329,7 +426,10 @@ def main(argv=None):
     if a.cmd == 'version':
         print(__version__)
         return 0
-    store.ensure_repo()
+    reading = {'doctor': None, 'status': None, 'rules': None, 'norms': ('list', 'check'), 'memory': ('list', 'lint'),
+               'todo': ('list', 'lint', 'check'), 'inbox': (None, 'list', 'show'), 'error': (None, 'list'), 'seat': (None, 'list')}
+    if a.cmd not in reading or (reading[a.cmd] is not None and getattr(a, 'action', None) not in reading[a.cmd]):
+        store.ensure_repo()  # only commands that write create the data directory
     if a.cmd == 'init':
         return cmd_init(a)
     if a.cmd == 'uninstall':
@@ -359,6 +459,10 @@ def main(argv=None):
         err = govern.grant(a.quote)
         print(err or t('cli.granted'))
         return 1 if err else 0
+    if a.cmd in ('ask', 'tell', 'reply'):
+        return cmd_message(a)
+    if a.cmd == 'todo' and a.action == 'approve' and not a.text:
+        a.text = a.seat
     return {'memory': cmd_memory, 'todo': cmd_todo, 'norms': cmd_norms, 'rules': cmd_rules,
             'import-memory': cmd_import_memory}[a.cmd](a)
 

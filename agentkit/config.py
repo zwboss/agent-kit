@@ -55,9 +55,9 @@ def policy():
     merged = json.loads(DEFAULT_POLICY.read_text())
     user = store.read_json(user_file, {})
     for name in user.get('packs', merged.get('packs', [])):
-        pack = PACKS / f'{name}.json'
-        if pack.exists():
-            merged = _merge(merged, json.loads(pack.read_text()))
+        settings = PACKS / name / 'settings.json'
+        if settings.exists():
+            merged = _merge(merged, json.loads(settings.read_text()))
     merged = _merge(merged, user)
     _cache.update(key=key, value=merged)
     return merged

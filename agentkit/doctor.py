@@ -40,8 +40,6 @@ def lines(cwd=None):
     for r, e, ex in fails[:10]:
         out.append(f'   - {r} want={e} {ex}')
     gn = norms.global_file()
-    text_lines = [x for x in gn.read_text().splitlines() if x.strip().startswith(('-', '*'))] if gn.exists() else []
-    out.append(t('doctor.text-only', n=len(text_lines)))
     out.append('')
     out.append(t('doctor.budgets'))
     cap = config.budget('global_norms')
@@ -49,13 +47,15 @@ def lines(cwd=None):
     root = seats.project_root(cwd or os.getcwd())
     for f in norms.project_files(root):
         out.append(f'  {f}: {len(f.read_text())}/{config.budget("project_norms")}')
-    for d in memory.stores(root):
+    for d in memory.all_stores():
         out.append(f'  {d}: {len(memory.notes(d))}/{config.budget("memory_notes")} {t("doctor.notes")}')
-    for f in todo.files(root):
-        counts = {}
-        for it in todo.parse(f):
-            counts[it['section']] = counts.get(it['section'], 0) + 1
-        out.append(f'  {f}: ' + (', '.join(f'{k}={v}/{config.budget("todo_items")}' for k, v in counts.items()) or '0'))
+    for f in todo.all_files():
+        out.append(f'  {f}: {len(todo.parse(f))}/{config.budget("todo_items")}')
+    cov = norms.coverage(root)
+    if cov:
+        from collections import Counter
+        c = Counter(r['force'] for r in cov)
+        out.append(t('doctor.norm-force', counts=', '.join(f'{k}={v}' for k, v in sorted(c.items()))))
     items = govern.open_items()
     out.append('')
     out.append(t('doctor.inbox', n=len(items), b=sum(1 for x in items if x.get('blocking'))))

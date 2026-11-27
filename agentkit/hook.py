@@ -57,6 +57,7 @@ def on_session_start(e, s, ctx):
         lines.append(seat_line(ctx, status))
     if config.feature('norms'):
         lines += norms.session_text(e['harness'], ctx['project'])
+        lines.append(t('session.precedence'))
     budget = config.budget('session_total') or 10000
     if config.feature('memory'):
         lines.append(memory_line(ctx, budget // 3))
@@ -65,6 +66,7 @@ def on_session_start(e, s, ctx):
     if ctx['governance']:
         lines += inbox_lines()
     lines += mine_pending(ctx)
+    lines += seat_messages(ctx)
     if e.get('reason') == 'compact':
         lines.append(t('session.after-compact', seat=who(ctx)))
     lines += daily_lines(ctx, s)
@@ -87,18 +89,27 @@ def seat_line(ctx, status):
 
 
 def memory_line(ctx, budget):
-    idx = memory.index_text(ctx['project'], budget)
-    how = t('memory.how', glob=memory.global_dir(), proj=memory.project_dir(ctx['project']) if ctx['project'] else '-')
+    idx = memory.index_text(ctx['seat'], budget)
+    key = 'memory.how-governance' if ctx['governance'] else 'memory.how'
+    how = t(key, glob=memory.global_dir(), mine=memory.seat_dir(ctx['seat']))
     return (idx + '\n' + how) if idx else how
 
 
 def todo_lines(ctx):
-    items = todo.mine(ctx['seat'], ctx['project'])
-    files = ', '.join(str(f) for f in todo.files(ctx['project']))
-    head = t('todo.how', files=files, section=todo.section_of(ctx['seat']))
+    items = todo.mine(ctx['seat'])
+    head = t('todo.how', file=todo.file_of(ctx['seat']))
     if not items:
         return [head]
     return [head, t('todo.mine', n=len(items)) + ''.join(f"\n- {it['title'][:100]}" for it in items[:10])]
+
+
+def seat_messages(ctx):
+    """What governance told or asked this seat since its last message."""
+    msgs = govern.deliver(ctx['seat'])
+    if not msgs:
+        return []
+    return [t('seatbox.head', n=len(msgs)) + ''.join(
+        f"\n- {m['id']} " + (t('seatbox.question') if m['kind'] == 'question' else '') + m['text'] for m in msgs)]
 
 
 def inbox_lines():
@@ -118,7 +129,7 @@ def mine_pending(ctx):
 def daily_lines(ctx, s):
     st = store.read_json(store.state('daily.json'), {})
     rows = [x for x in st.get('todo', []) if x['state'] in ('changed', 'due', 'stale', 'unapproved')
-            and x['section'] == todo.section_of(ctx['seat'])]
+            and x.get('seat') == ctx['seat']]
     if not rows or s.get('daily_told') == st.get('checked'):
         return []
     s['daily_told'] = st.get('checked')
@@ -130,8 +141,15 @@ def on_user_turn(e, s, ctx):
     r = {'inject': []}
     pats = config.policy().get('patterns', {})
     said = e.get('prompt', '')
-    if said and not said.lstrip().startswith('<') and pats.get('correction') and re.search(pats['correction'], said, re.I):
-        govern.record_error('correction', ctx['seat'], ctx['project'], said=said)
+    flags = []
+    if said and not said.lstrip().startswith('<'):
+        if pats.get('correction') and re.search(pats['correction'], said, re.I):
+            flags.append('correction')
+            govern.record_error('correction', ctx['seat'], ctx['project'], said=said)
+        if pats.get('standing') and re.search(pats['standing'], said, re.I):
+            flags.append('standing')
+        store.append_line(store.state('prompts.jsonl'), json.dumps(
+            {'t': store.now(), 'seat': ctx['seat'], 'flags': flags, 'prompt': said[:600]}, ensure_ascii=False))
     for f, text in norms.changes(s, ctx['project']):
         r['inject'].append(t('norms.changed', f=f) + f'\n<updated-norms path="{f}">\n{text}\n</updated-norms>')
     r['inject'] += session.take(s)
@@ -142,6 +160,7 @@ def on_user_turn(e, s, ctx):
             s['inbox_told'] = key
             r['inject'] += inbox_lines()
     r['inject'] += daily_lines(ctx, s)
+    r['inject'] += seat_messages(ctx)
     return r
 
 
@@ -159,9 +178,15 @@ def on_before_tool(e, s, ctx):
     for rule, msg in reminders:
         session.queue(s, f'[{rule}] {msg}')
     if not blocks:
-        for st, f, name, desc in memory.recall(e.get('tool'), ctx['project']):
+        for st, f, name, desc in memory.recall(e.get('tool'), ctx['seat']):
             if session.once(s, f'recall:{st}/{f}'):
                 session.queue(s, t('memory.recall', name=name, desc=desc, path=Path(st) / f))
+                memory.mark_used(Path(st) / f)
+    tl = e.get('tool') or {}
+    if tl.get('kind') == 'read':
+        for p in tl.get('paths', []):
+            if memory.store_of(p):
+                memory.mark_used(p)
     return {'block': blocks}
 
 
@@ -169,6 +194,7 @@ def changed_since(since, project_root):
     """Memory, to-do, norm and policy files modified since `since`: writes made by shell commands
     (printf > file, sed -i, mv) never show up as a file-write tool."""
     files = [norms.global_file(), store.path('policy.json')] + norms.project_files(project_root) + todo.all_files()
+    files += [p for p in store.path('seats').glob('*/todo.md')] if store.path('seats').exists() else []
     for d in memory.all_stores():
         files += memory.notes(d)
     out = []
@@ -200,10 +226,14 @@ def on_after_tool(e, s, ctx):
             s['touched_durable'] = True
             if config.feature('memory'):
                 feedback += memory.after_write(p, me)
+                if memory.is_global(memory.store_of(p)):
+                    feedback += govern.hold_new_rule(p)
+            tell_owner(p, ctx)
         elif todo.is_todo_file(p):
             s['touched_todo'] = True
             if config.feature('todo'):
                 feedback += todo.after_write(p, me)
+            tell_owner(p, ctx)
         else:
             k = norms.kind(p, ctx['project']) if config.feature('norms') else None
             if k:
@@ -233,6 +263,13 @@ def on_after_tool(e, s, ctx):
         return {}
     r['inject'] = session.take(s)
     return r
+
+
+def tell_owner(p, ctx):
+    """Governance changed a seat's own memory or to-dos: that seat hears about it at its next message."""
+    own = memory.owner(p)
+    if own and own not in ('global', ctx['seat']) and not own.startswith('seat-dir:'):
+        govern.tell(own, t('seatbox.changed', f=Path(p).name, by=who(ctx)), ref=str(p))
 
 
 def shell_effects(cmd, s, ctx):

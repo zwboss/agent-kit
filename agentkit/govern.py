@@ -19,11 +19,12 @@ ERRORS = ('governance', 'errors.json')
 BLOCKING = ('admit', 'selfcheck')
 LEAVES = {
     'admit': ['seat'], 'admit-review': ['seat'],
-    'proposal': ['rule', 'norm', 'memory', 'skill', 'reason'],
-    'error': ['rule', 'norm', 'memory', 'reason'],
-    'escalate': ['rule', 'norm', 'reason'],
-    'memory-daily': ['done'], 'selfcheck': ['rule', 'fix', 'retire', 'todo', 'reason'],
-    'misblock': ['rule', 'reason'], 'crossseat': ['todo'], 'digest': ['relayed'], 'unapproved': ['reason', 'done'],
+    'proposal': ['memory', 'norm', 'skill', 'reason'],
+    'error': ['memory', 'norm', 'reason'],
+    'escalate': ['memory', 'norm', 'reason'],
+    'daily-review': ['done'], 'selfcheck': ['memory', 'fix', 'retire', 'todo', 'reason'],
+    'misblock': ['memory', 'reason'], 'crossseat': ['todo'], 'digest': ['relayed'], 'unapproved': ['reason', 'done'],
+    'confirm': ['done'], 'reply': ['done', 'memory', 'norm', 'reason'],
 }
 PROTECTED_KEYS = ('strict', 'governance_seat', 'permissions', 'inherit_dir_sessions')
 
@@ -53,7 +54,7 @@ def add(kind, text, seat='', project='', ref='', dedupe=''):
         d['items'].append(dict(id=iid, kind=kind, text=text[:1500], seat=seat, project=project, ref=ref, dedupe=dedupe,
                                created=store.now(), created_unix=time.time(), status='open', blocking=kind in BLOCKING))
     store.commit(f'inbox: {iid} {kind}')
-    if kind in BLOCKING or kind == 'memory-daily':
+    if kind in BLOCKING or kind == 'daily-review':
         notify(t('inbox.notify', id=iid, kind=kind, text=text[:200]))
     return iid
 
@@ -71,16 +72,6 @@ def check_left(item, left, note):
     if kind == 'seat':
         from . import seats
         return '' if ref in seats.registry()['seats'] else t('inbox.no-seat', ref=ref)
-    if kind == 'rule':
-        from . import rules
-        r = next((x for x in rules.all_rules() if x.id == ref), None)
-        if not r:
-            return t('inbox.no-rule', ref=ref)
-        if r.source == 'policy' and rules.missing_fields({'fields': r.fields}):
-            return t('inbox.rule-fields', ref=ref)
-        if not any(expect == 'block' for _, expect in r.examples) and r.source != 'builtin':
-            return t('inbox.rule-examples', ref=ref)
-        return ''
     if kind in ('norm', 'memory', 'skill', 'fix'):
         p = Path(ref).expanduser()
         if not p.exists():
@@ -110,7 +101,12 @@ def close(iid, left, note='', who='governance'):
         it.update(status='closed', left=left, note=note, closed=store.now(), by=who)
         if it.get('ref', '').startswith('E-'):
             land_error(it['ref'], left)
+        done = dict(it)
     store.commit(f'inbox: close {iid} ({left})', who)
+    if done.get('seat') and done['kind'] in ('proposal', 'crossseat', 'error', 'escalate', 'reply'):
+        from . import seats
+        if not seats.is_governance(done['seat']):
+            tell(done['seat'], t('seatbox.closed', id=iid, kind=done['kind'], left=left, note=note[:200]), ref=iid)
     return ''
 
 
@@ -122,13 +118,67 @@ def prune_inbox(days=90):
 
 def notify(text):
     """Push a line to the governance seat when the user's environment can (policy notify_command)."""
-    cmd = config.policy().get('notify_command') or ''
-    if not cmd:
-        return
     from . import seats
-    g = seats.governance().partition(':')[2]
+    push(seats.governance(), text)
+
+
+# ------------------------------------------------------------ messages between governance and a seat
+
+def seatbox(seat):
+    from .memory import seat_home
+    return seat_home(seat) / 'inbox.json'
+
+
+def tell(seat, text, ref='', kind='notice'):
+    """A line for a seat, shown at its next message (and pushed when the environment can)."""
+    with store.update_json(seatbox(seat)) as d:
+        d.setdefault('next', 1)
+        d.setdefault('items', [])
+        mid = f"{'Q' if kind == 'question' else 'N'}-{d['next']:04d}"
+        d['next'] += 1
+        d['items'].append(dict(id=mid, kind=kind, text=text[:1500], ref=ref, created=store.now(), delivered=False, answered=False))
+    push(seat, text)
+    return mid
+
+
+def ask(seat, text):
+    return tell(seat, text, kind='question')
+
+
+def deliver(seat):
+    """Undelivered messages for a seat; marks them delivered."""
+    out = []
+    p = seatbox(seat)
+    if not p.exists():
+        return out
+    with store.update_json(p) as d:
+        for it in d.get('items', []):
+            if not it.get('delivered'):
+                it['delivered'] = True
+                out.append(dict(it))
+        d['items'] = [x for x in d.get('items', []) if not x.get('delivered') or
+                      (x['kind'] == 'question' and not x.get('answered'))][-50:]
+    return out
+
+
+def reply(seat, qid, text):
+    p = seatbox(seat)
+    with store.update_json(p) as d:
+        q = next((x for x in d.get('items', []) if x['id'] == qid), None)
+        if not q:
+            return t('inbox.no-item', id=qid)
+        q['answered'] = True
+    add('reply', t('seatbox.reply', id=qid, q=q['text'][:300], a=text[:800]), seat, ref=qid)
+    return ''
+
+
+def push(seat, text):
+    """Push to a running seat through the user's notify_command, when there is one."""
+    cmd = config.policy().get('notify_command') or ''
+    if not cmd or not seat.startswith('name:'):
+        return
     try:
-        subprocess.run(cmd.replace('{seat}', shlex.quote(g)).replace('{text}', shlex.quote(text)), shell=True,
+        subprocess.run(cmd.replace('{seat}', shlex.quote(seat[5:])).replace('{text}', shlex.quote(text[:300])), shell=True,
                        timeout=15, capture_output=True)
     except (OSError, subprocess.TimeoutExpired):
         pass
@@ -167,8 +217,8 @@ def land_error(eid, left):
                 kind, _, ref = left.partition(':')
                 it['status'] = 'closed' if kind == 'reason' else 'landed'
                 it['landed_as'] = left
-                if kind == 'rule' and not it.get('key'):
-                    it['key'] = ref
+                if kind == 'memory' and not it.get('key'):
+                    it['key'] = Path(ref).stem
 
 
 def classify(eid, key):
@@ -216,6 +266,48 @@ def granted():
     return g.get('until', 0) > time.time()
 
 
+def hold_new_rule(path):
+    """With policy "confirm_new_rules", a new global rule waits for the user: it runs as a trial (records
+    what it would have done) until `agent-kit memory confirm <name> --quote "<the user's words>"`.
+    A rule whose `confirmed:` quotes a recent user message is taken as confirmed already."""
+    from . import front, memory
+    if not config.policy().get('confirm_new_rules'):
+        return []
+    p = Path(path)
+    if not p.exists():
+        return []
+    raw, body = front.parse(p.read_text())
+    fm = front.flat(raw or {})
+    if not memory.triggered(fm) or fm.get('pending') or fm.get('action', 'remind') not in ('block', 'remind'):
+        return []
+    rel = p.resolve().relative_to(store.home().resolve())
+    existed = store.git('cat-file', '-e', f'HEAD:{rel}').returncode == 0
+    if existed and fm.get('confirmed'):
+        return []
+    quote = str(fm.get('confirmed', ''))
+    if quote and user_said(quote.split(':', 1)[-1].strip(' "')):
+        return []
+    raw['pending'] = True
+    store.write_text(p, '---\n' + front.dump(raw) + '\n---\n' + body)
+    store.commit(f'memory: {p.name} waits for the user', 'agent-kit')
+    add('confirm', t('confirm.new', name=fm.get('name', p.stem)), dedupe='confirm')
+    return [t('confirm.held', name=fm.get('name', p.stem))]
+
+
+def user_said(quote, seat=None, minutes=30):
+    """The quote appears in a user message of the last `minutes` (of `seat` when given)."""
+    quote = (quote or '').strip()
+    if len(quote) < 4:
+        return False
+    fresh = time.time() - minutes * 60
+    d = store.state('sessions')
+    for f in d.glob('*.json') if d.exists() else []:
+        s = store.read_json(f, {})
+        if s.get('turn_start', 0) > fresh and quote in s.get('prompt', '') and (seat is None or s.get('seat') == seat):
+            return True
+    return False
+
+
 def protected_part(pol):
     out = {k: pol.get(k) for k in PROTECTED_KEYS}
     out['builtin_overrides'] = {k: v for k, v in (pol.get('rule_overrides') or {}).items() if k.startswith('AK-')}
@@ -252,27 +344,8 @@ def guard_policy_write(path):
 
 
 def policy_problems(pol):
-    from . import rules
-    out = []
-    for spec in pol.get('rules', []):
-        if not spec.get('id'):
-            out.append(t('policy.no-id'))
-            continue
-        miss = rules.missing_fields(spec)
-        if miss:
-            out.append(t('policy.fields', id=spec['id'], missing=', '.join(miss)))
-        if spec.get('action', 'block') != 'off' and not (spec.get('examples') or {}).get('block'):
-            out.append(t('policy.examples', id=spec['id']))
-        for k in ('match', 'unless'):
-            if spec.get(k):
-                try:
-                    re.compile(spec[k])
-                except re.error as exc:
-                    out.append(t('policy.regex', id=spec['id'], err=str(exc)))
-    if not out:
-        fails = [f for f in rules.self_test() if f[0] in {s.get('id') for s in pol.get('rules', [])}]
-        out += [t('policy.example-fails', id=r, expect=e, ex=ex) for r, e, ex in fails]
-    return out
+    """policy.json holds settings only; rules live in global memory."""
+    return [t('policy.rules-moved')] if pol.get('rules') else []
 
 
 # ------------------------------------------------------------ weekly digest

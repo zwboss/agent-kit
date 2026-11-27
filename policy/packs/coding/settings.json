@@ -1,0 +1,7 @@
+{
+ "rule_overrides": {
+  "AK-push-ci": {
+   "action": "block"
+  }
+ }
+}

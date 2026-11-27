@@ -225,7 +225,8 @@ def transcript_cwd(project_dir):
     return ''
 
 
-TYPE_MAP = {'user': 'user', 'project': 'project', 'reference': 'reference', 'feedback': 'decision', 'decision': 'decision'}
+TYPE_MAP = {'user': 'user', 'project': 'fact', 'fact': 'fact', 'reference': 'reference', 'feedback': 'decision',
+            'decision': 'decision', 'rule': 'decision'}
 
 
 def consolidate(dry=False):
@@ -261,16 +262,17 @@ def consolidate(dry=False):
         if d.parent.parent == Path.home() / '.claude' / 'projects':
             cwd = transcript_cwd(d.parent)
             root = seats.project_root(cwd) if cwd and Path(cwd).exists() else ''
-        target = memory.project_dir(root) if root else memory.global_dir()
+        # A Claude project's memory becomes that project's seat memory; a shared folder becomes global memory.
+        target = memory.seat_dir(f'dir:{root}') if root else memory.global_dir()
         n = 0
         for p in sorted(d.glob('*.md')):
             if p.name == 'MEMORY.md':
                 continue
             fm, body = memory.parse(p)
             fm = fm or {}
-            name = re.sub(r'[^\w-]+', '-', fm.get('name') or p.stem).strip('-') or p.stem
-            typ = TYPE_MAP.get(fm.get('type', ''), 'project')
-            memory.write_note(target, name, fm.get('description', '')[:300] or name, typ, body,
+            name = re.sub(r'[^\w-]+', '-', str(fm.get('name') or p.stem)).strip('-') or p.stem
+            typ = TYPE_MAP.get(fm.get('type', ''), 'fact')
+            memory.write_note(target, name, str(fm.get('description', ''))[:300] or name, typ, body,
                               source=f'imported from {p} on {store.today()}')
             if fm.get('type') == 'feedback':
                 rules_like.append(f'{target / (name + ".md")}')

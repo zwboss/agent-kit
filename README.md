@@ -7,8 +7,9 @@ Codex and Antigravity, from one install.
 
 - **Norms** (what to always or never do) live in one file and are rendered into each harness's own
   instruction file. What code can check becomes a hook that blocks; only judgment stays as text.
-- **Memory** is one fact per file, global or per project, checked on every write (format, size, no
-  secrets, no rules hiding in memory, and *what would make this note wrong*), indexed and committed to git.
+- **Memory** has two layers: each session (seat) keeps its own, and a governance session curates global
+  memory that holds everywhere — including the rules. One fact per file, checked on every write (format,
+  size, no secrets, and *what would make this note wrong*), indexed and committed to git.
 - **To-dos** say how to tell they are done (a read-only command, a date, or "waiting for the user") and are
   checked every day. A promise in a reply ("after the build I'll check…") cannot end the turn unrecorded.
 - **Mistakes feed back.** Corrections, blocks, retractions, reverts and repeated work are recorded; a
@@ -56,33 +57,44 @@ Per harness, without `init`:
 
 ## How it works
 
-| | Norms | Memory | To-dos |
+Three layers, highest first; on a conflict the higher one wins and governance fixes the lower one.
+
+| | Norms | Global memory | Seat memory |
 |---|---|---|---|
-| Where | `~/.agent-kit/norms.md`, the project's `AGENTS.md` | `~/.agent-kit/global/memory/`, `~/.agent-kit/projects/<project>/memory/` | `global/todo.md`, `projects/<project>/todo.md` |
-| Read | every session, in full (size-capped) | the index; full notes on demand; a note that mentions a path you are about to touch is recalled | your seat's open items at session start |
-| Written by | the governance session only | any session, checked on write | any session, in its own section |
-| Kept true by | hooks for what code can see; corrections for the rest | daily: expired, contradicting, duplicate notes go to governance | daily: verify commands, due dates, stale items |
+| Where | `~/.agent-kit/norms.md` (rendered into CLAUDE.md, AGENTS.md, GEMINI.md), the project's `AGENTS.md` | `~/.agent-kit/global/memory/` | `~/.agent-kit/seats/<seat>/memory/` |
+| Written by | the governance session | the governance session | that seat |
+| Holds for | every seat | every seat | that seat |
+| Shows up | every session, in full | entries without a trigger in the startup index; entries with a trigger when it fires — as a reminder or a block | in that seat's startup index |
+| Kept true by | daily review: what enforces each norm, text-only norms | daily review: expired, failed verify, rules that never fire, rules waiting for your OK | daily review: expired, rule-like lines, facts several seats share (promoted to global) |
+
+**Rules are global memory with a trigger.** One Markdown file each, Hookify-style: `when` (an event plus a
+regex, conditions or paths), `action` (`remind` or `block`), the three registry fields, examples that must
+block or pass, and the message as the body. A norm names the rules that enforce it — `(rules: no-force-push)`
+— so `agent-kit norms list` shows each norm's real strength. Built-in rules hold for anyone (never skip
+commit hooks, never force-push, never print private keys, never hide a test's exit code behind a pipe,
+never edit a running shell script in place, promises become to-dos, standing instructions get written
+down); complex checks are Python scripts in `~/.agent-kit/rules/`; the daily run self-tests every example.
+With `"confirm_new_rules": true` a new rule runs as a trial until you agree. Optional packs add ready-made
+rules: `"packs": ["coding"]` (no staged secrets, no `curl | sh`, a push is done only when CI passes),
+`"research"` (raw data is read-only, claims name their result files), `"ops"` (production commands only
+from the seat holding the ops permission).
+
+**To-dos** are per seat (`~/.agent-kit/seats/<seat>/todo.md`); each says how to tell it is done and is
+checked daily.
 
 **Tiers unfold as you use it.** Tier 0: one session — everything runs in the background. Tier 1: a second
 session or project appears — it is admitted automatically and reviewed later. Tier 2 (opt-in, `"strict":
 true` in your policy): new sessions are read-only until admitted, and you can name seats that alone hold a
 permission (for example the one session allowed to touch production).
 
-**Rules** come from three places: built-in rules that hold for anyone (never skip commit hooks, never
-force-push, never print private keys, never hide a test's exit code behind a pipe, never edit a running
-shell script in place, promises become to-dos, standing instructions get written down), declarative rules
-in your `policy.json`, and your own Python rule scripts in `~/.agent-kit/rules/`. Each rule records whether
-a mistake can be undone, the evidence that it happens, and how it is detected, and carries examples that
-must block or pass; the daily run self-tests all of them. Optional packs add ready-made rules:
-`"packs": ["coding"]` (no staged secrets, no `curl | sh`, a push is done only when CI passes), `"research"`
-(raw data is read-only, claims name their result files), `"ops"` (production commands only from the seat
-holding the ops permission).
-
 **The governance inbox.** Code files anything that needs judgment: new seats, proposed rules,
-corrections, failed self-tests, suspected false blocks, work for another seat, daily memory review,
-the weekly digest. An item closes only by naming what it left behind (a registered seat, a rule with
-tests, a changed norm or note, a to-do, or a written reason). The governance session cannot loosen its
-own constraints without your words (`agent-kit grant "<what you said>"`).
+corrections, failed self-tests, suspected false blocks, work for another seat, rules waiting for your OK,
+seats' answers, the daily review (norms, global memory, every seat's memory, and a look-back over
+yesterday's corrections), the weekly digest. An item closes only by naming what it left behind. Only the
+governance session reviews, and it works with the seats: a seat whose memory or to-dos it changes is told
+at its next message, it can ask a seat (`agent-kit ask <seat> "…"`; the seat answers with `agent-kit reply`),
+and a seat hears how its proposals were landed. The governance session cannot loosen its own constraints
+without your words (`agent-kit grant "<what you said>"`).
 
 Details: [DESIGN.md](DESIGN.md) (Chinese), [governance](docs/governance.png), [the three loops](docs/loops.png).
 
@@ -99,17 +111,24 @@ All three harnesses were tested live (block, startup context, feedback after a b
 
 ## Commands
 
+In Claude Code: `/agent-kit:memory` (show and manage memory), `/agent-kit:learn` (look back over the
+conversation and keep what matters, after you pick), `/agent-kit:todo`, `/agent-kit:review` (governance).
+In Codex and Antigravity ask for the same; the bundled skill has the steps.
+
 ```
-agent-kit doctor                 installation, rules per harness, budgets
-agent-kit propose "<rule>"       a work session hands a rule to governance (--kind crossseat for work for another seat)
-agent-kit inbox [show|close]     the governance inbox
-agent-kit seat [list|admit|...]  seats and duties
-agent-kit rules [list|test]      rules and their self-test
-agent-kit todo [lint|check]      to-dos
-agent-kit memory [lint|index]    memory
-agent-kit daily                  what the scheduled job runs
-agent-kit off / on               pause or resume for this project (the user's words are required when an agent runs it)
-agent-kit uninstall              remove the plugin and the schedule; your data stays
+agent-kit doctor                      installation, rules per harness, what enforces each norm, budgets
+agent-kit memory list [--all|--json]  memory with status: expiry, last use, pending rules
+agent-kit memory promote <file>       move a seat's entry into global memory (governance)
+agent-kit memory confirm <name>       let a trial rule take effect, with the user's words (--quote)
+agent-kit norms list                  each norm and its real strength
+agent-kit propose "<what and why>"    a seat hands something to governance (--kind crossseat: work for another seat)
+agent-kit ask|tell <seat> "<text>"    governance asks or tells a seat; the seat answers with agent-kit reply <id>
+agent-kit inbox [show|close]          the governance inbox
+agent-kit todo [list|check]           to-dos
+agent-kit rules [list|test]           rules with hits, and their self-test
+agent-kit daily                       what the scheduled job runs
+agent-kit off / on                    pause or resume for this project (the user's words are required when an agent runs it)
+agent-kit uninstall                   remove the plugin and the schedule; your data stays
 ```
 
 ## Development

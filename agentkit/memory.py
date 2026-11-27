@@ -1,28 +1,35 @@
-"""Memory: facts from working together, one file per fact, a global store and one store per project.
+"""Memory, in two layers under the norms (CLAUDE.md, highest):
 
-A note is Markdown with frontmatter:
+- Global memory (~/.agent-kit/global/memory/): curated by the governance seat, true for every seat. An
+  entry may carry a trigger (`when`) and a strength (`action`: remind | block) — these are the rules.
+- Seat memory (~/.agent-kit/seats/<seat>/memory/): each seat's own facts, written by that seat. Plain
+  facts only; anything that should hold everywhere is promoted to global memory by governance.
+
+An entry is Markdown with frontmatter:
     ---
-    name: short-slug            (equals the file name)
-    description: one line       (shown in the index; keep it short)
+    name: short-slug                 (equals the file name)
+    description: one line            (shown in the index)
     metadata:
-      type: user | decision | project | reference
-    verify: <command>           \\
-    expires: YYYY-MM-DD          | at least one: what makes this note wrong
-    source: <who decided, when>  |
-    evidence: <path>            /
-    topic: optional-topic       (decisions on the same topic are compared)
+      type: user | fact | decision | reference | rule
+    verify: <command> | expires: YYYY-MM-DD | source: <who, when> | evidence: <path>   (what makes it wrong)
+    when:                            (global only: when it should appear)
+      event: shell | write | reply | prompt | all
+      pattern: <regex>               (and/or match, unless, paths, conditions: [{field, operator, pattern}])
+    action: remind | block           (global only; default remind when `when` is set)
+    fields: {reversible, evidence, detect}            (required with an action)
+    examples: {"block": [...], "pass": [...]}         (required with an action; run daily)
     ---
-Rules never live in memory: a line that reads like a rule goes to the norms. MEMORY.md is generated.
+    The fact, or what the agent is told when the entry fires.
+MEMORY.md is generated: entries without a trigger. Entries with a trigger appear when it fires.
 """
 import hashlib
-import json
 import re
 from pathlib import Path
 
-from . import config, store
+from . import config, front, store
 from .i18n import t
 
-TYPES = ('user', 'decision', 'project', 'reference')
+TYPES = ('user', 'fact', 'decision', 'reference', 'rule')
 STALE_KEYS = ('verify', 'expires', 'source', 'evidence')
 APPEND = re.compile(r'已改为|改为了|之前是|此前的规则|已被取代|已推翻|superseded|replaces the earlier|previously|no longer applies|'
                     r'was changed to', re.I)
@@ -31,47 +38,99 @@ DIRECTIVE = re.compile(r'不要|不能|禁止|必须|一律|务必|绝不|\b[Nn]
 SECRET = re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{30,}\b|'
                     r'\bsk-[A-Za-z0-9_-]{20,}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}\b')
 MENTION = re.compile(r'`([^`\s]{3,120})`|(?<![\w`])((?:~|/)[\w.@+-]+(?:/[\w.@+-]+)+)')
+ACTIONS = ('remind', 'block', 'trial', 'off')
 
+
+# ------------------------------------------------------------------ where
 
 def global_dir():
     return store.path('global', 'memory')
 
 
-def project_key(root):
-    root = str(Path(root).resolve())
-    return f'{Path(root).name}-{hashlib.sha1(root.encode()).hexdigest()[:6]}'
+def seat_key(seat):
+    kind, _, key = seat.partition(':')
+    if kind == 'name':
+        slug = re.sub(r'[^\w-]+', '-', key).strip('-') or 'seat'
+        return f'{slug}-{hashlib.sha1(key.encode()).hexdigest()[:4]}'
+    root = str(Path(key).resolve()) if key else ''
+    return f'{Path(root).name or "root"}-{hashlib.sha1(root.encode()).hexdigest()[:6]}'
 
 
-def project_home(root):
-    d = store.path('projects', project_key(root))
-    meta = d / 'project.json'
+def seat_home(seat):
+    d = store.path('seats', seat_key(seat))
+    meta = d / 'seat.json'
     if not meta.exists():
-        store.write_json(meta, {'root': str(Path(root).resolve())})
+        store.write_json(meta, {'seat': seat})
     return d
 
 
-def project_dir(root):
-    return project_home(root) / 'memory'
+def seat_dir(seat):
+    d = seat_home(seat) / 'memory'
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
-def stores(project_root=None):
+def seat_of_home(d):
+    return store.read_json(Path(d) / 'seat.json', {}).get('seat', '')
+
+
+def stores(seat=None):
+    return [global_dir()] + ([seat_dir(seat)] if seat else [])
+
+
+def all_stores():
     out = [global_dir()]
-    if project_root:
-        out.append(project_dir(project_root))
+    root = store.path('seats')
+    if root.exists():
+        out += sorted(p / 'memory' for p in root.iterdir() if (p / 'memory').is_dir())
     return out
 
 
+def owner(path):
+    """'global' for global memory, the seat id for a seat's memory or to-dos, '' otherwise."""
+    try:
+        rp = Path(path).expanduser().resolve()
+        rel = rp.relative_to(store.home().resolve())
+    except (ValueError, OSError):
+        return ''
+    parts = rel.parts
+    if parts[:2] == ('global', 'memory'):
+        return 'global'
+    if len(parts) >= 2 and parts[0] == 'seats':
+        return seat_of_home(store.home() / 'seats' / parts[1]) or f'seat-dir:{parts[1]}'
+    return ''
+
+
+def store_of(path):
+    """The memory store a written path belongs to, or None."""
+    rp = Path(path).expanduser()
+    try:
+        rp = rp.resolve()
+        rp.relative_to(store.home().resolve())
+    except (ValueError, OSError):
+        return None
+    if rp.suffix == '.md' and rp.parent.name == 'memory' and rp.name != 'MEMORY.md':
+        return rp.parent
+    return None
+
+
+def is_global(d):
+    try:
+        return Path(d).resolve() == global_dir().resolve()
+    except OSError:
+        return False
+
+
+# ------------------------------------------------------------------ read
+
 def parse(p):
-    text = Path(p).read_text(errors='replace')
-    m = re.match(r'---\n(.*?)\n---\n?', text, re.S)
-    if not m:
-        return None, text
-    fm = {}
-    for line in m.group(1).splitlines():
-        k = re.match(r'\s*([A-Za-z_]+):\s*(.*)$', line)
-        if k and k.group(2).strip():
-            fm[k.group(1)] = k.group(2).strip().strip('"').replace('\\"', '"')
-    return fm, text[m.end():]
+    """(flat frontmatter or None, body). Flat: metadata.* lifted to the top (type, source, ...)."""
+    raw, body = front.parse(Path(p).read_text(errors='replace'))
+    return (front.flat(raw) if raw is not None else None), body
+
+
+def parse_raw(p):
+    return front.parse(Path(p).read_text(errors='replace'))
 
 
 def notes(d):
@@ -79,13 +138,23 @@ def notes(d):
     return sorted(p for p in d.glob('*.md') if p.name != 'MEMORY.md') if d.exists() else []
 
 
+def triggered(fm):
+    return bool(fm and (fm.get('when') or fm.get('action')))
+
+
 def index(d):
     d = Path(d)
-    rows = []
+    rows, later = [], 0
     for p in notes(d):
         fm, _ = parse(p)
-        if fm and fm.get('name'):
-            rows.append(f"- [{fm['name']}]({p.name}) — {fm.get('description', '')}")
+        if not fm or not fm.get('name'):
+            continue
+        if triggered(fm):
+            later += 1
+            continue
+        rows.append(f"- [{fm['name']}]({p.name}) — {fm.get('description', '')}")
+    if later:
+        rows.append(t('memory.triggered-count', n=later))
     text = '\n'.join(rows) + ('\n' if rows else '')
     target = d / 'MEMORY.md'
     if d.exists() and (not target.exists() or target.read_text() != text):
@@ -94,14 +163,17 @@ def index(d):
     return False
 
 
+# ------------------------------------------------------------------ check
+
 def lint(d):
     errors, warnings = [], []
     d = Path(d)
+    glob = is_global(d)
     max_notes, max_desc, max_note = config.budget('memory_notes'), config.budget('memory_description'), config.budget('memory_note')
     ns = notes(d)
-    if max_notes and len(ns) > max_notes:
-        errors.append(t('memory.too-many', n=len(ns), cap=max_notes, dir=d))
-    names = {}
+    plain = [p for p in ns if not triggered(parse(p)[0])]
+    if max_notes and len(plain) > max_notes:
+        errors.append(t('memory.too-many', n=len(plain), cap=max_notes, dir=d))
     for p in ns:
         fm, body = parse(p)
         if fm is None:
@@ -112,67 +184,88 @@ def lint(d):
                 errors.append(t('memory.missing', f=p.name, key=key))
         if fm.get('name') and fm['name'] != p.stem:
             errors.append(t('memory.name-mismatch', f=p.name, name=fm['name']))
-        if fm.get('type') == 'feedback':
-            errors.append(t('memory.rule-type', f=p.name))
-        elif fm.get('type') and fm['type'] not in TYPES:
-            errors.append(t('memory.bad-type', f=p.name, type=fm['type'], types=', '.join(TYPES)))
-        if not any(fm.get(k) for k in STALE_KEYS):
+        typ = fm.get('type')
+        if typ == 'project':
+            typ = 'fact'
+        if typ and typ not in TYPES:
+            errors.append(t('memory.bad-type', f=p.name, type=typ, types=', '.join(TYPES)))
+        if not any(fm.get(k) for k in STALE_KEYS) and not (fm.get('fields') or {}).get('evidence'):
             errors.append(t('memory.no-stale', f=p.name))
-        if fm.get('expires') and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', fm['expires']):
+        if fm.get('expires') and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(fm['expires'])):
             errors.append(t('memory.bad-date', f=p.name))
-        if max_desc and len(fm.get('description', '')) > max_desc:
-            errors.append(t('memory.long-desc', f=p.name, n=len(fm['description']), cap=max_desc))
+        if max_desc and len(str(fm.get('description', ''))) > max_desc:
+            errors.append(t('memory.long-desc', f=p.name, n=len(str(fm['description'])), cap=max_desc))
         size = len(p.read_text(errors='replace'))
         if max_note and size > max_note:
             errors.append(t('memory.too-big', f=p.name, n=size, cap=max_note))
         if SECRET.search(body):
             errors.append(t('memory.secret', f=p.name))
+        if triggered(fm) or typ == 'rule':
+            if not glob:
+                errors.append(t('memory.trigger-not-global', f=p.name))
+            else:
+                errors += rule_problems(p, fm)
         for m in APPEND.finditer(body):
             warnings.append(t('memory.append', f=p.name, line=body[:m.start()].count('\n') + 1, word=m.group(0)))
         for n, line in enumerate(body.splitlines(), 1):
             m = TODO.search(line)
             if m:
                 warnings.append(t('memory.todo', f=p.name, line=n, word=m.group(0).strip()))
-            if fm.get('type') != 'decision' and DIRECTIVE.search(line):
+            if not glob and typ != 'decision' and DIRECTIVE.search(line):
                 warnings.append(t('memory.directive', f=p.name, line=n, word=DIRECTIVE.search(line).group(0)))
-        names[p.stem] = body
     idx = d / 'MEMORY.md'
     if idx.exists():
         text = idx.read_text()
         for p in ns:
-            if p.stem in names and (parse(p)[0] or {}).get('name') and f']({p.name})' not in text:
+            fm = parse(p)[0] or {}
+            if fm.get('name') and not triggered(fm) and f']({p.name})' not in text:
                 errors.append(t('memory.not-indexed', f=p.name))
     return errors, warnings
 
 
-def store_of(path):
-    """The memory store a path belongs to, or None."""
-    try:
-        rp = Path(path).expanduser().resolve()
-        rp.relative_to(store.home().resolve())
-    except (ValueError, OSError):
-        return None
-    if rp.suffix == '.md' and rp.parent.name == 'memory' and rp.name != 'MEMORY.md':
-        return rp.parent
-    return None
+def rule_problems(p, fm):
+    """A global entry with a trigger is a rule: valid trigger, three registry fields, and examples."""
+    out = []
+    when = fm.get('when') or {}
+    if not isinstance(when, dict) or not (when.get('pattern') or when.get('match') or when.get('conditions')
+                                         or when.get('paths') or fm.get('check')):
+        out.append(t('memory.rule-no-when', f=p.name))
+    for k in ('pattern', 'match', 'unless'):
+        if isinstance(when, dict) and when.get(k):
+            try:
+                re.compile(str(when[k]))
+            except re.error as exc:
+                out.append(t('memory.rule-regex', f=p.name, err=str(exc)))
+    action = fm.get('action', 'remind')
+    if action not in ACTIONS:
+        out.append(t('memory.rule-action', f=p.name, action=action))
+    fields = fm.get('fields') or {}
+    miss = [k for k in ('reversible', 'evidence', 'detect') if not str(fields.get(k, '')).strip()]
+    if miss and action in ('block', 'remind'):
+        out.append(t('memory.rule-fields', f=p.name, missing=', '.join(miss)))
+    if action in ('block', 'remind') and not (fm.get('examples') or {}).get('block'):
+        out.append(t('memory.rule-examples', f=p.name))
+    return out
 
 
 def after_write(path, who):
-    """Index, check and commit after a note was written. Returns the problems the writer must fix."""
+    """Index, check and commit after an entry was written. Returns the problems the writer must fix."""
     d = store_of(path)
     if d is None:
         return []
     index(d)
     errors, warnings = lint(d)
-    store.commit(f'memory: {Path(path).name}', who)
+    store.commit(f'memory: {Path(path).parent.parent.name}/{Path(path).name}', who)
     name = Path(path).name
     problems = errors + [w for w in warnings if w.startswith(name)]
-    problems += superseded(Path(path))
-    return problems
+    if not errors and is_global(d) and Path(path).exists():
+        from . import rules
+        fails = [f for f in rules.self_test() if f[0] == Path(path).stem]
+        problems += [t('memory.rule-example-fails', f=name, expect=e, ex=ex) for _, e, ex in fails]
+    return problems + superseded(Path(path))
 
 
 def superseded(p):
-    """Decisions on the same topic: the newer one should replace the older, not sit beside it."""
     if not p.exists():
         return []
     fm, _ = parse(p)
@@ -187,10 +280,11 @@ def superseded(p):
     return out
 
 
-def index_text(project_root, budget_chars):
-    """The index lines a session starts with: global, then this project's."""
+# ------------------------------------------------------------------ use
+
+def index_text(seat, budget_chars):
     parts = []
-    for label, d in (('global', global_dir()), ('project', project_dir(project_root) if project_root else None)):
+    for label, d in (('global', global_dir()), ('seat', seat_dir(seat) if seat else None)):
         if d is None:
             continue
         idx = d / 'MEMORY.md'
@@ -205,7 +299,6 @@ def index_text(project_root, budget_chars):
 
 
 def mentions(d):
-    """note file -> set of paths/commands it mentions, cached by the store's modification time."""
     d = Path(d)
     cache = store.state('recall', hashlib.sha1(str(d).encode()).hexdigest()[:12] + '.json')
     stamp = max((p.stat().st_mtime for p in notes(d)), default=0)
@@ -215,6 +308,8 @@ def mentions(d):
     out = {}
     for p in notes(d):
         fm, body = parse(p)
+        if triggered(fm):
+            continue
         found = set()
         for a, b in MENTION.findall(body):
             m = (a or b).rstrip('.,;:)')
@@ -227,12 +322,12 @@ def mentions(d):
     return out
 
 
-def recall(tool_event, project_root):
-    """Notes that mention a path or command the tool call touches: [(store, note, name, description)]."""
+def recall(tool_event, seat):
+    """Plain entries that mention a path or command the tool call touches: [(store, file, name, description)]."""
     tl = tool_event or {}
     hay = [str(Path(p).expanduser()) for p in tl.get('paths', [])] + [tl.get('command', '')]
     hits = []
-    for d in stores(project_root):
+    for d in stores(seat):
         for f, info in mentions(d).items():
             for m in info['mentions']:
                 mm = str(Path(m).expanduser()) if m.startswith('~') else m
@@ -242,37 +337,86 @@ def recall(tool_event, project_root):
     return hits
 
 
+def mark_used(path):
+    with store.update_json(store.state('memory-used.json')) as u:
+        u[str(Path(path).resolve())] = store.now()
+
+
+def last_used(path):
+    return store.read_json(store.state('memory-used.json'), {}).get(str(Path(path).resolve()), '')
+
+
 def expired(d):
     out = []
     for p in notes(d):
         fm, _ = parse(p)
-        if fm and fm.get('expires') and fm['expires'] < store.today():
-            out.append((p, fm['expires']))
+        if fm and fm.get('expires') and str(fm['expires']) < store.today():
+            out.append((p, str(fm['expires'])))
     return out
 
 
 def verify_commands(d):
+    return [(p, fm['verify']) for p in notes(d) for fm in [parse(p)[0]] if fm and fm.get('verify')]
+
+
+def global_rules():
+    """Global entries with a trigger, as rule specs for the engine."""
     out = []
-    for p in notes(d):
-        fm, _ = parse(p)
-        if fm and fm.get('verify'):
-            out.append((p, fm['verify']))
+    for p in notes(global_dir()):
+        raw, body = parse_raw(p)
+        if raw is None:
+            continue
+        fm = front.flat(raw)
+        if not triggered(fm):
+            continue
+        out.append(spec_of(fm, body, p))
     return out
 
 
-def all_stores():
-    out = [global_dir()]
-    root = store.path('projects')
-    if root.exists():
-        out += sorted(p / 'memory' for p in root.iterdir() if (p / 'memory').exists())
-    return out
+def spec_of(fm, body, p):
+    when = fm.get('when') or {}
+    spec = {'id': fm.get('name') or Path(p).stem, 'on': when.get('event', 'shell'), 'match': when.get('pattern') or when.get('match', ''),
+            'unless': when.get('unless', ''), 'paths': when.get('paths') or [], 'conditions': when.get('conditions') or [],
+            'action': fm.get('action', 'remind'), 'message': body.strip(), 'fields': fm.get('fields') or {},
+            'examples': fm.get('examples') or {}, 'pending': bool(fm.get('pending')), 'file': str(p)}
+    for k in ('seats', 'except_seats', 'tags', 'except_tags', 'permission', 'min_tier'):
+        if k in fm:
+            spec[k] = fm[k]
+    return spec
 
 
 def write_note(d, name, description, type_, body, **fields):
-    """Used by the importer and the CLI: write one note in the house format."""
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
-    lines = ['---', f'name: {name}', f'description: {json.dumps(description, ensure_ascii=False)}', 'metadata:', f'  type: {type_}']
-    lines += [f'{k}: {v}' for k, v in fields.items() if v]
-    store.write_text(d / f'{name}.md', '\n'.join(lines) + '\n---\n\n' + body.strip() + '\n')
+    data = {'name': name, 'description': description, 'metadata': {'type': type_}}
+    data.update({k: v for k, v in fields.items() if v})
+    store.write_text(d / f'{name}.md', '---\n' + front.dump(data) + '\n---\n\n' + body.strip() + '\n')
     return d / f'{name}.md'
+
+
+def promote(path):
+    """Move a seat's entry into global memory. Returns the new path."""
+    src = Path(path).expanduser()
+    dst = global_dir() / src.name
+    if dst.exists():
+        raise FileExistsError(str(dst))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src.replace(dst)
+    index(src.parent)
+    index(dst.parent)
+    return dst
+
+
+def summary(d):
+    """One row per entry, for listing and the daily review."""
+    rows = []
+    for p in notes(d):
+        fm, body = parse(p)
+        fm = fm or {}
+        rows.append({'file': str(p), 'name': fm.get('name', p.stem), 'type': fm.get('type', ''),
+                     'description': fm.get('description', ''), 'action': fm.get('action', 'remind') if triggered(fm) else '',
+                     'pending': bool(fm.get('pending')), 'expires': str(fm.get('expires', '')),
+                     'verify': fm.get('verify', ''), 'source': fm.get('source', ''), 'size': len(p.read_text(errors='replace')),
+                     'last_used': last_used(p)})
+    return rows
+

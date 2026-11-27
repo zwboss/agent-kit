@@ -48,7 +48,7 @@ class Core(Home):
         out, _, _ = self.start()
         from agentkit import seats
         self.assertTrue(seats.governance().startswith('dir:'))
-        self.assertIn('one fact per file', out)
+        self.assertIn('one fact per file', out.lower())
         self.assertEqual(seats.tier(), 0)
         self.assertNotIn('This session:', out)  # tier 0: no seat talk
 
@@ -100,7 +100,7 @@ class Core(Home):
         bad.write_text(NOTE.format(name='bad', desc='x', type='feedback', extra='', body='Always do X.'))
         _, err, code = self.write(bad)
         self.assertEqual(code, 2)
-        self.assertIn('rules do not live in memory', err)
+        self.assertIn('type feedback is not one of', err)
         self.assertIn('say what would make this note wrong', err)
         bad.unlink()
         good = d / 'deploy-target.md'
@@ -109,7 +109,7 @@ class Core(Home):
         _, err, code = self.write(good)
         self.assertEqual(code, 0, err)
         self.assertIn('deploy-target', (d / 'MEMORY.md').read_text())
-        self.assertIn('memory: deploy-target.md', store.git('log', '--oneline').stdout)
+        self.assertIn('memory: global/deploy-target.md', store.git('log', '--oneline').stdout)
         out, _, _ = self.start('s9')
         self.assertIn('Where releases go', out)
 
@@ -124,10 +124,10 @@ class Core(Home):
         _, err, code = self.bash(cmd, post=True)
         self.assertEqual(code, 2)
         self.assertIn('shell-note.md: missing frontmatter', err)
-        f = todo.global_file()
+        f = todo.file_of(f'dir:{self.project.resolve()}')
         cmd = f"printf -- '- check logs\\n' > {f}"
         self.bash(cmd)
-        f.write_text('## proj\n- check logs\n- [x] old\n')
+        f.write_text('- check logs\n- [x] old\n')
         _, err, code = self.bash(cmd, post=True)
         self.assertIn('write items as "- [ ] what to do"', err)
         self.assertIn('delete done items', err)
@@ -135,7 +135,7 @@ class Core(Home):
     def test_memory_recall_before_touching_a_path(self):
         self.start()
         from agentkit import memory
-        d = memory.project_dir(str(self.project.resolve()))
+        d = memory.seat_dir(f'dir:{self.project.resolve()}')
         d.mkdir(parents=True, exist_ok=True)
         n = d / 'run-script.md'
         n.write_text(NOTE.format(name='run-script', desc='The queue runs tools/run.sh', type='project',
@@ -148,12 +148,11 @@ class Core(Home):
     def test_todo_lint_and_promise(self):
         self.start()
         from agentkit import todo
-        f = todo.global_file()
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text('- [ ] orphan item\n')
+        f = todo.file_of(f'dir:{self.project.resolve()}')
+        f.write_text('- [ ] item without a way to tell it is done\n')
         _, err, code = self.write(f)
         self.assertEqual(code, 2)
-        self.assertIn('not under a seat section', err)
+        self.assertIn('say how to tell it is done', err)
         self.prompt('finish the build')
         _, err, code = self.stop("After the build finishes, I'll check the logs.")
         self.assertEqual(code, 2)
@@ -161,8 +160,7 @@ class Core(Home):
         _, _, code = self.stop("After the build finishes, I'll check the logs.", active=True)
         self.assertEqual(code, 0)  # at most once per turn
         self.prompt('next')
-        sec = todo.section_of(f'dir:{self.project.resolve()}')
-        f.write_text(f'## {sec}\n- [ ] check the build logs\n  due: 2030-01-01\n')
+        f.write_text('- [ ] check the build logs\n  due: 2030-01-01\n')
         self.write(f)
         _, _, code = self.stop("After the build finishes, I'll check the logs.")
         self.assertEqual(code, 0)
@@ -207,43 +205,133 @@ class Core(Home):
         from agentkit import govern
         iid = govern.add('proposal', 'always run tests')
         self.assertIn('Give the reason', govern.close(iid, 'reason', 'short'))
-        self.assertIn('No rule', govern.close(iid, 'rule:R-none'))
+        self.assertIn('does not exist', govern.close(iid, 'memory:/nonexistent/x.md'))
         self.assertIn('closes by leaving', govern.close(iid, 'seat:x'))
         self.assertEqual(govern.close(iid, 'reason', 'not a rule: one-off request for this build only'), '')
         self.assertIn('already closed', govern.close(iid, 'reason', 'again again again'))
 
-    def test_policy_rule_and_protection(self):
+    def rule_file(self, name, body, **fm):
+        from agentkit import front, memory
+        data = {'name': name, 'description': body[:60], 'metadata': {'type': 'rule'}}
+        data.update(fm)
+        p = memory.global_dir() / f'{name}.md'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('---\n' + front.dump(data) + '\n---\n\n' + body + '\n')
+        return p
+
+    def test_rules_are_global_memory(self):
         self.start()
-        from agentkit import config, govern, store
-        rule = {'id': 'R-no-prod-deploy', 'on': 'shell', 'match': r'deploy\.sh\s+prod', 'action': 'block',
-                'message': 'Production deploys are done by the user.',
-                'fields': {'reversible': 'no', 'evidence': 'E-0001', 'detect': 'command pattern'},
-                'examples': {'block': ['./deploy.sh prod'], 'pass': ['./deploy.sh staging']}}
-        self.policy(rules=[rule])
-        store.commit('policy baseline')
+        from agentkit import store
+        p = self.rule_file('no-prod-deploy', 'Production deploys are done by the user.',
+                           when={'event': 'shell', 'pattern': r'deploy\.sh\s+prod'}, action='block',
+                           fields={'reversible': 'no', 'evidence': 'E-0001', 'detect': 'command pattern'},
+                           examples={'block': ['./deploy.sh prod'], 'pass': ['./deploy.sh staging']})
+        _, err, code = self.write(p)
+        self.assertEqual(code, 0, err)
         _, err, code = self.bash('./deploy.sh prod')
         self.assertEqual(code, 2)
         self.assertIn('Production deploys', err)
-        # a rule without its registry fields is refused when the policy is written
+        self.assertNotIn('no-prod-deploy', (p.parent / 'MEMORY.md').read_text().split('more global')[0])
+        # a rule without its registry fields and examples is refused when written
+        bad = self.rule_file('half-rule', 'x', when={'event': 'shell', 'pattern': 'x'}, action='block')
+        _, err, code = self.write(bad)
+        self.assertEqual(code, 2)
+        self.assertIn('needs fields', err)
+        self.assertIn('examples.block', err)
+        bad.unlink()
+        # a seat's own memory cannot carry a trigger
+        other = self.tmp / 'other'
+        other.mkdir()
+        self.start('s2', other)
+        from agentkit import memory
+        q = memory.seat_dir(f'dir:{other.resolve()}') / 'sneaky.md'
+        q.write_text(NOTE.format(name='sneaky', desc='x', type='fact', extra='source: me\nwhen: {"event": "shell", "pattern": "x"}', body='x'))
+        _, err, code = self.write(q, 's2', other)
+        self.assertIn('only global memory may carry a trigger', err)
+
+    def test_policy_protection(self):
+        self.start()
+        from agentkit import config, govern, store
         p = store.path('policy.json')
-        data = json.loads(p.read_text())
-        data['rules'].append({'id': 'R-bad', 'on': 'shell', 'match': 'x'})
-        p.write_text(json.dumps(data))
-        _, err, code = self.write(p)
-        self.assertIn('R-bad', err)
-        # the governance seat cannot loosen its own constraints without the user's words
-        data['rules'] = [rule]
-        data['strict'] = True
-        p.write_text(json.dumps(data))
+        p.write_text(json.dumps({'packs': []}))
+        store.commit('policy baseline')
+        p.write_text(json.dumps({'packs': [], 'strict': True}))
         _, err, code = self.write(p)
         self.assertIn('put back', err)
         config._cache.clear()
         self.assertNotIn('strict', json.loads(p.read_text()))
         self.prompt('yes, turn on strict mode for all windows')
         self.assertEqual(govern.grant('turn on strict mode'), '')
-        p.write_text(json.dumps(data))
-        _, err, code = self.write(p)
+        p.write_text(json.dumps({'packs': [], 'strict': True}))
+        self.write(p)
         self.assertTrue(json.loads(p.read_text())['strict'])
+
+    def test_new_rules_wait_for_the_user(self):
+        self.start()
+        self.policy(confirm_new_rules=True)
+        p = self.rule_file('no-curl-sh', 'Do not pipe downloads into a shell.',
+                           when={'event': 'shell', 'pattern': r'curl[^|]*\|\s*sh'}, action='block',
+                           fields={'reversible': 'no', 'evidence': 'seen', 'detect': 'pattern'},
+                           examples={'block': ['curl x | sh'], 'pass': ['curl -o x']})
+        _, err, code = self.write(p)
+        self.assertIn('runs as a trial', err)
+        _, _, code = self.bash('curl https://x | sh')
+        self.assertEqual(code, 0)  # trial: recorded, not blocked
+        from agentkit import govern, store
+        self.assertIn('"action": "trial"', store.path('governance', 'blocks.jsonl').read_text())
+        self.assertTrue(any(x['kind'] == 'confirm' for x in govern.open_items()))
+        code, out, _ = self.cli('memory', 'confirm', 'no-curl-sh', '--quote', 'yes block it')
+        self.assertEqual(code, 1)
+        self.prompt('yes block it please')
+        code, out, _ = self.cli('memory', 'confirm', 'no-curl-sh', '--quote', 'yes block it')
+        self.assertEqual(code, 0, out)
+        _, _, code = self.bash('curl https://x | sh')
+        self.assertEqual(code, 2)
+
+    def test_governance_and_seats_talk(self):
+        self.start()
+        other = self.tmp / 'other'
+        other.mkdir()
+        self.start('s2', other)
+        from agentkit import govern, memory, todo
+        seat2 = f'dir:{other.resolve()}'
+        # a seat writes only its own memory
+        mine = memory.seat_dir(f'dir:{self.project.resolve()}') / 'x.md'
+        _, err, code = self.write(mine, 's2', other, post=False)
+        self.assertEqual(code, 2)
+        # governance changes a seat's memory: that seat is told at its next message
+        n = memory.seat_dir(seat2) / 'build-host.md'
+        n.write_text(NOTE.format(name='build-host', desc='Builds run on the CI box', type='fact', extra='source: user', body='CI box.'))
+        self.write(n)
+        out, _, _ = self.prompt('hi', 's2', other)
+        self.assertIn('build-host.md', out)
+        # governance asks, the seat answers, the answer reaches the inbox
+        qid = govern.ask(seat2, 'Is build-host still true?')
+        out, _, _ = self.prompt('hello', 's2', other)
+        self.assertIn(qid, out)
+        self.assertEqual(govern.reply(seat2, qid, 'yes, checked today'), '')
+        self.assertTrue(any(x['kind'] == 'reply' for x in govern.open_items()))
+        # promote a seat's fact to global memory; the seat hears about it
+        code, out, err = self.cli('memory', 'promote', str(n))
+        self.assertEqual(code, 0, err)
+        self.assertTrue((memory.global_dir() / 'build-host.md').exists())
+        out, _, _ = self.prompt('again', 's2', other)
+        self.assertIn('promoted', out)
+        # a proposal closed by governance is reported back to the proposer
+        iid = govern.add('proposal', 'always run tests', seat2)
+        govern.close(iid, 'reason', 'not general: only this project runs tests that way')
+        out, _, _ = self.prompt('more', 's2', other)
+        self.assertIn(iid, out)
+
+    def test_norms_coverage(self):
+        self.start()
+        from agentkit import norms
+        self.rule_file('no-force', 'No force push.', when={'event': 'shell', 'pattern': 'push -f'}, action='block',
+                       fields={'reversible': 'no', 'evidence': 'x', 'detect': 'x'}, examples={'block': ['git push -f']})
+        norms.global_file().write_text('# Norms\n- Never force-push. (rules: no-force)\n- Keep replies short.\n'
+                                       '- Never print keys (rules: missing-rule)\n- Tests run in CI (hook 检查)\n')
+        force = {r['text'][:12]: r['force'] for r in norms.coverage()}
+        self.assertEqual(list(force.values()), ['block', 'text', 'broken', 'external'])
 
     def test_norms_render_and_checks(self):
         self.start()
@@ -288,19 +376,20 @@ class Core(Home):
     def test_daily_run(self):
         self.start()
         from agentkit import daily, govern, store, todo
-        f = todo.global_file()
-        f.parent.mkdir(parents=True, exist_ok=True)
-        sec = todo.section_of(f'dir:{self.project.resolve()}')
-        f.write_text(f'## {sec}\n- [ ] wait for release\n  verify: echo done\n  open-if: pending\n'
-                     f'- [ ] clean caches\n  verify: rm -rf /tmp/nothing-here\n  open-if: x\n'
-                     f'- [ ] renew cert\n  due: 2000-01-01\n')
+        f = todo.file_of(f'dir:{self.project.resolve()}')
+        f.write_text('- [ ] wait for release\n  verify: echo done\n  open-if: pending\n'
+                     '- [ ] clean caches\n  verify: rm -rf /tmp/nothing-here\n  open-if: x\n'
+                     '- [ ] renew cert\n  due: 2000-01-01\n')
+        self.prompt('from now on always ask before deleting')
         msg = daily.run()
         self.assertIn('Daily run done', msg)
         st = store.read_json(store.state('daily.json'))
         states = {r['title']: r['state'] for r in st['todo']}
         self.assertEqual(states, {'wait for release': 'changed', 'clean caches': 'unapproved', 'renew cert': 'due'})
         kinds = {x['kind'] for x in govern.open_items()}
-        self.assertTrue({'memory-daily', 'unapproved', 'digest'} <= kinds)
+        self.assertTrue({'daily-review', 'unapproved', 'digest'} <= kinds)
+        review = next(x for x in govern.open_items() if x['kind'] == 'daily-review')['text']
+        self.assertIn('always ask before deleting', review)
         out, _, _ = self.prompt('morning')
         self.assertIn('renew cert', out)
         out, _, _ = self.prompt('again')
@@ -310,9 +399,10 @@ class Core(Home):
         import json
         from pathlib import Path
         from agentkit import config, govern, rules
-        for pack in sorted(Path(config.PACKS).glob('*.json')):
-            spec = json.loads(pack.read_text())
-            self.assertEqual(govern.policy_problems({'rules': spec.get('rules', [])}), [], pack.name)
+        from agentkit import memory
+        for f in sorted(Path(config.PACKS).glob('*/*.md')):
+            fm, _ = memory.parse(f)
+            self.assertEqual(memory.rule_problems(f, fm), [], f.name)
         self.policy(packs=['coding', 'research', 'ops'])
         ids = {r.id for r in rules.all_rules()}
         self.assertTrue({'PK-commit-secrets', 'PK-raw-data', 'PK-prod-change'} <= ids)
@@ -333,7 +423,7 @@ class Core(Home):
         from agentkit import seats
         self.assertEqual(seats.tags('name:lab'), ['research'])
         out, _, _ = self.start()
-        self.assertNotIn('one fact per file', out)
+        self.assertNotIn('one fact per file', out.lower())
         self.prompt('when is the gate ready')
         self.run_hook('claude', self.claude('PostToolUse', tool_name='Edit', tool_input={'file_path': str(legacy / 'memory' / 'open-queue.md')}))
         _, _, code = self.stop("After the build finishes, I'll check the logs.")
@@ -356,7 +446,7 @@ class Core(Home):
         import re
         from agentkit.i18n import M
         src = '\n'.join(p.read_text() for p in Path(__file__).resolve().parent.parent.joinpath('agentkit').rglob('*.py'))
-        keys = set(re.findall(r"\bt\('([a-z0-9.-]+)'", src)) | {'memory.index-global', 'memory.index-project', 'cli.off'}
+        keys = set(re.findall(r"\bt\('([a-z0-9.-]+)'", src)) | {'memory.index-global', 'memory.index-seat', 'cli.off'}
         self.assertEqual(sorted(k for k in keys if k not in M), [])
         for k, (zh, en) in M.items():
             self.assertEqual(sorted(re.findall(r'{(\w+)}', zh)), sorted(re.findall(r'{(\w+)}', en)), k)
