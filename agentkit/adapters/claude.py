@@ -3,7 +3,7 @@ model is plain stdout (SessionStart, UserPromptSubmit) or hookSpecificOutput.add
 import json
 import os
 
-from . import read_jsonl, text_of, tool
+from . import tail_lines, text_of, tool
 
 EVENTS = {'SessionStart': 'session_start', 'UserPromptSubmit': 'user_turn', 'PreToolUse': 'before_tool',
           'PostToolUse': 'after_tool', 'Stop': 'turn_stop'}
@@ -29,7 +29,11 @@ def to_tool(name, inp):
 
 def last_assistant_text(transcript):
     text = ''
-    for d in read_jsonl(transcript):
+    for line in tail_lines(transcript):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
         if d.get('type') == 'assistant':
             t = text_of(d.get('message', {}).get('content'))
             if t.strip():
@@ -47,6 +51,8 @@ def parse(data):
         e['prompt'] = data.get('prompt', '')
     elif ev in ('before_tool', 'after_tool'):
         e['tool'] = to_tool(data.get('tool_name', ''), data.get('tool_input'))
+        if ev == 'after_tool':
+            e['tool']['response'] = data.get('tool_response')
     elif ev == 'turn_stop':
         e['reply'] = data.get('last_assistant_message') or last_assistant_text(e['transcript'])
         e['stop_active'] = bool(data.get('stop_hook_active'))
@@ -67,4 +73,6 @@ def render(e, r):
         return '', '', 0
     if ev in ('session_start', 'user_turn') and r.get('inject'):
         return '\n'.join(r['inject']), '', 0
+    if ev == 'turn_stop' and r.get('notice'):
+        return json.dumps({'systemMessage': r['notice']}, ensure_ascii=False), '', 0
     return '', '', 0

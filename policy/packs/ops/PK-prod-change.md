@@ -1,6 +1,6 @@
 ---
 name: PK-prod-change
-description: Production changes run only from the seat that holds the ops permission; hand 
+description: "Production changes only from the seat with the ops permission"
 metadata:
   type: rule
 when:

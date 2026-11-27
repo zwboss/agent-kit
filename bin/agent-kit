@@ -1,7 +1,10 @@
 #!/bin/sh
-# agent-kit entry point: runs the core from this checkout with python3 (3.9 or newer).
+# agent-kit entry point: runs the core from this checkout with python3 (3.9 or newer), in isolated mode, so
+# nothing in the current directory or the environment (a project's own `agentkit/`, PYTHONPATH) can stand in
+# for the plugin's code.
 src=$0
 [ -L "$src" ] && src=$(readlink "$src")
+case $src in /*) ;; *) src=$(dirname "$0")/$src ;; esac
 root=$(cd "$(dirname "$src")/.." && pwd -P)
 py=${AGENT_KIT_PYTHON:-$(command -v python3 || echo /usr/bin/python3)}
-PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}" exec "$py" -m agentkit "$@"
+exec "$py" -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0] = "agent-kit"; import agentkit.__main__' "$root" "$@"

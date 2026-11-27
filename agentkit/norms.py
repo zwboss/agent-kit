@@ -1,10 +1,13 @@
 """Norms: what to always do or never do. Two levels, the upper one wins: the global norms
 (~/.agent-kit/norms.md) and the project's AGENTS.md. Every session reads them in full, so they are short.
 
-The global norms are written once and rendered into each harness's own always-loaded file, inside a
-marked block (Claude Code ~/.claude/CLAUDE.md, Codex ~/.codex/AGENTS.md, Antigravity ~/.gemini/GEMINI.md),
-so they survive compaction the way native instructions do. Text outside the block is the user's and is
-never touched.
+The global norms, and the index of global memory below them, are written once and rendered into each
+harness's own always-loaded file, inside a marked block (Claude Code ~/.claude/CLAUDE.md, Codex
+~/.codex/AGENTS.md, Antigravity ~/.gemini/GEMINI.md), so they come back after compaction the way native
+instructions do. Text outside the block is the user's and is never touched.
+
+Norms carry no rule ids. A rule names the norm it enforces (its `norm` field: a phrase of that norm), and
+`agent-kit norms list` shows each norm with the strength it really has.
 """
 import hashlib
 import os
@@ -83,11 +86,22 @@ def problems(path, which):
     return out
 
 
-def render(harnesses=None):
-    """Write the global norms into each installed harness's native file, inside the managed block."""
+def block_text():
+    from . import memory
     src = global_file()
     text = src.read_text().strip() if src.exists() else ''
-    block = f'{BEGIN}\n{text}\n{END}'
+    if config.feature('memory'):
+        idx = memory.global_dir() / 'MEMORY.md'
+        rows = idx.read_text().strip() if idx.exists() else ''
+        if rows:
+            text += '\n\n' + t('norms.global-memory', dir=memory.global_dir()) + '\n' + rows
+    return f'{BEGIN}\n{text}\n{END}'
+
+
+def render(harnesses=None):
+    """Write the global norms and the global memory index into each installed harness's native file,
+    inside the managed block."""
+    block = block_text()
     done = []
     for name, target in native_targets().items():
         if harnesses is not None and name not in harnesses:
@@ -150,42 +164,58 @@ def session_text(harness, project_root):
 
 # ------------------------------------------------------------------ norms are the top layer: what enforces each one
 
-REF = re.compile(r'[（(]\s*(?:规则|rules?)\s*[:：]\s*([A-Za-z0-9_.,\s-]+)[)）]', re.I)
 EXTERNAL = re.compile(r'[（(][^()（）]*(?:hook|钩子|代码|code)[^()（）]*(?:检查|拦截|check|enforced)[^()（）]*[)）]', re.I)
 ITEM = re.compile(r'^\s*(?:[-*]|\d+\.)\s+(.+)$')
 STRENGTH = {'block': 4, 'remind': 3, 'trial': 2, 'off': 1}
 
 
 def items(path):
-    """Norm items (list lines) of a norms file: [(line, text, [rule ids], external)]."""
+    """Norm items of a norms file: list lines and plain paragraph lines (not headings, comments or the
+    generated block): [(line, text, external)]."""
     try:
         text = BLOCK.sub('', Path(path).read_text())
     except OSError:
         return []
+    text = re.sub(r'<!--.*?-->', lambda m: '\n' * m.group(0).count('\n'), text, flags=re.S)
     out = []
     for n, line in enumerate(text.splitlines(), 1):
-        m = ITEM.match(line)
-        if not m:
+        if not line.strip() or line.lstrip().startswith(('#', '>', '|', '```')):
             continue
-        refs = [x.strip() for r in REF.findall(line) for x in r.split(',') if x.strip()]
-        out.append((n, m.group(1).strip(), refs, bool(EXTERNAL.search(line))))
+        m = ITEM.match(line)
+        body = (m.group(1) if m else line).strip()
+        out.append((n, body, bool(EXTERNAL.search(line))))
     return out
 
 
-def coverage(project_root=None, rule_list=None):
-    """Each norm item with the strength it actually has: block | remind | trial | external | text | broken."""
+def phrase(rule):
+    from . import i18n
+    return t(rule.norm) if rule.norm in i18n.M else rule.norm
+
+
+def squash(text):
+    return re.sub(r'[\s`*_，,。.；;：:“”"\'（）()]+', '', text).lower()
+
+
+def orphans(project_root=None, rule_list=None):
+    """Rules (not the built-in ones) whose `norm` names a norm that is not there any more."""
     from . import rules as rules_mod
-    by_id = {r.id: r for r in (rule_list if rule_list is not None else rules_mod.all_rules())}
+    texts = [squash(text) for f in [global_file()] + project_files(project_root) for _, text, _ in items(f)]
+    rs = rule_list if rule_list is not None else rules_mod.all_rules()
+    return [r for r in rs if r.norm and r.source != 'builtin' and not any(squash(phrase(r)) in x for x in texts)]
+
+
+def coverage(project_root=None, rule_list=None):
+    """Each norm item with the strength it actually has: block | remind | trial | external | text."""
+    from . import rules as rules_mod
+    rs = [r for r in (rule_list if rule_list is not None else rules_mod.all_rules()) if r.norm]
     rows = []
     for f in [global_file()] + project_files(project_root):
-        for n, text, refs, external in items(f):
-            missing = [r for r in refs if r not in by_id]
-            live = [by_id[r].action for r in refs if r in by_id]
-            if missing:
-                force = 'broken'
-            elif live:
-                force = max(live, key=lambda a: STRENGTH.get(a, 0))
+        for n, text, external in items(f):
+            flat = squash(text)
+            live = [r for r in rs if squash(phrase(r)) and squash(phrase(r)) in flat]
+            if live:
+                force = max((r.action for r in live), key=lambda a: STRENGTH.get(a, 0))
             else:
                 force = 'external' if external else 'text'
-            rows.append({'file': str(f), 'line': n, 'text': text[:160], 'rules': refs, 'missing': missing, 'force': force})
+            rows.append({'file': str(f), 'line': n, 'text': text[:160], 'rules': [r.id for r in live], 'force': force})
     return rows

@@ -23,7 +23,7 @@ LEAVES = {
     'error': ['memory', 'norm', 'reason'],
     'escalate': ['memory', 'norm', 'reason'],
     'daily-review': ['done'], 'selfcheck': ['memory', 'fix', 'retire', 'todo', 'reason'],
-    'misblock': ['memory', 'reason'], 'crossseat': ['todo'], 'digest': ['relayed'], 'unapproved': ['reason', 'done'],
+    'crossseat': ['todo'], 'digest': ['relayed'], 'unapproved': ['reason', 'done'],
     'confirm': ['done'], 'reply': ['done', 'memory', 'norm', 'reason'],
 }
 PROTECTED_KEYS = ('strict', 'governance_seat', 'permissions', 'inherit_dir_sessions')
@@ -53,7 +53,7 @@ def add(kind, text, seat='', project='', ref='', dedupe=''):
         d['next'] += 1
         d['items'].append(dict(id=iid, kind=kind, text=text[:1500], seat=seat, project=project, ref=ref, dedupe=dedupe,
                                created=store.now(), created_unix=time.time(), status='open', blocking=kind in BLOCKING))
-    store.commit(f'inbox: {iid} {kind}')
+    store.commit(f'inbox: {iid} {kind}', 'agent-kit', [store.path(*INBOX), store.path(*ERRORS)])
     if kind in BLOCKING or kind == 'daily-review':
         notify(t('inbox.notify', id=iid, kind=kind, text=text[:200]))
     return iid
@@ -102,7 +102,7 @@ def close(iid, left, note='', who='governance'):
         if it.get('ref', '').startswith('E-'):
             land_error(it['ref'], left)
         done = dict(it)
-    store.commit(f'inbox: close {iid} ({left})', who)
+    store.commit(f'inbox: close {iid} ({left})', who, [store.path(*INBOX), store.path(*ERRORS)])
     if done.get('seat') and done['kind'] in ('proposal', 'crossseat', 'error', 'escalate', 'reply'):
         from . import seats
         if not seats.is_governance(done['seat']):
@@ -110,16 +110,27 @@ def close(iid, left, note='', who='governance'):
     return ''
 
 
-def prune_inbox(days=90):
+def prune_inbox(days=90, tier0_days=30):
+    """Closed items older than `days` go. With no governance seat (tier 0) nobody works through the inbox,
+    so open items older than `tier0_days` are closed as expired instead of piling up."""
+    from . import seats
     cutoff = time.time() - days * 86400
+    stale = time.time() - tier0_days * 86400
     with store.update_json(store.path(*INBOX)) as d:
+        if seats.tier() == 0:
+            for x in d.get('items', []):
+                if x['status'] == 'open' and x.get('created_unix', 0) < stale:
+                    x.update(status='closed', left='reason:expired', note='tier 0: nobody governs', closed=store.now())
         d['items'] = [x for x in d.get('items', []) if x['status'] == 'open' or x.get('created_unix', 0) > cutoff]
 
 
 def notify(text):
-    """Push a line to the governance seat when the user's environment can (policy notify_command)."""
+    """Push a line to the governance seat when the user's environment can (policy notify_command). Work
+    seats are never pushed to: their messages wait quietly for their next turn."""
     from . import seats
-    push(seats.governance(), text)
+    g = seats.governance()
+    if g:
+        push(g, text)
 
 
 # ------------------------------------------------------------ messages between governance and a seat
@@ -130,38 +141,53 @@ def seatbox(seat):
 
 
 def tell(seat, text, ref='', kind='notice'):
-    """A line for a seat, shown at its next message (and pushed when the environment can)."""
+    """A line for a seat, shown in its context at its next message (never typed into its window)."""
+    from . import activity
     with store.update_json(seatbox(seat)) as d:
         d.setdefault('next', 1)
         d.setdefault('items', [])
         mid = f"{'Q' if kind == 'question' else 'N'}-{d['next']:04d}"
         d['next'] += 1
-        d['items'].append(dict(id=mid, kind=kind, text=text[:1500], ref=ref, created=store.now(), delivered=False, answered=False))
-    push(seat, text)
+        d['items'].append(dict(id=mid, kind=kind, text=text[:1500], ref=ref, created=store.now(), created_unix=time.time(),
+                               delivered=kind == 'question', answered=False))
+    activity.log(seat, 'question' if kind == 'question' else 'notice', text[:300])
     return mid
 
 
 def ask(seat, text):
-    return tell(seat, text, kind='question')
+    """A question for a seat. A background fork of that seat's latest session answers it (the window itself
+    is not disturbed); where the harness cannot fork, the question goes to the user in the weekly digest."""
+    from . import fork
+    qid = tell(seat, text, kind='question')
+    if not fork.start(seat, qid, text):
+        with store.update_json(seatbox(seat)) as d:
+            for it in d.get('items', []):
+                if it['id'] == qid:
+                    it['for_user'] = True
+    return qid
 
 
-def deliver(seat):
-    """Undelivered messages for a seat; marks them delivered."""
-    out = []
+def deliver(seat, limit=2000):
+    """Undelivered notices for a seat, as many as fit in `limit` characters; only those are marked delivered."""
+    out, used = [], 0
     p = seatbox(seat)
     if not p.exists():
         return out
     with store.update_json(p) as d:
         for it in d.get('items', []):
-            if not it.get('delivered'):
-                it['delivered'] = True
-                out.append(dict(it))
+            if it.get('delivered'):
+                continue
+            if out and used + len(it['text']) > limit:
+                break
+            it['delivered'] = True
+            used += len(it['text'])
+            out.append(dict(it))
         d['items'] = [x for x in d.get('items', []) if not x.get('delivered') or
                       (x['kind'] == 'question' and not x.get('answered'))][-50:]
     return out
 
 
-def reply(seat, qid, text):
+def reply(seat, qid, text, by='fork'):
     p = seatbox(seat)
     with store.update_json(p) as d:
         q = next((x for x in d.get('items', []) if x['id'] == qid), None)
@@ -169,7 +195,21 @@ def reply(seat, qid, text):
             return t('inbox.no-item', id=qid)
         q['answered'] = True
     add('reply', t('seatbox.reply', id=qid, q=q['text'][:300], a=text[:800]), seat, ref=qid)
+    from . import activity
+    activity.log(seat, 'answer', f'{qid} ({by}): {text[:300]}')
     return ''
+
+
+def questions_for_user():
+    """Questions no fork could answer: [(seat, item)]."""
+    from .memory import seat_of_home
+    out = []
+    root = store.path('seats')
+    for d in sorted(root.iterdir()) if root.exists() else []:
+        for it in store.read_json(d / 'inbox.json', {}).get('items', []):
+            if it.get('kind') == 'question' and it.get('for_user') and not it.get('answered'):
+                out.append((seat_of_home(d), it))
+    return out
 
 
 def push(seat, text):
@@ -243,22 +283,54 @@ def prune_errors():
         d['items'] = [x for x in d.get('items', []) if x['status'] == 'open' or x['at'][:10] >= cutoff]
 
 
-# ------------------------------------------------------------ grants: the user's own words unlock a protected change
+# ------------------------------------------------------------ the user's own words unlock a protected change
+#
+# This is a guard against slips, not authentication: an agent that wants to can still copy the user's words.
+# It makes the agent quote the user, from a message (or an answer to the harness's question tool) of the
+# same session within the last 30 minutes, and the quote must say the thing it unlocks.
 
-def grant(quote):
-    """Allowed only when the quote appears in a governance session's user message from the last 30 minutes."""
-    from . import seats
-    quote = quote.strip()
-    if len(quote) < 4:
-        return t('grant.short')
-    gov = seats.governance()
-    fresh = time.time() - 1800
-    for f in store.state('sessions').glob('*.json') if store.state('sessions').exists() else []:
+ACTION_WORDS = {
+    'pause': r'暂停|关掉|关闭|停用|先停|\b(?:pause|off|disable|stop)\b',
+    'resume': r'恢复|打开|开启|重新启用|\b(?:resume|on|enable)\b',
+    'approve': r'批准|同意|允许|可以|通过|没问题|\b(?:approve|allow|yes|ok|okay|go ahead)\b',
+    'confirm': r'确认|同意|可以|就这样|生效|\b(?:confirm|yes|ok|okay|agreed)\b',
+    'governance': r'治理|\bgovern',
+    'grant': r'同意|可以|允许|批准|改|\b(?:yes|ok|allow|approve|change)\b',
+}
+MIN_QUOTE = 6
+
+
+def user_said(quote, seat=None, minutes=30, action=None):
+    """True when `quote` is the user's own words: at least MIN_QUOTE characters, found in a user message or
+    question answer of `seat`'s sessions (any session when seat is None) from the last `minutes`, and,
+    with `action`, saying that action."""
+    quote = (quote or '').strip().strip('"\'“”')
+    if len(quote) < MIN_QUOTE:
+        return False
+    if action and not re.search(ACTION_WORDS[action], quote, re.I):
+        return False
+    fresh = time.time() - minutes * 60
+    d = store.state('sessions')
+    for f in d.glob('*.json') if d.exists() else []:
         s = store.read_json(f, {})
-        if s.get('seat') == gov and s.get('turn_start', 0) > fresh and quote in s.get('prompt', ''):
-            store.write_json(store.state('grant.json'), {'until': time.time() + 1800, 'quote': quote})
-            return ''
-    return t('grant.not-found')
+        if seat is not None and s.get('seat') != seat:
+            continue
+        said = [s.get('prompt', '')] if s.get('turn_start', 0) > fresh else []
+        said += [a['text'] for a in s.get('answers', []) if a.get('t', 0) > fresh]
+        if any(quote in x for x in said):
+            return True
+    return False
+
+
+def grant(quote, seat):
+    """A protected policy change (strict, governance seat, permissions) for the next 30 minutes."""
+    from . import seats
+    if not seats.is_governance(seat) and seats.tier() >= 1:
+        return t('cli.need-governance')
+    if not user_said(quote, seat, action='grant'):
+        return t('grant.not-found')
+    store.write_json(store.state('grant.json'), {'until': time.time() + 1800, 'quote': quote})
+    return ''
 
 
 def granted():
@@ -266,46 +338,39 @@ def granted():
     return g.get('until', 0) > time.time()
 
 
-def hold_new_rule(path):
-    """With policy "confirm_new_rules", a new global rule waits for the user: it runs as a trial (records
-    what it would have done) until `agent-kit memory confirm <name> --quote "<the user's words>"`.
-    A rule whose `confirmed:` quotes a recent user message is taken as confirmed already."""
-    from . import front, memory
+# ------------------------------------------------------------ new global rules wait for the user (policy confirm_new_rules)
+
+CONFIRMED = ('governance', 'confirmed.json')
+
+
+def confirmed(name, digest):
+    return store.read_json(store.path(*CONFIRMED), {}).get(name) == digest
+
+
+def confirm(name, digest, quote):
+    with store.update_json(store.path(*CONFIRMED)) as d:
+        d[name] = digest
+    for it in open_items():
+        if it['kind'] == 'confirm' and it.get('ref') == name:
+            close(it['id'], 'done', f'confirmed by the user: {quote[:100]}')
+    store.commit(f'rules: {name} confirmed', 'user', [store.path(*CONFIRMED)])
+
+
+def confirm_needed(path):
+    """After a global rule was written: with policy "confirm_new_rules" it runs as a trial until the user
+    confirms this exact version (`agent-kit memory confirm <name> --quote "<the user's words>"`)."""
+    from . import memory, rules
     if not config.policy().get('confirm_new_rules'):
         return []
     p = Path(path)
-    if not p.exists():
+    fm, body = memory.parse(p) if p.exists() else (None, '')
+    if not memory.triggered(fm) or fm.get('action', 'remind') not in ('block', 'remind'):
         return []
-    raw, body = front.parse(p.read_text())
-    fm = front.flat(raw or {})
-    if not memory.triggered(fm) or fm.get('pending') or fm.get('action', 'remind') not in ('block', 'remind'):
+    spec = memory.spec_of(fm, body, p)
+    if confirmed(spec['id'], rules.content_digest(spec)):
         return []
-    rel = p.resolve().relative_to(store.home().resolve())
-    existed = store.git('cat-file', '-e', f'HEAD:{rel}').returncode == 0
-    if existed and fm.get('confirmed'):
-        return []
-    quote = str(fm.get('confirmed', ''))
-    if quote and user_said(quote.split(':', 1)[-1].strip(' "')):
-        return []
-    raw['pending'] = True
-    store.write_text(p, '---\n' + front.dump(raw) + '\n---\n' + body)
-    store.commit(f'memory: {p.name} waits for the user', 'agent-kit')
-    add('confirm', t('confirm.new', name=fm.get('name', p.stem)), dedupe='confirm')
-    return [t('confirm.held', name=fm.get('name', p.stem))]
-
-
-def user_said(quote, seat=None, minutes=30):
-    """The quote appears in a user message of the last `minutes` (of `seat` when given)."""
-    quote = (quote or '').strip()
-    if len(quote) < 4:
-        return False
-    fresh = time.time() - minutes * 60
-    d = store.state('sessions')
-    for f in d.glob('*.json') if d.exists() else []:
-        s = store.read_json(f, {})
-        if s.get('turn_start', 0) > fresh and quote in s.get('prompt', '') and (seat is None or s.get('seat') == seat):
-            return True
-    return False
+    add('confirm', t('confirm.new', name=spec['id']), ref=spec['id'], dedupe=f"confirm:{spec['id']}")
+    return [t('confirm.held', name=spec['id'])]
 
 
 def protected_part(pol):
@@ -366,18 +431,24 @@ def digest():
             if b.get('t', '') >= since_s:
                 blocks[b['rule']] = blocks.get(b['rule'], 0) + 1
     landed = [x for x in items if x['status'] == 'closed' and x.get('left', '').split(':')[0] in ('rule', 'norm', 'memory')]
-    from . import todo
-    waiting = [it for f in todo.all_files() for it in todo.parse(f) if it.get('waiting')]
+    from . import seats, todo
+    waiting = [(todo.seat_of_file(f), it) for f in todo.all_files() for it in todo.parse(f) if it.get('waiting')]
+    asks = questions_for_user()
     lines = [t('digest.title', date=store.today()),
              t('digest.errors', n=len(errs), landed=sum(1 for x in errs if x['status'] == 'landed')),
              t('digest.landed', n=len(landed)) + ''.join(f"\n  - {x['id']} {x['kind']} → {x['left']}" for x in landed[:15]),
              t('digest.escalations', n=sum(1 for x in items if x['kind'] == 'escalate')),
              t('digest.blocks') + ''.join(f'\n  - {k}: {v}' for k, v in sorted(blocks.items(), key=lambda kv: -kv[1])[:15]),
              t('digest.open', n=len(open_items())),
-             t('digest.waiting', n=len(waiting)) + ''.join(f"\n  - {it['section']}: {it['title'][:100]}" for it in waiting[:15])]
+             t('digest.waiting', n=len(waiting)) + ''.join(f"\n  - {seats.label(seat) if seat else '-'}: {it['title'][:100]}"
+                                                          for seat, it in waiting[:15]),
+             t('digest.questions', n=len(asks)) + ''.join(f"\n  - {seats.label(seat) if seat else '-'} {it['id']}: {it['text'][:160]}"
+                                                         for seat, it in asks[:15])]
     text = '\n'.join(lines)
-    store.write_text(store.path('governance', 'digests', f'{store.today()}.md'), text + '\n')
+    f = store.path('governance', 'digests', f'{store.today()}.md')
+    store.write_text(f, text + '\n')
     add('digest', text, dedupe=f'digest:{store.today()}')
+    store.commit('digest', 'agent-kit', [f])
     return text
 
 

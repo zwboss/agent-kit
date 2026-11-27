@@ -38,6 +38,31 @@ def new_turn(s, prompt):
     s['prompt'] = prompt or ''
 
 
+def remember_answers(s, response):
+    """The user's answers to the harness's question tool: they count as the user's words (agent-kit grants
+    and confirmations look for them like for the user's messages)."""
+    found = []
+
+    def walk(v):
+        if isinstance(v, dict):
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+        elif isinstance(v, str):
+            found.append(v)
+    if isinstance(response, dict):
+        walk(response.get('answers', response.get('result', '')))
+        walk(response.get('annotations', {}))
+    elif isinstance(response, str):
+        found.append(response)
+    text = ' | '.join(x for x in found if x.strip())
+    if text:
+        s.setdefault('answers', []).append({'t': time.time(), 'text': text[:2000]})
+        s['answers'] = s['answers'][-20:]
+
+
 def queue(s, text):
     if text and text not in s['pending']:
         s['pending'].append(text)

@@ -5,13 +5,16 @@ registry fields (can a mistake be undone, what evidence says it happens, how it 
 that must block or must pass. The examples are run by the daily self-test, so a rule that silently stops
 working is found the next morning.
 """
+import contextlib
+import hashlib
 import importlib.util
+import io
 import json
-import os
 import re
-import shlex
+import signal
+import threading
 
-from . import config, store
+from . import config, shell, store
 
 ACTIONS = ('block', 'remind', 'trial', 'off')
 FIELDS = ('reversible', 'evidence', 'detect')
@@ -21,10 +24,11 @@ DECLARATIVE_ON = {'shell': ['before_tool'], 'write': ['before_tool'], 'reply': [
 
 class Rule:
     def __init__(self, id, on, check, action='block', message='', scope=None, fields=None, examples=None,
-                 source='builtin', title=''):
+                 source='builtin', title='', norm=''):
         self.id, self.on, self.check, self.action = id, set(on), check, action
         self.message, self.scope, self.fields = message, scope or {}, fields or {}
         self.examples, self.source, self.title = examples or [], source, title
+        self.norm = norm  # a phrase of the norm this rule enforces (norms list shows each norm's real strength)
 
     def applies(self, ctx):
         sc = self.scope
@@ -48,70 +52,12 @@ class Rule:
 
 # ---------------------------------------------------------------- shell helpers shared by rules
 
-READ_COMMANDS = set('''ls cat head tail grep egrep fgrep rg wc sort uniq cut tr pwd echo printf date which file stat du df
-jq tree basename dirname true test [ cd diff cmp column nl less tac realpath readlink ps uname whoami hostname env
-type command'''.split())
-GIT_READ = {'status', 'log', 'diff', 'show', 'branch', 'rev-parse', 'ls-files', 'blame', 'grep', 'remote', 'describe'}
-
-
-def words(cmd):
-    try:
-        return shlex.split(cmd, posix=True)
-    except ValueError:
-        return cmd.split()
+words = shell.words
 
 
 def read_only(cmd, extra=()):
-    """True when a shell command only reads: every simple command is on a short list and nothing is
-    redirected into a file. Anything it cannot parse counts as not read-only."""
-    if '`' in cmd or '$(' in cmd:
-        return False
-    lex = shlex.shlex(cmd.replace('\n', ' ; '), posix=True, punctuation_chars='();<>|&')
-    lex.whitespace_split = True
-    try:
-        tokens = list(lex)
-    except ValueError:
-        return False
-    simple, commands = [], []
-    for i, tok in enumerate(tokens):
-        if tok and set(tok) <= set('();<>|&'):
-            if '>' in tok:
-                target = tokens[i + 1] if i + 1 < len(tokens) else ''
-                if target != '/dev/null' and not (tok.endswith('&') and target.isdigit()):
-                    return False
-            commands.append(simple)
-            simple = []
-        else:
-            simple.append(tok)
-    commands.append(simple)
-    allowed = READ_COMMANDS | set(extra) | set(config.policy().get('read_commands_extra') or [])
-    for w in commands:
-        while w and re.fullmatch(r'[A-Za-z_]\w*=\S*', w[0]):
-            w = w[1:]
-        if not w or w[0] in ('/dev/null', '1', '2'):
-            continue
-        name = os.path.basename(w[0])
-        if name == 'git':
-            args = [a for j, a in enumerate(w[1:], 1) if not a.startswith('-') and w[j - 1] not in ('-C', '-c')]
-            if not args or args[0] not in GIT_READ:
-                return False
-        elif name == 'sed':
-            if '-n' not in w or any(a.startswith('-i') or a == '--in-place' for a in w):
-                return False
-        elif name == 'find':
-            if any(a in ('-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprintf', '-fls') for a in w):
-                return False
-        elif name == 'agent-kit':
-            if w[1:2] not in (['status'], ['doctor'], ['inbox'], ['seat'], ['rules'], ['help'], ['--help']) or \
-                    any(a in ('close', 'admit', 'drop', 'duty', 'governance', 'approve') for a in w[2:3]):
-                return False
-        elif name not in allowed:
-            return False
-    return True
-
-
-def segments(cmd):
-    return [s.strip() for s in re.split(r'&&|\|\||;|\n', cmd) if s.strip()]
+    """shell.read_only plus the commands the policy adds (read_commands_extra)."""
+    return shell.read_only(cmd, tuple(extra) + tuple(config.policy().get('read_commands_extra') or []))
 
 
 # ---------------------------------------------------------------- loading rules
@@ -163,13 +109,16 @@ def declarative(spec):
         if on == 'shell':
             return t.get('command', '') if t.get('kind') == 'shell' else None
         if on == 'write':
-            if t.get('kind') != 'write' and not (t.get('kind') == 'shell' and paths and any(
-                    path_glob_in(p, t.get('command', '')) for p in paths) and not read_only(t.get('command', ''))):
+            if t.get('kind') == 'shell':
+                if not paths or not shell_writes_to(t.get('command', ''), paths, e.get('cwd', '')):
+                    return None
+                return t.get('command', '')
+            if t.get('kind') != 'write':
                 return None
             hits = [p for p in t.get('paths', []) if any(path_matches(p, g) for g in paths)] if paths else t.get('paths', [])
-            if t.get('kind') == 'write' and paths and not hits:
+            if paths and not hits:
                 return None
-            return '\n'.join(t.get('paths', [])) + '\n' + t.get('command', '')
+            return '\n'.join(t.get('paths', [])) + '\n' + t.get('text', '')
         if on == 'reply':
             return e.get('reply', '') if e.get('event') == 'turn_stop' else None
         if on == 'prompt':
@@ -199,10 +148,9 @@ def declarative(spec):
             examples.append((example_event(on, ex), expect))
     scope = {k: spec[k] for k in ('seats', 'except_seats', 'tags', 'except_tags', 'permission', 'min_tier') if k in spec}
     action = spec.get('action', 'remind')
-    if spec.get('pending') and action in ('block', 'remind'):
-        action = 'trial'  # waiting for the user's confirmation: record what it would do, change nothing
     return Rule(spec['id'], DECLARATIVE_ON.get(on, ['before_tool']), check, action,
-                spec.get('message', ''), scope, spec.get('fields'), examples, 'policy', spec.get('title', ''))
+                spec.get('message', ''), scope, spec.get('fields'), examples, 'policy', spec.get('title', ''),
+                spec.get('norm', ''))
 
 
 def example_event(on, ex):
@@ -228,10 +176,23 @@ def path_matches(p, pattern):
     return fnmatch.fnmatch(p, pat) or (pattern.startswith('re:') and re.search(pattern[3:], p) is not None)
 
 
-def path_glob_in(pattern, cmd):
-    """A path pattern mentioned in a shell command (its fixed prefix, before any wildcard)."""
-    fixed = re.split(r'[*?\[]', pattern)[0]
-    return bool(fixed) and (fixed in cmd or str(config.expand(fixed)) in cmd)
+def fixed_part(pattern):
+    """The longest literal piece of a path pattern (`**/raw/**` -> `/raw/`), for finding it in a command."""
+    pieces = [x for x in re.split(r'[*?\[\]]+', str(config.expand(pattern))) if x]
+    return max(pieces, key=len) if pieces else ''
+
+
+def shell_writes_to(cmd, patterns, cwd=''):
+    """A simple command that is not read-only names a path matching one of the patterns."""
+    for c in shell.commands(cmd):
+        if shell.simple_read_only(c, tuple(config.policy().get('read_commands_extra') or [])):
+            continue
+        named = shell.mentioned_paths(c, cwd)
+        for g in patterns:
+            frag = fixed_part(g)
+            if any(path_matches(p, g) for p in named) or (len(frag) >= 3 and frag in c.raw):
+                return True
+    return False
 
 
 def scripts():
@@ -243,20 +204,34 @@ def scripts():
         try:
             spec = importlib.util.spec_from_file_location(f'agentkit_user_{f.stem}', f)
             mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            with time_limit(3), contextlib.redirect_stdout(io.StringIO()):
+                spec.loader.exec_module(mod)
         except Exception as exc:  # a broken user script must not take every hook down
-            out.append(Rule(f'script:{f.name}', ['before_tool'], _broken(f.name, exc), 'remind', source=f'script:{f.name}'))
+            out.append(broken_rule(f'script:{f.name}', f'script:{f.name}', exc))
             continue
         for r in getattr(mod, 'RULES', []):
-            out.append(Rule(r['id'], r.get('on', ['before_tool']), r['check'], r.get('action', 'block'), r.get('message', ''),
-                            r.get('scope'), r.get('fields'), r.get('examples'), f'script:{f.name}', r.get('title', '')))
+            try:
+                out.append(Rule(r['id'], r.get('on', ['before_tool']), r['check'], r.get('action', 'block'), r.get('message', ''),
+                                r.get('scope'), r.get('fields'), r.get('examples'), f'script:{f.name}', r.get('title', ''),
+                                r.get('norm', '')))
+            except Exception as exc:
+                rid = r.get('id', '?') if isinstance(r, dict) else '?'
+                out.append(Rule(f'script:{f.name}:{rid}', ['before_tool'], _broken(f'{f.name} ({rid})', exc), 'remind',
+                                source=f'script:{f.name}'))
     return out
 
 
 def _broken(name, exc):
+    from .i18n import t
+
     def check(e, ctx):
-        return f'rule script {name} failed to load: {exc}'
+        return t('rule.broken', name=name, err=str(exc)[:200])
     return check
+
+
+def broken_rule(rid, source, exc):
+    """A rule that could not be built becomes one reminder; every other rule keeps working."""
+    return Rule(rid, ['before_tool', 'user_turn'], _broken(rid, exc), 'remind', source=source)
 
 
 EVENT_ALIASES = {'bash': 'shell', 'file': 'write', 'stop': 'reply', 'user_prompt': 'prompt'}
@@ -278,21 +253,52 @@ def pack_rules():
     for name in config.policy().get('packs') or []:
         d = config.PACKS / name
         for p in memory.notes(d):
-            raw, body = memory.parse_raw(p)
-            if raw is not None and memory.triggered(memory.front.flat(raw)):
-                out.append(from_entry(memory.spec_of(memory.front.flat(raw), body, p), f'pack:{name}'))
+            try:
+                raw, body = memory.parse_raw(p)
+                if raw is not None and memory.triggered(memory.front.flat(raw)):
+                    out.append(from_entry(memory.spec_of(memory.front.flat(raw), body, p), f'pack:{name}'))
+            except Exception as exc:
+                out.append(broken_rule(p.stem, f'pack:{name}', exc))
+    return out
+
+
+def content_digest(spec):
+    """What a confirmation is bound to: the trigger, the action and the message of a rule."""
+    keep = {k: spec.get(k) for k in ('on', 'match', 'unless', 'paths', 'conditions', 'action', 'message')}
+    return hashlib.sha1(json.dumps(keep, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def global_rule_list():
+    """Rules in global memory, one at a time: a broken entry becomes a reminder, the rest still load. With
+    policy "confirm_new_rules", a rule runs as a trial until the user confirmed this exact version."""
+    from . import govern, memory
+    out = []
+    confirm = config.policy().get('confirm_new_rules')
+    for spec in memory.global_rules():
+        try:
+            r = from_entry(spec, 'global')
+        except Exception as exc:
+            out.append(broken_rule(spec.get('id', '?'), 'global', exc))
+            continue
+        if confirm and r.action in ('block', 'remind') and not govern.confirmed(r.id, content_digest(spec)):
+            r.action, r.unconfirmed = 'trial', True
+        out.append(r)
     return out
 
 
 def all_rules():
     """Built-in rules, the rules in global memory, the enabled packs, and the user's rule scripts."""
-    from . import memory
     pol = config.policy()
-    rules = builtin() + [from_entry(s, 'global') for s in memory.global_rules()] + pack_rules() + scripts()
+    rules = builtin()
+    for part in (global_rule_list, pack_rules, scripts):
+        try:
+            rules += part()
+        except Exception as exc:
+            rules.append(broken_rule(part.__name__, 'agent-kit', exc))
     overrides = pol.get('rule_overrides') or {}
     for r in rules:
         o = overrides.get(r.id) or {}
-        if o.get('action') in ACTIONS:
+        if o.get('action') in ACTIONS and not getattr(r, 'unconfirmed', False):
             r.action = o['action']
         for k in ('seats', 'except_seats', 'tags', 'except_tags', 'permission', 'min_tier'):
             if k in o:
@@ -306,6 +312,33 @@ def missing_fields(spec):
 
 # ---------------------------------------------------------------- running rules
 
+@contextlib.contextmanager
+def time_limit(seconds):
+    """Raise TimeoutError when the block runs longer than `seconds` (main thread only; elsewhere no limit)."""
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, 'setitimer'):
+        yield
+        return
+
+    def fire(*_):
+        raise TimeoutError(f'took longer than {seconds}s')
+    old = signal.signal(signal.SIGALRM, fire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def call(r, e, ctx):
+    """One rule's check. Rules that are not built in run under a time limit (a pattern that backtracks for
+    ever must not stall every hook), and a user script cannot print into the harness reply."""
+    if r.source == 'builtin':
+        return r.check(e, ctx)
+    with time_limit(2), contextlib.redirect_stdout(io.StringIO()):
+        return r.check(e, ctx)
+
+
 def run(e, ctx, rules=None):
     """Apply the rules for this event. Returns (blocks, reminders, trials) as lists of (rule, message)."""
     blocks, reminders, trials = [], [], []
@@ -313,10 +346,11 @@ def run(e, ctx, rules=None):
         if e.get('event') not in r.on or r.action == 'off' or not r.applies(ctx):
             continue
         try:
-            msg = r.check(e, ctx)
+            msg = call(r, e, ctx)
         except Exception as exc:  # fail open, and say so
+            from .i18n import t
             msg = None
-            reminders.append((r.id, f'rule {r.id} crashed: {exc}'))
+            reminders.append((r.id, t('rule.crashed', id=r.id, err=str(exc)[:200])))
         if not msg:
             continue
         msg = msg if isinstance(msg, str) else (r.message or r.id)
@@ -329,13 +363,14 @@ def run(e, ctx, rules=None):
     return blocks, reminders, trials
 
 
-def self_test(rules=None):
-    """Run every enabled rule's examples. Returns a list of failures: (rule, expected, example)."""
+def self_test(rules=None, only=None):
+    """Run every enabled rule's examples (or only the rules named in `only`). Returns the failures:
+    (rule, expected, example)."""
     from . import builtin as b
     dynamic = b.dynamic_examples()
     failures = []
     for r in rules if rules is not None else all_rules():
-        if r.action == 'off':
+        if r.action == 'off' or (only is not None and r.id not in only):
             continue
         for ev, expect in dynamic.get(r.id, r.examples):
             e = dict(ev)
@@ -346,7 +381,7 @@ def self_test(rules=None):
                    'governance': e.get('governance', True), 'registered': e.get('registered', True),
                    'project': e.get('project', ''), 'state': e.get('state', {}), 'self_test': True}
             try:
-                got = r.check(e, ctx)
+                got = call(r, e, ctx)
             except Exception as exc:
                 got = None
                 failures.append((r.id, expect, f'crashed: {exc}'))

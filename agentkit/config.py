@@ -72,10 +72,12 @@ def feature(name):
 def extra_match(path, key):
     """Is `path` one of the policy's extra paths (globs; a trailing / means everything below)?"""
     import fnmatch
-    p = str(expand(path)) if path else ''
+    if not path:
+        return False
+    p = os.path.realpath(expand(path))
     for g in policy().get(key) or []:
-        pat = str(expand(g))
-        if (g.endswith('/') and p.startswith(pat.rstrip('/') + '/')) or fnmatch.fnmatch(p, pat):
+        pat = os.path.realpath(expand(g.rstrip('/'))) if not any(c in g for c in '*?[') else str(expand(g))
+        if (g.endswith('/') and (p + '/').startswith(pat + '/')) or fnmatch.fnmatch(p, pat) or p == pat:
             return True
     return False
 

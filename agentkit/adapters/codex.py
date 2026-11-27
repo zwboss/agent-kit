@@ -23,6 +23,8 @@ def parse(data):
     e['harness'] = 'codex'
     if e['event'] in ('before_tool', 'after_tool'):
         e['tool'] = to_tool(data.get('tool_name', ''), data.get('tool_input'))
+        if e['event'] == 'after_tool':
+            e['tool']['response'] = data.get('tool_response')
     if e['event'] == 'turn_stop':
         e['reply'] = data.get('last_assistant_message') or ''
     if e['event'] == 'session_start' and e.get('reason') == 'fork':
@@ -44,6 +46,8 @@ def render(e, r):
                                       'permissionDecisionReason': reason}}
     elif ev == 'turn_stop' and r.get('block'):
         out = {'decision': 'block', 'reason': '\n'.join(f'[{rule}] {msg}' for rule, msg in r['block'])}
+    elif ev == 'turn_stop' and r.get('notice'):
+        out = {'systemMessage': r['notice']}
     elif ev == 'after_tool' and r.get('feedback'):
         out = {'decision': 'block', 'reason': '\n'.join(r['feedback'] + r.get('inject', []))}
     elif ev in EVENT_NAME and r.get('inject'):

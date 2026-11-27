@@ -17,13 +17,16 @@ class Home(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='agent-kit-test-'))
-        self.old = {k: os.environ.get(k) for k in ('HOME', 'AGENT_KIT_HOME', 'LANG', 'CODEX_HOME', 'AGENT_KIT_SEAT', 'LC_ALL')}
+        self.old = {k: os.environ.get(k) for k in ('HOME', 'AGENT_KIT_HOME', 'LANG', 'CODEX_HOME', 'AGENT_KIT_SEAT', 'LC_ALL',
+                                                    'AGENT_KIT_EPHEMERAL', 'PATH', 'CLAUDE_CODE_SESSION_ID')}
         os.environ['HOME'] = str(self.tmp / 'home')
         os.environ['AGENT_KIT_HOME'] = str(self.tmp / 'home' / '.agent-kit')
         os.environ['LANG'] = 'en_US.UTF-8'
         os.environ.pop('LC_ALL', None)
         os.environ.pop('CODEX_HOME', None)
         os.environ.pop('AGENT_KIT_SEAT', None)
+        os.environ.pop('AGENT_KIT_EPHEMERAL', None)
+        os.environ.pop('CLAUDE_CODE_SESSION_ID', None)
         (self.tmp / 'home').mkdir()
         self.project = self.tmp / 'proj'
         self.project.mkdir()
@@ -60,10 +63,11 @@ class Home(unittest.TestCase):
         from agentkit import hook
         return hook.handle(harness, payload)
 
-    def cli(self, *args, input_text=''):
-        env = dict(os.environ)
-        p = subprocess.run([str(REPO / 'bin' / 'agent-kit'), *args], capture_output=True, text=True, env=env,
-                           input=input_text, cwd=str(self.project))
+    def cli(self, *args, input_text='', cwd=None, env=None):
+        e = dict(os.environ)
+        e.update(env or {})
+        p = subprocess.run([str(REPO / 'bin' / 'agent-kit'), *args], capture_output=True, text=True, env=e,
+                           input=input_text, cwd=str(cwd or self.project))
         return p.returncode, p.stdout, p.stderr
 
 

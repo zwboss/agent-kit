@@ -1,6 +1,6 @@
 ---
 name: PK-commit-secrets
-description: Do not stage secrets (.env, keys, credentials). Add them to .gitignore; ask th
+description: "Never stage secrets (.env, keys, credentials)"
 metadata:
   type: rule
 when:

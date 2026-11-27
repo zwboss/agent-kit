@@ -1,6 +1,6 @@
 ---
 name: PK-pipe-to-shell
-description: Do not pipe a download straight into a shell; download it, read it, then run i
+description: "Never pipe a download straight into a shell"
 metadata:
   type: rule
 when:

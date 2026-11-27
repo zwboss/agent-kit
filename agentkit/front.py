@@ -1,8 +1,8 @@
 """Frontmatter of memory files: a small YAML subset, enough for what agent-kit writes and reads.
 
-Supported: `key: value` (strings, numbers, true/false), nested maps by indentation, lists of scalars
-(`- item`), lists of maps (`- key: value` followed by more indented keys), and inline JSON for any value
-that starts with `[` or `{`.
+Supported: `key: value` (strings, numbers, true/false), nested maps by indentation (any width), lists of
+scalars (`- item`), lists of maps (`- key: value` followed by more indented keys), inline JSON for any value
+that starts with `[` or `{`, `# comments` (whole lines, or after a value outside quotes), and \r\n line ends.
 """
 import json
 import re
@@ -33,10 +33,31 @@ def scalar(v):
     return v
 
 
+def strip_comment(line):
+    """Drop a ` # comment` that is outside quotes and brackets."""
+    quote, depth = '', 0
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == '\\':
+                continue
+            if ch == quote:
+                quote = ''
+        elif ch in '"\'':
+            quote = ch
+        elif ch in '[{':
+            depth += 1
+        elif ch in ']}':
+            depth -= 1
+        elif ch == '#' and depth <= 0 and (i == 0 or line[i - 1] in ' \t'):
+            return line[:i].rstrip()
+    return line
+
+
 def _lines(text):
     out = []
     for raw in text.splitlines():
-        if not raw.strip() or raw.lstrip().startswith('#'):
+        raw = strip_comment(raw.replace('\t', '    ').rstrip())
+        if not raw.strip():
             continue
         out.append((len(raw) - len(raw.lstrip(' ')), raw.strip()))
     return out
@@ -60,8 +81,8 @@ def _block(lines, i, indent):
                         item[key] = ''
                 else:
                     item[key] = scalar(val)
-                if i < len(lines) and lines[i][0] == indent + 2 and not lines[i][1].startswith('- '):
-                    rest, i = _block(lines, i, indent + 2)
+                if i < len(lines) and lines[i][0] > indent and not lines[i][1].startswith('- '):
+                    rest, i = _block(lines, i, lines[i][0])
                     item.update(rest)
                 items.append(item)
             else:
@@ -88,6 +109,7 @@ def _block(lines, i, indent):
 
 def parse(text):
     """Returns (frontmatter dict or None, body)."""
+    text = text.replace('\r\n', '\n')
     m = FRONT.match(text)
     if not m:
         return None, text
@@ -109,7 +131,8 @@ def dump(data, indent=0):
             out.append(f'{pad}{k}: {"true" if v else "false"}')
         else:
             s = str(v)
-            quoted = json.dumps(s, ensure_ascii=False) if (': ' in s or s[:1] in '[{"#\'') else s
+            quoted = json.dumps(s, ensure_ascii=False) if (': ' in s or ' #' in s or '\n' in s or s[:1] in '[{"#\'-'
+                                                           or s != s.strip()) else s
             out.append(f'{pad}{k}: {quoted}')
     return '\n'.join(x for x in out if x)
 

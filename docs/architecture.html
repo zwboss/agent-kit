@@ -44,13 +44,13 @@
 <g font-size="13" fill="#17202e">
 <rect x="60" y="412" width="300" height="128" rx="8" fill="#fff" stroke="#2c5d9b"/>
 <text x="76" y="436" font-size="15" font-weight="600">hook.py 一次事件的流程</text>
-<text x="76" y="460">认出工位 → 跑规则 → 拦截或提醒</text>
+<text x="76" y="460">会话加锁、补全路径 → 认出工位 → 跑规则</text>
 <text x="76" y="482">写入后检查记忆、待办、规范、策略</text>
 <text x="76" y="504">记本轮状态，结束时按它检查</text>
-<text x="76" y="526" fill="#5b6778">`agent-kit off` 时只记录不拦</text>
+<text x="76" y="526" fill="#5b6778">只提交检查通过的路径；off 时只记录</text>
 <rect x="376" y="412" width="300" height="128" rx="8" fill="#fff" stroke="#2c5d9b"/>
 <text x="392" y="436" font-size="15" font-weight="600">rules.py / builtin.py 规则</text>
-<text x="392" y="460">内置通用规则（钩子、强推、私钥……）</text>
+<text x="392" y="460">内置通用规则；命令统一由 shell.py 解析</text>
 <text x="392" y="482">全局记忆里带触发条件和力度的条目</text>
 <text x="392" y="504">用户自己的规则脚本</text>
 <text x="392" y="526" fill="#5b6778">每条带三项登记字段和例子，每天自测</text>
@@ -62,18 +62,18 @@
 <text x="708" y="526" fill="#5b6778">全部有固定的大小上限</text>
 <rect x="1008" y="412" width="332" height="128" rx="8" fill="#fff" stroke="#2c5d9b"/>
 <text x="1024" y="436" font-size="15" font-weight="600">seats / govern 工位和治理</text>
-<text x="1024" y="460">按名字或目录认工位；0/1/2 档渐进展开</text>
+<text x="1024" y="460">按名字或目录认工位；档位由用户指定</text>
 <text x="1024" y="482">治理收件箱：关闭要写明留下了什么</text>
-<text x="1024" y="504">错误记录、再犯升级、用户授权</text>
+<text x="1024" y="504">错误记录、再犯升级；提问由后台副本答</text>
 <text x="1024" y="526" fill="#5b6778">每周简报交给用户</text>
 <rect x="60" y="556" width="440" height="122" rx="8" fill="#fff" stroke="#2c5d9b"/>
 <text x="76" y="580" font-size="15" font-weight="600">daily.py 每日任务（定时任务触发）</text>
-<text x="76" y="604">待办核对（只跑只读或用户批准过的命令）</text>
+<text x="76" y="604">待办核对（只跑用户批准过的命令）</text>
 <text x="76" y="626">记忆治理请求、规则自测、每周简报</text>
 <text x="76" y="648">拦截记录按月滚动，旧的错误记录清理</text>
 <rect x="516" y="556" width="400" height="122" rx="8" fill="#fff" stroke="#2c5d9b"/>
 <text x="532" y="580" font-size="15" font-weight="600">install.py / doctor.py</text>
-<text x="532" y="604">init：问三件事，装三家壳、定时任务</text>
+<text x="532" y="604">init：问两件事，装三家壳、定时任务</text>
 <text x="532" y="626">接管已有规范和记忆前先打快照</text>
 <text x="532" y="648">doctor：各家心跳、规则生效方式、用量</text>
 <rect x="932" y="556" width="408" height="122" rx="8" fill="#fff" stroke="#2c5d9b"/>
@@ -104,7 +104,7 @@
 <rect x="920" y="862" width="440" height="114" rx="10" fill="#fff" stroke="#3a4658"/>
 <text x="940" y="890" font-size="16" font-weight="600" fill="#17202e">各家原生的规范文件</text>
 <text x="940" y="916" font-size="13" fill="#17202e">~/.claude/CLAUDE.md · ~/.codex/AGENTS.md</text><text x="940" y="936" font-size="13" fill="#17202e">~/.gemini/GEMINI.md</text>
-<text x="1090" y="936" font-size="13" fill="#17202e">：norms.md 写进 agent-kit 标记段</text>
+<text x="1090" y="936" font-size="13" fill="#17202e">：规范和全局记忆索引写进标记段</text>
 <text x="940" y="960" font-size="13" fill="#5b6778">标记段之外是用户自己的内容，不碰</text>
-<text x="40" y="1010" font-size="13" fill="#5b6778">一个会话在 0 档时感知不到治理和工位；开第二个项目进 1 档，自动纳入、事后补审；严格档（2 档）由用户在策略里打开。治理流程见 governance.png，三个闭环见 loops.png。</text>
+<text x="40" y="1010" font-size="13" fill="#5b6778">0 档（默认）没有治理窗口，感知不到治理和工位；用户指定治理窗口后进 1 档；严格档（2 档）由用户在策略里打开。治理流程见 governance.png，三个闭环见 loops.png。</text>
 </svg>

@@ -29,12 +29,26 @@ def state(*parts):
     return home().joinpath('state', *parts)
 
 
+class LockTimeout(RuntimeError):
+    pass
+
+
 @contextlib.contextmanager
-def locked(name):
+def locked(name, timeout=15):
+    """An exclusive lock per name. Waits at most `timeout` seconds, then raises LockTimeout (the hook entry
+    turns that into fail-open), so a stuck process never hangs every other session."""
     lock_dir = state('locks')
     lock_dir.mkdir(parents=True, exist_ok=True)
     with open(lock_dir / (hashlib.sha1(str(name).encode()).hexdigest()[:16] + '.lock'), 'w') as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        deadline = time.time() + timeout
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() > deadline:
+                    raise LockTimeout(str(name))
+                time.sleep(0.02)
         try:
             yield
         finally:
@@ -84,8 +98,18 @@ def today():
     return time.strftime('%Y-%m-%d')
 
 
-def git(*args, cwd=None):
-    return subprocess.run(['git', '-C', str(cwd or home()), *args], capture_output=True, text=True)
+GIT_SAFE = ('-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', '-c', 'core.hooksPath=/dev/null',
+            '-c', 'user.name=agent-kit', '-c', 'user.email=agent-kit@localhost')
+
+
+def git(*args, cwd=None, timeout=20):
+    """git on the data directory, with the user's signing and hooks switched off (a data commit must never
+    wait for a passphrase or run someone's hook) and a time limit."""
+    try:
+        return subprocess.run(['git', '-C', str(cwd or home()), *GIT_SAFE, *args], capture_output=True, text=True,
+                              timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(args, 1, '', str(exc))
 
 
 def ensure_repo():
@@ -100,17 +124,31 @@ def ensure_repo():
     (h / 'global' / 'memory').mkdir(parents=True, exist_ok=True)
 
 
-def commit(message, who='agent-kit'):
-    """Commit everything in the data directory; retried briefly when another writer holds the index."""
+def rel(p):
+    """`p` relative to the data directory, or None when it lies outside."""
+    try:
+        return str(Path(p).expanduser().resolve().relative_to(home().resolve()))
+    except (ValueError, OSError):
+        return None
+
+
+def commit(message, who='agent-kit', paths=()):
+    """Commit exactly `paths` (files or directories in the data directory; 'all' for setup only). Other
+    sessions may be halfway through their own files, so nothing else is taken along."""
     if not (home() / '.git').exists():
         return
+    if paths == 'all':
+        names = ['.']
+    else:
+        names = sorted({r for r in (rel(p) for p in paths) if r and not r.startswith('state')})
+    if not names:
+        return
     with locked('git-index'):
-        git('add', '-A')
-        if git('diff', '--cached', '--quiet').returncode == 0:
+        git('add', '-A', '--', *names)
+        if git('diff', '--cached', '--quiet', '--', *names).returncode == 0:
             return
         for _ in range(5):
-            r = git('-c', 'user.name=agent-kit', '-c', 'user.email=agent-kit@localhost', 'commit', '-q',
-                    '-m', f'{message} [{who}]')
+            r = git('commit', '-q', '-m', f'{message} [{who}]', '--', *names)
             if r.returncode == 0 or 'index.lock' not in r.stderr:
                 return
             time.sleep(0.4)

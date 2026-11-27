@@ -10,7 +10,7 @@ An entry is Markdown with frontmatter:
     name: short-slug                 (equals the file name)
     description: one line            (shown in the index)
     metadata:
-      type: user | fact | decision | reference | rule
+      type: user | fact | decision | reference | rule   (project = fact, feedback = decision)
     verify: <command> | expires: YYYY-MM-DD | source: <who, when> | evidence: <path>   (what makes it wrong)
     when:                            (global only: when it should appear)
       event: shell | write | reply | prompt | all
@@ -19,8 +19,10 @@ An entry is Markdown with frontmatter:
     fields: {reversible, evidence, detect}            (required with an action)
     examples: {"block": [...], "pass": [...]}         (required with an action; run daily)
     ---
-    The fact, or what the agent is told when the entry fires.
-MEMORY.md is generated: entries without a trigger. Entries with a trigger appear when it fires.
+    The fact, or what the agent is told when the entry fires. A decision also says why and how to apply it.
+    Long material goes in a folder next to the entry (<name>/...), the entry stays short.
+MEMORY.md is generated: entries without a trigger. Entries with a trigger appear when it fires. Global
+memory's index is also rendered into each harness's native instructions file, next to the norms.
 """
 import hashlib
 import re
@@ -30,6 +32,7 @@ from . import config, front, store
 from .i18n import t
 
 TYPES = ('user', 'fact', 'decision', 'reference', 'rule')
+ALIASES = {'project': 'fact', 'feedback': 'decision'}
 STALE_KEYS = ('verify', 'expires', 'source', 'evidence')
 APPEND = re.compile(r'已改为|改为了|之前是|此前的规则|已被取代|已推翻|superseded|replaces the earlier|previously|no longer applies|'
                     r'was changed to', re.I)
@@ -39,6 +42,8 @@ SECRET = re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|\b
                     r'\bsk-[A-Za-z0-9_-]{20,}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}\b')
 MENTION = re.compile(r'`([^`\s]{3,120})`|(?<![\w`])((?:~|/)[\w.@+-]+(?:/[\w.@+-]+)+)')
 ACTIONS = ('remind', 'block', 'trial', 'off')
+WHY = re.compile(r'为什么|原因|因为|\bwhy\b|\bbecause\b|\breason', re.I)
+HOW = re.compile(r'怎么用|如何应用|怎么做|适用|\bhow to apply\b|\bapply\b|\bwhen\b|遇到', re.I)
 
 
 # ------------------------------------------------------------------ where
@@ -184,9 +189,7 @@ def lint(d):
                 errors.append(t('memory.missing', f=p.name, key=key))
         if fm.get('name') and fm['name'] != p.stem:
             errors.append(t('memory.name-mismatch', f=p.name, name=fm['name']))
-        typ = fm.get('type')
-        if typ == 'project':
-            typ = 'fact'
+        typ = ALIASES.get(fm.get('type'), fm.get('type'))
         if typ and typ not in TYPES:
             errors.append(t('memory.bad-type', f=p.name, type=typ, types=', '.join(TYPES)))
         if not any(fm.get(k) for k in STALE_KEYS) and not (fm.get('fields') or {}).get('evidence'):
@@ -213,6 +216,8 @@ def lint(d):
                 warnings.append(t('memory.todo', f=p.name, line=n, word=m.group(0).strip()))
             if not glob and typ != 'decision' and DIRECTIVE.search(line):
                 warnings.append(t('memory.directive', f=p.name, line=n, word=DIRECTIVE.search(line).group(0)))
+        if typ == 'decision' and not triggered(fm) and not (WHY.search(body) and HOW.search(body)):
+            warnings.append(t('memory.why-how', f=p.name))
     idx = d / 'MEMORY.md'
     if idx.exists():
         text = idx.read_text()
@@ -248,21 +253,52 @@ def rule_problems(p, fm):
     return out
 
 
-def after_write(path, who):
-    """Index, check and commit after an entry was written. Returns the problems the writer must fix."""
+def after_write(path):
+    """Index and check a store after one of its entries was written. Returns (problems for the writer, ok):
+    `ok` is False when the entry itself has an error (a secret, a bad header...), and then it is not committed."""
     d = store_of(path)
     if d is None:
-        return []
+        return [], False
     index(d)
     errors, warnings = lint(d)
-    store.commit(f'memory: {Path(path).parent.parent.name}/{Path(path).name}', who)
     name = Path(path).name
-    problems = errors + [w for w in warnings if w.startswith(name)]
-    if not errors and is_global(d) and Path(path).exists():
-        from . import rules
-        fails = [f for f in rules.self_test() if f[0] == Path(path).stem]
-        problems += [t('memory.rule-example-fails', f=name, expect=e, ex=ex) for _, e, ex in fails]
-    return problems + superseded(Path(path))
+    files = {q.name for q in notes(d)}
+    mine = [x for x in errors if name in x]
+    store_wide = [x for x in errors if not any(f in x for f in files)]  # too many entries, an index out of date...
+    problems = mine + store_wide + [w for w in warnings if w.startswith(name)]
+    p = Path(path)
+    if p.exists():
+        problems += similar(p)
+        if not mine and is_global(d) and triggered(parse(p)[0]):
+            from . import rules
+            fails = rules.self_test(only={p.stem})
+            problems += [t('memory.rule-example-fails', f=name, expect=e, ex=ex) for _, e, ex in fails]
+    return problems + superseded(p), not mine
+
+
+def words_of(text):
+    return {w for w in re.findall(r'[a-z0-9]{3,}|[一-鿿]{2,}', str(text).lower())}
+
+
+def similar(p):
+    """A new entry close to an existing one (in its own store or in global memory): update that one instead."""
+    if store.git('ls-files', '--error-unmatch', '--', store.rel(p) or str(p)).returncode == 0:
+        return []  # not new
+    fm = parse(p)[0] or {}
+    mine = words_of(f"{fm.get('name', p.stem)} {fm.get('description', '')}".replace('-', ' '))
+    if len(mine) < 2:
+        return []
+    out = []
+    me = p.resolve()
+    for d in {p.parent.resolve(), global_dir().resolve()}:
+        for q in notes(d):
+            if q.resolve() == me:
+                continue
+            f2 = parse(q)[0] or {}
+            theirs = words_of(f"{f2.get('name', q.stem)} {f2.get('description', '')}".replace('-', ' '))
+            if theirs and len(mine & theirs) / len(mine | theirs) >= 0.5:
+                out.append(t('memory.similar', f=p.name, other=q))
+    return out[:2]
 
 
 def superseded(p):
@@ -282,9 +318,9 @@ def superseded(p):
 
 # ------------------------------------------------------------------ use
 
-def index_text(seat, budget_chars):
+def index_text(seat, budget_chars, with_global=True):
     parts = []
-    for label, d in (('global', global_dir()), ('seat', seat_dir(seat) if seat else None)):
+    for label, d in (('global', global_dir() if with_global else None), ('seat', seat_dir(seat) if seat else None)):
         if d is None:
             continue
         idx = d / 'MEMORY.md'
@@ -296,6 +332,10 @@ def index_text(seat, budget_chars):
     if budget_chars and len(text) > budget_chars:
         text = text[:budget_chars].rsplit('\n', 1)[0] + '\n' + t('memory.index-cut')
     return text
+
+
+def names(d):
+    return sorted(p.stem for p in notes(d))
 
 
 def mentions(d):
@@ -378,11 +418,16 @@ def spec_of(fm, body, p):
     spec = {'id': fm.get('name') or Path(p).stem, 'on': when.get('event', 'shell'), 'match': when.get('pattern') or when.get('match', ''),
             'unless': when.get('unless', ''), 'paths': when.get('paths') or [], 'conditions': when.get('conditions') or [],
             'action': fm.get('action', 'remind'), 'message': body.strip(), 'fields': fm.get('fields') or {},
-            'examples': fm.get('examples') or {}, 'pending': bool(fm.get('pending')), 'file': str(p)}
+            'examples': fm.get('examples') or {}, 'norm': fm.get('norm', ''), 'file': str(p)}
     for k in ('seats', 'except_seats', 'tags', 'except_tags', 'permission', 'min_tier'):
         if k in fm:
             spec[k] = fm[k]
     return spec
+
+
+def safe(name):
+    """An entry name as a single file name, never a path."""
+    return re.sub(r'[^\w-]+', '-', str(name or '')).strip('-.') or 'note'
 
 
 def write_note(d, name, description, type_, body, **fields):
@@ -415,7 +460,7 @@ def summary(d):
         fm = fm or {}
         rows.append({'file': str(p), 'name': fm.get('name', p.stem), 'type': fm.get('type', ''),
                      'description': fm.get('description', ''), 'action': fm.get('action', 'remind') if triggered(fm) else '',
-                     'pending': bool(fm.get('pending')), 'expires': str(fm.get('expires', '')),
+                     'expires': str(fm.get('expires', '')),
                      'verify': fm.get('verify', ''), 'source': fm.get('source', ''), 'size': len(p.read_text(errors='replace')),
                      'last_used': last_used(p)})
     return rows

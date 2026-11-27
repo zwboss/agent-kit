@@ -6,7 +6,8 @@ Unified event (a dict):
   session     session id;  cwd  working directory;  transcript  transcript path or ''
   reason      session_start only: 'startup' | 'resume' | 'clear' | 'compact'
   prompt      user_turn: the user's message
-  tool        before_tool / after_tool: {'name', 'kind': 'shell'|'write'|'read'|'other', 'command', 'paths', 'text'}
+  tool        before_tool / after_tool: {'name', 'kind': 'shell'|'write'|'read'|'other', 'command', 'paths', 'text',
+              'response' (after_tool, when the harness gives it)}; paths are absolute after normalize()
   reply       turn_stop: the assistant's final text ('' when the harness does not give it)
   stop_active turn_stop: a stop check already sent the agent back once this turn
 
@@ -14,8 +15,10 @@ Result (a dict the core returns):
   block     [(rule_id, message)]   refuse the tool call, or send the agent back before it stops
   feedback  [text]                 after a tool ran: problems the agent must fix now
   inject    [text]                 context added for the agent (session start, user turn, after a tool)
+  notice    text                   turn_stop: one line shown to the user, not to the agent (where the harness can)
 """
 import json
+import os
 import re
 from pathlib import Path
 
@@ -54,6 +57,20 @@ def read_jsonl(p):
     return out
 
 
+def tail_lines(path, max_bytes=2_000_000):
+    """The last lines of a long transcript, without reading all of it."""
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read().decode('utf-8', 'replace')
+    except (OSError, TypeError):
+        return []
+    lines = data.splitlines()
+    return lines[1:] if size > max_bytes else lines
+
+
 def text_of(content):
     if isinstance(content, str):
         return content
@@ -74,3 +91,22 @@ def get(name):
     else:
         raise SystemExit(f'unknown harness: {name}')
     return m
+
+
+def normalize(e):
+    """Tool paths made absolute against the session's working directory (Codex patches use relative paths)."""
+    tl = e.get('tool')
+    if not tl or not tl.get('paths'):
+        return e
+    base = e.get('cwd') or os.getcwd()
+    out = []
+    for p in tl['paths']:
+        q = os.path.expanduser(str(p))
+        q = q if os.path.isabs(q) else os.path.join(base, q)
+        try:
+            q = os.path.realpath(q)
+        except OSError:
+            q = os.path.normpath(q)
+        out.append(q)
+    tl['paths'] = out
+    return e

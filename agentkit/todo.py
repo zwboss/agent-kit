@@ -8,7 +8,8 @@
 
 Done items are deleted, not ticked; history stays in git. Work for another seat goes through governance
 (`agent-kit propose --kind crossseat`), which writes it into that seat's file and tells the seat. The daily
-run executes only read-only or user-approved verify commands.
+run executes a verify command only after the user approved that exact command (`agent-kit todo approve`):
+nothing runs unattended because it looks harmless.
 """
 import hashlib
 import re
@@ -83,14 +84,6 @@ def lint(path):
     return errors
 
 
-def after_write(path, who):
-    if not is_todo_file(path):
-        return []
-    problems = lint(path)
-    store.commit(f'todo: {Path(path).parent.name}', who)
-    return problems
-
-
 def mine(seat):
     return parse(file_of(seat))
 
@@ -98,15 +91,16 @@ def mine(seat):
 def add(seat, title, done_when):
     """Append an item to a seat's file (governance, for cross-seat work). done_when: 'verify: ...' etc."""
     f = file_of(seat)
-    text = f.read_text() if f.exists() else ''
-    store.write_text(f, text.rstrip('\n') + ('\n' if text.strip() else '') + f'- [ ] {title}\n  {done_when}\n')
-    store.commit(f'todo: {f.parent.name} (added by governance)')
+    with store.locked(f):
+        text = f.read_text() if f.exists() else ''
+        store.write_text(f, text.rstrip('\n') + ('\n' if text.strip() else '') + f'- [ ] {title}\n  {done_when}\n')
+    store.commit(f'todo: {f.parent.name} (added by governance)', 'governance', [f])
 
 
 def approved(cmd):
-    from .rules import read_only
+    """The user approved this exact command for the daily run."""
     digest = hashlib.sha1(cmd.strip().encode()).hexdigest()
-    return read_only(cmd) or digest in (config.config().get('approved_commands') or [])
+    return digest in (config.config().get('approved_commands') or [])
 
 
 def approve(cmd):
@@ -166,4 +160,4 @@ def reassign(seat_from, seat_to):
     text = dst.read_text() if dst.exists() else ''
     store.write_text(dst, text.rstrip('\n') + ('\n' if text.strip() else '') + moved + '\n')
     store.write_text(src, '')
-    store.commit(f'todo: items of {src.parent.name} go to {dst.parent.name}')
+    store.commit(f'todo: items of {src.parent.name} go to {dst.parent.name}', 'governance', [src, dst])

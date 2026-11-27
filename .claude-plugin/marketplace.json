@@ -1,11 +1,18 @@
 {
   "name": "agent-kit",
-  "owner": {"name": "zwboss"},
+  "owner": {
+    "name": "zwboss"
+  },
   "plugins": [
     {
       "name": "agent-kit",
       "source": "./",
       "description": "Rules that grow from corrections, memory that stays clean, to-dos checked daily."
+    },
+    {
+      "name": "agent-kit-pane",
+      "source": "./plugins/claude-pane",
+      "description": "A pane beside the chat with this window's agent-kit background activity (/agent-kit-pane)"
     }
   ]
 }

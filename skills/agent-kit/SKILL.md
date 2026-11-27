@@ -1,43 +1,57 @@
 ---
 name: agent-kit
-description: How to work under agent-kit — the norms, the two layers of memory (global and per seat), to-dos, proposing to governance, answering governance, and the governance seat's daily review. Use when agent-kit messages appear, when the user states a standing instruction or corrects you, when you are the governance seat, or when the user asks to install or configure agent-kit.
+description: How to work under agent-kit — the norms, the two layers of memory (global and per window), to-dos, proposing to governance, what governance does in the background, and the governance window's daily review. Use when agent-kit messages appear, when the user states a standing instruction, corrects you or confirms an approach, when you are the governance window, or when the user asks to install or configure agent-kit.
 ---
 
 # Working under agent-kit
 
 Everything lives in `~/.agent-kit/` and is shared by Claude Code, Codex and Antigravity. Reply in the
-user's language. Precedence, highest first — on a conflict the higher one wins and governance fixes the
+user's language. Precedence, highest first; on a conflict the higher one wins and governance fixes the
 lower one:
 
-1. **Norms** — `~/.agent-kit/norms.md` (rendered into each harness's own instruction file inside an agent-kit
-   block) and the project's `AGENTS.md`. Always read in full. Only the governance seat changes them. A norm
-   that code can enforce names its rule: `- Never force-push. (rules: no-force-push)`.
-2. **Global memory** — `~/.agent-kit/global/memory/`, curated by the governance seat, true for every seat. An
-   entry may carry a trigger and an action: that is a rule.
-3. **Seat memory** — `~/.agent-kit/seats/<this seat>/memory/`, this seat's own facts.
-4. **To-dos** — `~/.agent-kit/seats/<this seat>/todo.md`.
+1. **Norms**: `~/.agent-kit/norms.md` (rendered into each harness's own instruction file inside an
+   agent-kit block, with the index of global memory below it) and the project's `AGENTS.md` / `CLAUDE.md`.
+   Read in full. A norm carries no rule ids; a rule names the norm it enforces, and `agent-kit norms list`
+   shows what each norm really has behind it (block, remind, trial, external, text).
+2. **Global memory**: `~/.agent-kit/global/memory/`, curated by the governance window, true for every
+   window. An entry with a trigger and an action is a rule.
+3. **This window's memory**: `~/.agent-kit/seats/<this window>/memory/`, its own facts.
+4. **To-dos**: `~/.agent-kit/seats/<this window>/todo.md`.
+
+Everything starts from one norm: what the user asks once, and every mistake made once, becomes something
+they never have to mention again; what a program can check is left to the program, only what needs
+judgment is written down.
 
 ## Writing memory
 
-One fact per file, the final state only (no "was changed to…", no to-do lists). Write only what the next
+One fact per file, the final state only (no "was changed to…", no to-do lists). Write what the next
 session needs, cannot find in code, git or the environment, and would get wrong or spend effort
-rediscovering. Every entry says what would make it wrong.
+rediscovering. Corrections are worth keeping, and so is an approach the user confirmed. Every entry says
+where it came from and what would make it wrong; a decision says why, and how to apply it. Long material
+goes in a folder named like the entry (`deploy-target/...`); the entry keeps a summary. When a close entry
+exists, update it instead of adding one. Memory is a snapshot: check a path or command against the current
+code before relying on it.
 
 ```markdown
 ---
-name: deploy-target                  # equals the file name
+name: deploy-target
 description: Where releases go and why
 metadata:
-  type: decision                     # user | fact | decision | reference | rule
-source: the user, 2026-11-28         # or verify: <read-only command> | expires: YYYY-MM-DD | evidence: <path>
+  type: decision
+source: the user in the release window, 2026-11-28
 ---
-Releases go to the staging bucket first.
+Releases go to the staging bucket first, because production has no rollback.
+Apply it to every release, including hotfixes.
 ```
 
-A seat writes only its own memory. Anything that should hold for every seat goes to governance:
+`name` equals the file name; `type` is one of user, fact, decision, reference, rule; instead of `source`
+an entry may say `verify: <command>`, `expires: YYYY-MM-DD` or `evidence: <path>`. Frontmatter takes
+`# comments` after a value, but examples stay clearer without them.
+
+A window writes only its own memory. Anything that should hold for every window goes to governance:
 `agent-kit propose "<what, the user's words, why>"`.
 
-## Global entries that act (governance seat)
+## Global entries that act (governance window)
 
 ```markdown
 ---
@@ -45,10 +59,11 @@ name: no-force-push
 description: Force push overwrites published history
 metadata:
   type: rule
+norm: Never force-push
 when:
-  event: shell                       # shell | write | reply | prompt | all
-  pattern: git\s+push\s+(-f|--force)\b   # or conditions: [{field, operator, pattern}], paths: [...]
-action: block                        # remind (default) | block
+  event: shell
+  pattern: git\s+push\s+(-f|--force)\b
+action: block
 fields:
   reversible: "no: overwrites history"
   evidence: two lost commits
@@ -58,10 +73,16 @@ examples: {"block": ["git push -f"], "pass": ["git push --force-with-lease"]}
 Do not force-push; use --force-with-lease, or ask the user.
 ```
 
+`when.event` is shell, write, reply, prompt or all; besides `pattern` a rule may use `unless`, `paths`
+(globs; for shell commands the paths a command names count) or `conditions: [{field, operator, pattern}]`.
+A `write` rule matches the paths and the new text. A `prompt` rule never refuses the user's message: it
+reminds. `norm` is a phrase of the norm the rule enforces.
+
 Decide the strength with three questions: can the mistake be undone? will it recur? can code see it in
 the action? Not undoable or recurring, and visible → `block`; visible but noisy → `remind`; needs judgment →
-a norm line instead. The daily self-test runs every example. With `confirm_new_rules` on, a new rule runs
-as a trial until the user agrees: ask with options, then `agent-kit memory confirm <name> --quote "<their words>"`.
+a norm line instead. The daily self-test runs every example. With policy `confirm_new_rules`, a new or
+changed rule runs as a trial until the user confirms that version: ask with options, then
+`agent-kit memory confirm <name> --quote "<their words>"`.
 
 ## To-dos
 
@@ -73,41 +94,67 @@ as a trial until the user agrees: ask with options, then `agent-kit memory confi
 
 Every item says how to tell it is done: `verify:` (+ `open-if:`), `due:`, or `waiting: user`. Delete done
 items. A promise in your reply ("after X I'll…") becomes a to-do in the same turn, or say "no to-do needed,
-because …". Work for another seat: `agent-kit propose --kind crossseat "<what, for whom>"`.
+because …". The daily run executes a `verify:` command only after the user approved it
+(`agent-kit todo approve "<command>" --quote "<their words>"`, or `--pending` for all listed ones).
+Work for another window: `agent-kit propose --kind crossseat "<what, for whom>"`.
 
-## Talking with governance
+## What governance does in the background
 
-Messages from governance appear at your next message. A question asks for an answer:
-`agent-kit reply <id> "<answer>"`. When governance changes your memory or to-dos you are told; the file is
-the reference from then on.
+Nothing from governance is typed into your window or interrupts the user. Notices (your memory or to-dos
+were changed, your duty was set) arrive in your context before the user's next message: take them in, and
+mention them only when they affect the work at hand. Questions from governance are answered by a
+background copy of your session, not by you. The user sees all of it with `agent-kit activity`,
+`agent-kit watch` (a terminal of its own), `/agent-kit-pane` in Claude Code (a pane beside the chat), or one
+line at the end of a turn when config `show_background` is on.
 
-## The governance seat
+A new window without a duty (once there is a governance window): after the user's first request, draft one
+line of duty, ask the user once with options, then `agent-kit seat propose-duty "<duty>" --quote "<their words>"`.
 
-It governs only — no project work. Its inbox is shown at each message (`agent-kit inbox`); blocking items
+## Tiers
+
+- **0** (the default): no governance window. Every window looks after itself; end-of-turn checks remind
+  instead of sending you back.
+- **1**: the user named a governance window (`agent-kit seat governance --quote "<their words>"` in that
+  window). It lands norms and global memory and runs the daily review; other windows propose.
+- **2**: policy `strict`: windows not yet admitted are read-only (asking, messaging and searching still work).
+
+The user's own words unlock a few things (pausing, approving, confirming, naming governance): quote them
+from this window, at least six characters, saying that action. This guards against slips; it is not
+authentication.
+
+## The governance window
+
+It governs only: no project work. Its inbox is shown at each message (`agent-kit inbox`); blocking items
 first; each closes by naming what it left behind (`--left memory:<file> | norm:<file> | seat:<id> | todo:<file>#<text> | reason --note …`).
 
-- **daily-review** (once a day, or `/agent-kit:review`): norms, global memory, every seat's memory, and a
-  look-back over yesterday's corrections and standing instructions. Promote facts several seats share
-  (`agent-kit memory promote <file>`); ask a seat when unsure (`agent-kit ask <seat> "…"`).
-- **proposal / error / escalate**: find the root cause and land it at the right layer; a mistake that
-  recurs moves up a layer (text → remind → block).
-- **admit / admit-review**: set a seat's duty (`agent-kit seat admit <seat> --duty "…"`).
-- **confirm**: a new rule waits for the user. **digest**: relay the weekly digest to the user.
-- Loosening the governance seat's own constraints needs the user's words first: `agent-kit grant "<…>"`.
+- **daily-review** (once a day, or `/agent-kit:review`): norms, global memory, every window's memory,
+  inbox items older than a week, and a look-back over every window's user messages since the last review
+  (with the transcripts): turn what should outlive the conversation into memory, norms or rules. Promote
+  facts several windows share (`agent-kit memory promote <file>`); ask a window when unsure
+  (`agent-kit ask <window> "…"`: a background copy of its session answers into the inbox).
+- **error / escalate**: give each mistake its kind (`agent-kit error classify <id> <rule-or-key>`), find the
+  root cause and land it at the right layer; a mistake that recurs moves up a layer (text → remind → block).
+- **proposal**: land it, or close it with the reason.
+- **admit / admit-review**: register a window's duty and scope (`agent-kit seat admit <window> --duty "…" [--scope <dirs>]`);
+  open a new window with its duty set first: `agent-kit seat new <name> --duty "…"` prints the command to start it.
+- **unapproved**: ask the user to approve the listed verify commands. **confirm**: a new rule waits for the
+  user. **digest**: relay the weekly digest, including the questions no background copy could answer.
+- Loosening the governance window's own constraints needs the user's words first: `agent-kit grant "<…>"`.
 
 ## Commands for the user
 
 `/agent-kit:memory` (show and manage memory), `/agent-kit:learn` (look back over this conversation and
-keep what matters, after the user picks), `/agent-kit:todo`, `/agent-kit:review` (governance). In Codex and
-Antigravity, follow the same steps when the user asks for them.
+keep what matters, after the user picks), `/agent-kit:todo`, `/agent-kit:review` (governance),
+`/agent-kit-pane` (background pane). In Codex and Antigravity, follow the same steps when the user asks.
 
 ## Setting agent-kit up for a user
 
-1. `agent-kit init --plan` prints what was found and the questions (JSON).
-2. Ask them with your question tool, recommended option first: take over existing norms and memory
-   (snapshot first)? daily check time? what must be asked first?
-3. `agent-kit init --yes [--consolidate|--no-consolidate] --daily 09:00 --must-ask "a;b;c"`
+1. `agent-kit init --plan` prints what was found and the questions (JSON): at most two.
+2. Ask them with your question tool, recommended option first: let agent-kit look after norms and memory
+   (snapshot first; switches off Claude Code's own auto memory, restored on uninstall)? daily check time?
+3. `agent-kit init --yes [--manage|--no-manage] --daily 09:00`
 4. Tell the user what was installed; Codex needs one trust of the hooks (`/hooks`).
-5. `agent-kit doctor` shows how each rule takes effect, what enforces each norm, and the size budgets.
+5. `agent-kit doctor` shows each harness's hooks and timings, how each rule takes effect, what each recent
+   session was given, and the size budgets.
 
 `agent-kit off --quote "<user's words>"` pauses agent-kit for the project; only on the user's request.

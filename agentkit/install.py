@@ -1,17 +1,20 @@
-"""`agent-kit init`: set up the data directory, install the three plugin shells, render the norms, schedule
-the daily run, and (only with the user's yes) take over existing norms and memory after a snapshot.
+"""`agent-kit init`: set up the data directory, install the three plugin shells, write the seed norm, schedule
+the daily run, and (with the user's yes) take over existing norms and memory after a snapshot.
 
-What the user decides at init (everything else has a default and is changed later through governance):
-  1. consolidate  — take over the existing norms and memory (snapshot first, undo any time)? Asked only
-                    when something exists.
-  2. daily        — the time of the daily check (installs a scheduled job), or no schedule.
-  3. must_ask     — what the agent must ask before doing (defaults: irreversible deletion, publishing,
-                    money or trading accounts, production systems).
-Harnesses found on the machine are all installed; the language follows the system locale.
+At most two questions:
+  1. manage   — let agent-kit look after norms and memory? Yes takes over what exists (snapshot first, undo
+                any time) and switches off Claude Code's own auto memory (one memory, not two side by side);
+                no leaves memory to the harnesses and keeps agent-kit to rules, to-dos and norms.
+  2. daily    — the time of the daily check (installs a scheduled job), or no schedule.
+Everything else starts from a default and grows from what the user asks for and corrects later. Harnesses
+found on the machine are all installed; the language follows the system locale. `--dry-run` and `--plan`
+write nothing.
 """
+import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -20,6 +23,7 @@ from . import config, memory, norms, store
 from .i18n import t
 
 LAUNCHD_LABEL = 'dev.agent-kit.daily'
+CLAUDE_SETTINGS = ('.claude', 'settings.json')
 
 
 def detect():
@@ -30,10 +34,12 @@ def detect():
     return [k for k, v in found.items() if v]
 
 
-def existing():
-    """Norms and memory the user already has, outside agent-kit."""
+def existing(harnesses=None):
+    """Norms and memory the user already has, outside agent-kit (norm files only of the given harnesses)."""
     out = {'norms': [], 'memory': []}
     for name, f in norms.native_targets().items():
+        if harnesses is not None and name not in harnesses:
+            continue
         try:
             text = norms.BLOCK.sub('', f.read_text()).strip() if f.exists() else ''
         except OSError:
@@ -48,8 +54,7 @@ def existing():
 
 def claude_memory_dirs():
     dirs = []
-    settings = store.read_json(Path.home() / '.claude' / 'settings.json', {})
-    auto = settings.get('autoMemoryDirectory')
+    auto = claude_settings().get('autoMemoryDirectory')
     if auto:
         dirs.append(config.expand(auto))
     proj = Path.home() / '.claude' / 'projects'
@@ -64,20 +69,24 @@ def claude_memory_dirs():
     return out
 
 
-def plan():
-    ex = existing()
-    qs = []
-    if ex['norms'] or ex['memory']:
-        qs.append({'id': 'consolidate', 'question': t('init.q-consolidate', norms=len(ex['norms']), memory=len(ex['memory'])),
-                   'options': [{'value': 'yes', 'label': t('init.yes-recommended'), 'description': t('init.consolidate-yes')},
-                               {'value': 'no', 'label': t('init.no'), 'description': t('init.consolidate-no')}]})
-    qs.append({'id': 'daily', 'question': t('init.q-daily'),
-               'options': [{'value': '09:00', 'label': t('init.daily-default'), 'description': t('init.daily-desc')},
-                           {'value': 'none', 'label': t('init.daily-none'), 'description': t('init.daily-none-desc')}]})
-    defaults = config.policy().get('must_ask', [])
-    qs.append({'id': 'must_ask', 'question': t('init.q-must-ask'), 'multi': True,
-               'options': [{'value': x, 'label': x} for x in defaults]})
-    return {'harnesses': detect(), 'data_dir': str(store.home()), 'repo': str(store.REPO), 'existing': ex, 'questions': qs,
+def claude_settings():
+    return store.read_json(Path.home().joinpath(*CLAUDE_SETTINGS), {})
+
+
+def valid_time(hhmm):
+    return hhmm in (None, '', 'none') or bool(re.fullmatch(r'([01]?\d|2[0-3]):[0-5]\d', hhmm))
+
+
+def plan(harnesses=None):
+    hs = harnesses if harnesses is not None else detect()
+    ex = existing(hs)
+    qs = [{'id': 'manage', 'question': t('init.q-manage', norms=len(ex['norms']), memory=len(ex['memory'])),
+           'options': [{'value': 'yes', 'label': t('init.yes-recommended'), 'description': t('init.manage-yes')},
+                       {'value': 'no', 'label': t('init.no'), 'description': t('init.manage-no')}]},
+          {'id': 'daily', 'question': t('init.q-daily'),
+           'options': [{'value': '09:00', 'label': t('init.daily-default'), 'description': t('init.daily-desc')},
+                       {'value': 'none', 'label': t('init.daily-none'), 'description': t('init.daily-none-desc')}]}]
+    return {'harnesses': hs, 'data_dir': str(store.home()), 'repo': str(store.REPO), 'existing': ex, 'questions': qs,
             'language': config.language()}
 
 
@@ -85,7 +94,7 @@ def run(cmd, dry):
     if dry:
         return 0, ' '.join(cmd)
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
         return p.returncode, (p.stdout + p.stderr).strip()[-400:]
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, str(exc)
@@ -99,6 +108,8 @@ def install_shells(harnesses, dry=False):
             run(['claude', 'plugin', 'marketplace', 'add', repo], dry)
             code, out = run(['claude', 'plugin', 'install', 'agent-kit@agent-kit'], dry)
             report.append(('claude', code == 0, out))
+            code, out = run(['claude', 'plugin', 'install', 'agent-kit-pane@agent-kit'], dry)
+            report.append(('claude pane', code == 0, (out + '\n' + t('init.pane')).strip()))
         else:
             report.append(('claude', False, t('init.manual-claude', repo=repo)))
     if 'codex' in harnesses:
@@ -110,76 +121,103 @@ def install_shells(harnesses, dry=False):
             report.append(('codex', False, t('init.manual-codex', repo=repo)))
     if 'antigravity' in harnesses:
         target = Path.home() / '.gemini' / 'config' / 'plugins' / 'agent-kit'
-        if not dry:
+        ok, msg = True, t('init.agy-linked', target=target)
+        if target.is_symlink() and Path(os.readlink(target)).resolve() != store.REPO.resolve() and not ours(target):
+            ok, msg = False, t('init.not-ours', target=target)
+        elif target.exists() and not target.is_symlink():
+            ok, msg = False, t('init.not-ours', target=target)
+        elif not dry:
             target.parent.mkdir(parents=True, exist_ok=True)
-            if target.is_symlink() or target.exists():
-                if target.is_symlink():
-                    target.unlink()
-            if not target.exists():
-                target.symlink_to(repo)
-        report.append(('antigravity', True, t('init.agy-linked', target=target)))
+            if target.is_symlink():
+                target.unlink()
+            target.symlink_to(repo)
+        report.append(('antigravity', ok, msg))
     return report
 
 
+def ours(link):
+    """A link left by an earlier agent-kit install (it points at a checkout that has agentkit/)."""
+    try:
+        dest = Path(os.readlink(link))
+    except OSError:
+        return False
+    root = dest.parent.parent if dest.name == 'agent-kit' and dest.parent.name == 'bin' else dest
+    return (root / 'agentkit' / '__init__.py').exists() or not dest.exists() and 'agent-kit' in str(dest)
+
+
 def link_cli(dry=False):
+    """~/.local/bin/agent-kit -> this checkout. Something else already there is left alone."""
     target = Path.home() / '.local' / 'bin' / 'agent-kit'
     src = store.REPO / 'bin' / 'agent-kit'
+    on_path = str(target.parent) in os.environ.get('PATH', '').split(':')
+    if target.exists() and not target.is_symlink():
+        return str(target), on_path, False
+    if target.is_symlink() and not ours(target):
+        return str(target), on_path, False
     if not dry:
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_symlink() or target.exists():
+        if target.is_symlink():
             target.unlink()
         target.symlink_to(src)
-    on_path = str(target.parent) in os.environ.get('PATH', '').split(':')
-    return str(target), on_path
+    return str(target), on_path, True
 
 
 def schedule(hhmm, dry=False):
-    """Install the daily job. Returns a description of what was installed."""
+    """Install the daily job. Returns (ok, description)."""
     exe = str(store.REPO / 'bin' / 'agent-kit')
     if hhmm in (None, '', 'none'):
         unschedule(dry)
-        config.set_config(daily_via='')
-        return t('init.no-schedule')
+        if not dry:
+            config.set_config(daily_via='')
+        return True, t('init.no-schedule')
     h, m = (int(x) for x in hhmm.split(':'))
+    if dry:
+        return True, t('init.scheduled', how='(dry run)', at=hhmm)
     if platform.system() == 'Darwin':
         plist = Path.home() / 'Library' / 'LaunchAgents' / f'{LAUNCHD_LABEL}.plist'
+        esc = lambda x: str(x).replace('&', '&amp;').replace('<', '&lt;')  # noqa: E731
         body = f'''<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
  <key>Label</key><string>{LAUNCHD_LABEL}</string>
- <key>ProgramArguments</key><array><string>{exe}</string><string>daily</string></array>
+ <key>ProgramArguments</key><array><string>{esc(exe)}</string><string>daily</string></array>
  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>{h}</integer><key>Minute</key><integer>{m}</integer></dict>
- <key>EnvironmentVariables</key><dict><key>AGENT_KIT_HOME</key><string>{store.home()}</string>
-  <key>PATH</key><string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:{Path.home()}/.local/bin</string></dict>
- <key>StandardOutPath</key><string>{store.state('daily.log')}</string>
- <key>StandardErrorPath</key><string>{store.state('daily.log')}</string>
+ <key>EnvironmentVariables</key><dict><key>AGENT_KIT_HOME</key><string>{esc(store.home())}</string>
+  <key>PATH</key><string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:{esc(Path.home())}/.local/bin</string></dict>
+ <key>StandardOutPath</key><string>{esc(store.state('daily.log'))}</string>
+ <key>StandardErrorPath</key><string>{esc(store.state('daily.log'))}</string>
 </dict></plist>
 '''
-        if not dry:
-            store.write_text(plist, body)
-            uid = os.getuid()
-            subprocess.run(['launchctl', 'bootout', f'gui/{uid}', str(plist)], capture_output=True)
-            subprocess.run(['launchctl', 'bootstrap', f'gui/{uid}', str(plist)], capture_output=True)
-            config.set_config(daily_via='launchd')
-        return t('init.scheduled', how=f'launchd {plist}', at=hhmm)
+        store.write_text(plist, body)
+        uid = os.getuid()
+        subprocess.run(['launchctl', 'bootout', f'gui/{uid}', str(plist)], capture_output=True)
+        r = subprocess.run(['launchctl', 'bootstrap', f'gui/{uid}', str(plist)], capture_output=True, text=True)
+        if r.returncode != 0:
+            return False, t('init.schedule-failed', how='launchd', err=(r.stderr or r.stdout).strip()[-200:])
+        config.set_config(daily_via='launchd')
+        return True, t('init.scheduled', how=f'launchd {plist}', at=hhmm)
     if shutil.which('systemctl') and subprocess.run(['systemctl', '--user', 'is-system-running'], capture_output=True).returncode in (0, 1):
         d = Path.home() / '.config' / 'systemd' / 'user'
-        if not dry:
-            store.write_text(d / 'agent-kit-daily.service', f'[Unit]\nDescription=agent-kit daily\n\n[Service]\nType=oneshot\n'
-                                                            f'Environment=AGENT_KIT_HOME={store.home()}\nExecStart={exe} daily\n')
-            store.write_text(d / 'agent-kit-daily.timer', f'[Unit]\nDescription=agent-kit daily\n\n[Timer]\nOnCalendar=*-*-* {h:02d}:{m:02d}:00\n'
-                                                          'Persistent=true\n\n[Install]\nWantedBy=timers.target\n')
-            subprocess.run(['systemctl', '--user', 'daemon-reload'], capture_output=True)
-            subprocess.run(['systemctl', '--user', 'enable', '--now', 'agent-kit-daily.timer'], capture_output=True)
-            config.set_config(daily_via='systemd')
-        return t('init.scheduled', how='systemd --user agent-kit-daily.timer', at=hhmm)
-    line = f'{m} {h} * * * AGENT_KIT_HOME={store.home()} {exe} daily  # agent-kit'
-    if not dry:
-        cur = subprocess.run(['crontab', '-l'], capture_output=True, text=True).stdout
-        new = '\n'.join(x for x in cur.splitlines() if '# agent-kit' not in x) + '\n' + line + '\n'
-        subprocess.run(['crontab', '-'], input=new.lstrip('\n'), text=True)
-        config.set_config(daily_via='cron')
-    return t('init.scheduled', how='crontab', at=hhmm)
+        store.write_text(d / 'agent-kit-daily.service', f'[Unit]\nDescription=agent-kit daily\n\n[Service]\nType=oneshot\n'
+                                                        f'Environment="AGENT_KIT_HOME={store.home()}"\nExecStart="{exe}" daily\n')
+        store.write_text(d / 'agent-kit-daily.timer', f'[Unit]\nDescription=agent-kit daily\n\n[Timer]\nOnCalendar=*-*-* {h:02d}:{m:02d}:00\n'
+                                                      'Persistent=true\n\n[Install]\nWantedBy=timers.target\n')
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], capture_output=True)
+        r = subprocess.run(['systemctl', '--user', 'enable', '--now', 'agent-kit-daily.timer'], capture_output=True, text=True)
+        if r.returncode != 0:
+            return False, t('init.schedule-failed', how='systemd', err=(r.stderr or r.stdout).strip()[-200:])
+        config.set_config(daily_via='systemd')
+        return True, t('init.scheduled', how='systemd --user agent-kit-daily.timer', at=hhmm)
+    if not shutil.which('crontab'):
+        return False, t('init.schedule-failed', how='cron', err='crontab not found')
+    line = f'{m} {h} * * * AGENT_KIT_HOME={shlex.quote(str(store.home()))} {shlex.quote(exe)} daily  # agent-kit'
+    cur = subprocess.run(['crontab', '-l'], capture_output=True, text=True).stdout
+    new = '\n'.join(x for x in cur.splitlines() if '# agent-kit' not in x) + '\n' + line + '\n'
+    r = subprocess.run(['crontab', '-'], input=new.lstrip('\n'), text=True, capture_output=True)
+    if r.returncode != 0:
+        return False, t('init.schedule-failed', how='cron', err=r.stderr.strip()[-200:])
+    config.set_config(daily_via='cron')
+    return True, t('init.scheduled', how='crontab', at=hhmm)
 
 
 def unschedule(dry=False):
@@ -205,10 +243,9 @@ def unschedule(dry=False):
     config.set_config(daily_via='')
 
 
-def starter_norms(must_ask):
-    lines = [t('norms.starter-title'), '', t('norms.starter-note'), '', t('norms.ask-first')]
-    lines += [f'- {x}' for x in must_ask]
-    return '\n'.join(lines) + '\n'
+def seed_norm():
+    """The one norm everything else grows from."""
+    return f"{t('norms.starter-title')}\n\n{t('norms.seed')}\n"
 
 
 def transcript_cwd(project_dir):
@@ -229,86 +266,166 @@ TYPE_MAP = {'user': 'user', 'project': 'fact', 'fact': 'fact', 'reference': 'ref
             'decision': 'decision', 'rule': 'decision'}
 
 
-def consolidate(dry=False):
+def safe_name(name, fallback):
+    """A single file name: never a path."""
+    n = re.sub(r'[^\w-]+', '-', str(name or '')).strip('-.')
+    return n or re.sub(r'[^\w-]+', '-', fallback).strip('-.') or 'note'
+
+
+def free_name(d, name):
+    """`name`, or name-2, name-3... when an entry of that name exists already."""
+    out, i = name, 2
+    while (Path(d) / f'{out}.md').exists():
+        out, i = f'{name}-{i}', i + 1
+    return out
+
+
+def snapshot_dir():
+    base = store.path('import', store.today())
+    out, i = base, 2
+    while out.exists():
+        out, i = base.with_name(f'{base.name}-{i}'), i + 1
+    return out
+
+
+def import_notes(src, target, source_note):
+    """Copy the notes of one folder into a store. Returns (count, rule-like files)."""
+    n, rules_like = 0, []
+    for p in sorted(Path(src).glob('*.md')):
+        if p.name == 'MEMORY.md':
+            continue
+        fm, body = memory.parse(p)
+        fm = fm or {}
+        name = free_name(target, safe_name(fm.get('name'), p.stem))
+        typ = TYPE_MAP.get(fm.get('type', ''), 'fact')
+        extra = {k: fm[k] for k in memory.STALE_KEYS if fm.get(k)} or {'source': f'{source_note} {p.name}'}
+        out = memory.write_note(target, name, str(fm.get('description', ''))[:300] or name, typ, body, **extra)
+        if fm.get('type') == 'feedback':
+            rules_like.append(str(out))
+        n += 1
+    memory.index(target)
+    return n, rules_like
+
+
+def consolidate(harnesses):
     """Snapshot, then take over: native norms text into norms.md, Claude memory notes into the stores.
-    Notes that were guidance for the agent ('feedback') are imported as decisions and listed for governance,
-    which moves the rules among them into the norms."""
+    A Claude project's memory becomes that project's seat memory; a folder the user shares across projects
+    (autoMemoryDirectory) becomes global memory; memory of a project that cannot be found stays in the
+    snapshot for governance. Notes that were guidance for the agent ('feedback') are listed for governance."""
     from . import govern, seats
-    ex = existing()
-    snap = store.path('import', store.today())
-    report = []
-    rules_like = []
-    if dry:
-        return ex
+    ex = existing(harnesses)
+    snap = snapshot_dir()
+    report, rules_like, unclaimed = [], [], []
     for f in ex['norms']:
         src = Path(f)
         store.write_text(snap / 'norms' / src.parent.name / src.name, src.read_text())
     for d in ex['memory']:
         for p in Path(d).glob('*.md'):
             store.write_text(snap / 'memory' / Path(d).parent.name / p.name, p.read_text(errors='replace'))
-    store.commit('import: snapshot of existing norms and memory before agent-kit took them over')
+    store.commit('import: snapshot of existing norms and memory before agent-kit took them over', 'init', [snap])
     gnorm = norms.global_file()
     parts = [gnorm.read_text().rstrip()] if gnorm.exists() else []
     for f in ex['norms']:
         src = Path(f)
-        own = norms.BLOCK.sub('', src.read_text()).strip()
-        parts.append(f'\n## {t("init.imported-from", f=src)}\n\n{own}\n')
-        store.write_text(src, norms.BLOCK.search(src.read_text()).group(0) + '\n' if norms.BLOCK.search(src.read_text()) else '')
+        text = src.read_text()
+        parts.append(f'\n## {t("init.imported-from", f=src)}\n\n{norms.BLOCK.sub("", text).strip()}\n')
+        m = norms.BLOCK.search(text)
+        store.write_text(src, m.group(0) + '\n' if m else '')  # rendered back right after
         report.append(t('init.norms-moved', f=src))
     store.write_text(gnorm, '\n'.join(parts).strip() + '\n')
+    shared = config.expand(claude_settings().get('autoMemoryDirectory') or '/nonexistent')
     for d in ex['memory']:
         d = Path(d)
-        root = ''
-        if d.parent.parent == Path.home() / '.claude' / 'projects':
+        if shared.exists() and d.resolve() == shared.resolve():
+            target = memory.global_dir()
+        else:
             cwd = transcript_cwd(d.parent)
             root = seats.project_root(cwd) if cwd and Path(cwd).exists() else ''
-        # A Claude project's memory becomes that project's seat memory; a shared folder becomes global memory.
-        target = memory.seat_dir(f'dir:{root}') if root else memory.global_dir()
-        n = 0
-        for p in sorted(d.glob('*.md')):
-            if p.name == 'MEMORY.md':
+            if not root:
+                unclaimed.append(str(snap / 'memory' / d.parent.name))
                 continue
-            fm, body = memory.parse(p)
-            fm = fm or {}
-            name = re.sub(r'[^\w-]+', '-', str(fm.get('name') or p.stem)).strip('-') or p.stem
-            typ = TYPE_MAP.get(fm.get('type', ''), 'fact')
-            memory.write_note(target, name, str(fm.get('description', ''))[:300] or name, typ, body,
-                              source=f'imported from {p} on {store.today()}')
-            if fm.get('type') == 'feedback':
-                rules_like.append(f'{target / (name + ".md")}')
-            n += 1
-        memory.index(target)
+            target = memory.seat_dir(f'dir:{root}')
+        n, rl = import_notes(d, target, f'imported on {store.today()} from {d}')
+        rules_like += rl
         report.append(t('init.memory-imported', n=n, src=d, dst=target))
-    store.commit('import: existing norms and memory taken over')
-    govern.add('proposal', t('init.review-import', n=len(rules_like)) + ''.join(f'\n- {x}' for x in rules_like[:20]),
-               dedupe='import-review')
+    store.commit('import: existing norms and memory taken over', 'init', 'all')
+    if rules_like or unclaimed:
+        govern.add('proposal', t('init.review-import', n=len(rules_like)) + ''.join(f'\n- {x}' for x in rules_like[:20]) +
+                   (('\n' + t('init.unclaimed') + ''.join(f'\n- {x}' for x in unclaimed)) if unclaimed else ''),
+                   dedupe='import-review')
     return report
 
 
-def apply(harnesses=None, consolidate_existing=False, daily='09:00', must_ask=None, dry=False):
+def claude_memory_off():
+    """Switch off Claude Code's own auto memory (and its background consolidation); the previous values are
+    kept in config.json so uninstall puts them back."""
+    f = Path.home().joinpath(*CLAUDE_SETTINGS)
+    with store.locked(f):
+        cur = store.read_json(f, {})
+        before = {k: cur.get(k, '<unset>') for k in ('autoMemoryEnabled', 'autoDreamEnabled')}
+        if cur.get('autoMemoryEnabled') is False and cur.get('autoDreamEnabled') is False:
+            return ''
+        cur['autoMemoryEnabled'] = False
+        cur['autoDreamEnabled'] = False
+        store.write_text(f, json.dumps(cur, ensure_ascii=False, indent=2) + '\n')
+    if 'claude_memory_before' not in config.config():
+        config.set_config(claude_memory_before=before)
+    return t('init.claude-memory-off', f=f)
+
+
+def claude_memory_restore():
+    before = config.config().get('claude_memory_before')
+    if not before:
+        return ''
+    f = Path.home().joinpath(*CLAUDE_SETTINGS)
+    with store.locked(f):
+        cur = store.read_json(f, {})
+        for k, v in before.items():
+            if v == '<unset>':
+                cur.pop(k, None)
+            else:
+                cur[k] = v
+        store.write_text(f, json.dumps(cur, ensure_ascii=False, indent=2) + '\n')
+    return t('init.claude-memory-restored', f=f)
+
+
+def apply(harnesses=None, manage=True, daily='09:00', dry=False, shells=True):
+    hs = harnesses if harnesses is not None else detect()
+    if dry:
+        out = [t('init.dry-run')]
+        out += [f"{'OK ' if ok else '!! '}{name}: {msg}" for name, ok, msg in install_shells(hs, True)]
+        out.append(schedule(daily, True)[1])
+        return out
     out = []
     store.ensure_repo()
     if not store.path('config.json').exists():
         store.write_json(store.path('config.json'), {'language': 'auto'})
-    hs = harnesses if harnesses is not None else detect()
     config.set_config(harnesses=hs)
     if not store.path('policy.json').exists():
         store.write_json(store.path('policy.json'), {'packs': []})
+    if not manage:
+        with store.update_json(store.path('policy.json')) as pol:
+            pol.setdefault('features', {})['memory'] = False
+        config._cache.clear()
     if config.feature('norms') and not norms.global_file().exists():
-        store.write_text(norms.global_file(), starter_norms(must_ask if must_ask is not None else config.policy().get('must_ask', [])))
-    for d in (memory.global_dir(),):
-        d.mkdir(parents=True, exist_ok=True)
-    if consolidate_existing:
-        out += consolidate(dry)
-    for name, ok, msg in install_shells(hs, dry):
+        store.write_text(norms.global_file(), seed_norm())
+    memory.global_dir().mkdir(parents=True, exist_ok=True)
+    if manage:
+        out += consolidate(hs) if (existing(hs)['norms'] or existing(hs)['memory']) else []
+        if 'claude' in hs:
+            line = claude_memory_off()
+            if line:
+                out.append(line)
+    for name, ok, msg in install_shells(hs) if shells else []:
         out.append(f"{'OK ' if ok else '!! '}{name}: {msg}")
     if config.feature('norms'):
-        out += [t('init.rendered', f=f) for f in (norms.render(hs) if not dry else [])]
-    exe, on_path = link_cli(dry)
-    out.append(t('init.cli', path=exe) + ('' if on_path else ' ' + t('init.not-on-path')))
-    out.append(schedule(daily, dry))
+        out += [t('init.rendered', f=f) for f in norms.render(hs)]
+    exe, on_path, linked = link_cli()
+    out.append((t('init.cli', path=exe) if linked else t('init.cli-left', path=exe)) + ('' if on_path else ' ' + t('init.not-on-path')))
+    ok, msg = schedule(daily)
+    out.append(('' if ok else '!! ') + msg)
     config.set_config(daily=daily or 'none', installed=store.now(), repo=str(store.REPO))
-    store.commit('init')
+    store.commit('init', 'init', 'all')
     return out
 
 
@@ -317,14 +434,22 @@ def uninstall(dry=False, shells=True):
     unschedule(dry)
     if shells and shutil.which('claude'):
         out.append(run(['claude', 'plugin', 'uninstall', 'agent-kit@agent-kit'], dry)[1])
+        out.append(run(['claude', 'plugin', 'uninstall', 'agent-kit-pane@agent-kit'], dry)[1])
     if shells and shutil.which('codex'):
         out.append(run(['codex', 'plugin', 'remove', 'agent-kit@agent-kit'], dry)[1])
+    if dry:
+        return out
     link = Path.home() / '.gemini' / 'config' / 'plugins' / 'agent-kit'
-    if link.is_symlink() and not dry:
+    if link.is_symlink() and ours(link):
         link.unlink()
+    cli = Path.home() / '.local' / 'bin' / 'agent-kit'
+    if cli.is_symlink() and ours(cli):
+        cli.unlink()
     for f in norms.native_targets().values():
-        if f.exists() and norms.BLOCK.search(f.read_text()) and not dry:
+        if f.exists() and norms.BLOCK.search(f.read_text()):
             store.write_text(f, norms.BLOCK.sub('', f.read_text()).lstrip('\n'))
+    line = claude_memory_restore()
+    if line:
+        out.append(line)
     out.append(t('init.uninstalled', home=store.home()))
     return out
-

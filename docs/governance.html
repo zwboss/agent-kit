@@ -6,7 +6,7 @@
 </defs>
 <rect width="1400" height="1250" fill="#f7f8fa"/>
 <text x="40" y="46" font-size="26" font-weight="600" fill="#17202e">治理会话怎么治理：一个收件箱，六类收件，每件结束都要留下东西（1、2 档）</text>
-<text x="40" y="74" font-size="15" fill="#5b6778">核心在事件发生时自动写收件箱；机器能核对的由代码做，治理会话只处理要判断的事；它只做治理，不做项目工作。单会话（0 档）时这些都在后台，用户感知不到</text>
+<text x="40" y="74" font-size="15" fill="#5b6778">核心在事件发生时自动写收件箱；机器能核对的由代码做，治理会话只处理要判断的事；它只做治理，不做项目工作。0 档没有治理窗口，这些都不出现</text>
 
 <!-- actors -->
 <g font-size="13" fill="#5b6778">
@@ -21,7 +21,7 @@
 <rect x="940" y="96" width="420" height="84" rx="8" fill="#fff" stroke="#3a4658"/>
 <text x="958" y="122" font-size="16" font-weight="600" fill="#17202e">用户</text>
 <text x="958" y="145">说出长期要求、纠正、否定</text>
-<text x="958" y="165">严格档下治理会话不在线时可直接批准纳入</text>
+<text x="958" y="165">在终端里可以直接批准纳入；从不被打断</text>
 </g>
 <line x1="700" y1="182" x2="700" y2="214" stroke="#3a4658" stroke-width="1.5" marker-end="url(#a)"/>
 
@@ -44,7 +44,7 @@
 <rect x="350" y="300" width="132" height="22" rx="11" fill="#c0392b"/><text x="416" y="316" text-anchor="middle" font-size="12" fill="#fff">严格档：马上处理</text>
 <text x="490" y="316" font-size="12" fill="#dbe6f3">默认：补审</text>
 <rect x="590" y="258" width="420" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
-<text x="604" y="282">定职责：做什么、不做什么、能不能提交代码</text><text x="604" y="301">严格档还给标记；和已有工位重叠的写清分界</text><text x="604" y="320" fill="#5b6778">用途没说明的登记成通用工作会话，不为此问用户</text>
+<text x="604" y="282">定职责：做什么、不做什么、能不能提交代码</text><text x="604" y="301">严格档还给标记；和已有工位重叠的写清分界</text><text x="604" y="320" fill="#5b6778">新窗口在用户第一次交代完后确认一次职责</text>
 <rect x="1040" y="258" width="300" height="90" rx="6" fill="#fff" stroke="#3d7a4f"/>
 <text x="1054" y="282">工位登记表一条</text><text x="1054" y="301">职责发给对方（严格档解除只读）</text>
 
@@ -66,7 +66,7 @@
 <text x="350" y="481" font-size="15" font-weight="600" fill="#fff">③ 每日巡检</text>
 <text x="350" y="512" font-size="12" fill="#dbe6f3">回合之间批量处理</text>
 <rect x="590" y="454" width="420" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
-<text x="604" y="478">改了哪个窗口的就通知它；拿不准就 ask 它</text><text x="604" y="497">规范力度；全局：过期、等确认、没命中；窗口：可提为全局的</text><text x="604" y="516" fill="#5b6778">回看：昨天的纠正和长期要求都落地了吗</text>
+<text x="604" y="478">改了哪个窗口的就悄悄通知；拿不准就 ask</text><text x="604" y="497">规范力度；全局：过期、等确认、没命中；窗口：可提为全局的</text><text x="604" y="516" fill="#5b6778">回看：上次巡检以来各窗口的用户消息</text>
 <rect x="1040" y="454" width="300" height="90" rx="6" fill="#fff" stroke="#3d7a4f"/>
 <text x="1054" y="478">修好后关闭，写明改了什么</text><text x="1054" y="497">被改的窗口自动收到通知</text>
 
@@ -84,14 +84,14 @@
 
 <!-- 5 -->
 <rect x="60" y="650" width="245" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
-<text x="72" y="674">拦截之后被用户否定</text><text x="72" y="693">或被换个写法绕开</text><text x="72" y="712" fill="#5b6778">（拦截记录里看得出）</text>
+<text x="72" y="674">新规则（开了 confirm_new_rules）</text><text x="72" y="693">或待批准的核对命令</text><text x="72" y="712" fill="#5b6778">（每日核对列出）</text>
 <rect x="335" y="650" width="225" height="90" rx="6" fill="#2c5d9b"/>
-<text x="350" y="677" font-size="15" font-weight="600" fill="#fff">⑤ 疑似误拦</text>
+<text x="350" y="677" font-size="15" font-weight="600" fill="#fff">⑤ 等你确认</text>
 <text x="350" y="708" font-size="12" fill="#dbe6f3">回合之间批量处理</text>
 <rect x="590" y="650" width="420" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
-<text x="604" y="674">对照拦截记录判断是不是误拦</text><text x="604" y="693">是：收窄规则；绕开的是真违规：堵住绕法</text>
+<text x="604" y="674">用选项问用户，附试运行命中次数</text><text x="604" y="693">一次问完，不零散打断用户</text>
 <rect x="1040" y="650" width="300" height="90" rx="6" fill="#fff" stroke="#3d7a4f"/>
-<text x="1054" y="674">规则改动</text><text x="1054" y="693">+ 反例测试（误拦不再出现）</text>
+<text x="1054" y="674">确认记录绑定</text><text x="1054" y="693">规则版本；或撤掉</text>
 
 <!-- 6 -->
 <rect x="60" y="748" width="245" height="90" rx="6" fill="#fff" stroke="#9fb3cc"/>
@@ -128,9 +128,9 @@
 <text x="510" y="934">· 用户亲口说的长期要求 → 直接落地</text>
 <text x="510" y="958">· 从犯错里推出、用户没说过的 → 先落地，</text>
 <text x="524" y="977">在汇报里列出，用户不同意就撤</text>
-<text x="510" y="1001">· 用户策略里列为必须先问的事</text>
-<text x="524" y="1020">（例如动钱、删数据、改业务语义）</text>
-<text x="524" y="1039">→ 先问用户</text>
+<text x="510" y="1001">· 开了 confirm_new_rules 的</text>
+<text x="524" y="1020">（新规则先试运行）</text>
+<text x="524" y="1039">→ 用户确认后生效</text>
 
 <rect x="940" y="880" width="420" height="178" rx="10" fill="#e9f4ec" stroke="#3d7a4f" stroke-width="1.5"/>
 <text x="960" y="908" font-size="16" font-weight="600" fill="#24512f">代码保证（不靠治理会话自觉）</text>
@@ -155,6 +155,6 @@
 <text x="1096" y="1146" fill="#fff" font-weight="600">错误分流</text>
 <text x="1096" y="1167" fill="#c9d2de" font-size="12">个人的进用户自己的策略和脚本</text>
 <text x="1096" y="1187" fill="#c9d2de" font-size="12">通用的交插件维护者改核心或场景包</text>
-<text x="60" y="1192" font-size="12" fill="#5b6778">只开一个会话时，它兼任治理：标“马上处理”的收件立刻做，其余在回合之间或每天第一次对话时批量做。治理会话坏了可以换一个会话接任，状态都在文件里。</text>
+<text x="60" y="1192" font-size="12" fill="#5b6778">没有指定治理窗口时（0 档）每个窗口各管各的，没人处理的收件 30 天后自动过期。治理窗口坏了可以换一个接任，状态都在文件里。</text>
 </g>
 </svg>

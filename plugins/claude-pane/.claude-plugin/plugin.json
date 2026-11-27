@@ -1,0 +1,6 @@
+{
+  "name": "agent-kit-pane",
+  "version": "0.2.0",
+  "description": "A pane beside the chat with this window's agent-kit background activity; /agent-kit-pane opens and closes it",
+  "types": "./types/index.d.ts"
+}

@@ -5,12 +5,13 @@
   of an execution (invocationNum 0) or a changed lastUserInput starts a user turn, unless a Stop check just
   sent the agent back (that continuation belongs to the same turn). Later invocations are steps.
 - Stop does not carry the reply text; it is read from the transcript when possible (fail-open).
-- There is no compaction event."""
+- There is no compaction event: a CHECKPOINT step in the transcript is taken as one (`checkpoint`), and the
+  core also gives the base picture again every few turns."""
 import json
 import os
 import re
 
-from . import read_jsonl, text_of, tool
+from . import tail_lines, text_of, tool
 
 PATH_KEYS = ('TargetFile', 'AbsolutePath', 'FilePath', 'Path', 'File', 'file_path', 'path', 'target_file')
 TEXT_KEYS = ('CodeContent', 'ReplacementContent', 'Content', 'content', 'new_string')
@@ -37,13 +38,32 @@ def to_tool(call):
 def last_reply(transcript):
     """Best effort: the last assistant/model text in the transcript. Unknown shapes give ''."""
     text = ''
-    for d in read_jsonl(transcript):
+    for line in tail_lines(transcript):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
         role = d.get('role') or d.get('type') or (d.get('message') or {}).get('role') or ''
         if str(role).lower() in ('assistant', 'model', 'planner_response', 'agent'):
             t = text_of(d.get('content') or (d.get('message') or {}).get('content') or d.get('text'))
             if t.strip():
                 text = t
     return text
+
+
+def last_checkpoint(transcript):
+    """Index of the last CHECKPOINT step (a compacted history) in the transcript tail, or ''."""
+    last = ''
+    for line in tail_lines(transcript, 400_000):
+        if 'CHECKPOINT' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if 'CHECKPOINT' in str(d.get('type', '')).upper():
+            last = str(d.get('step_index', '')) or 'x'
+    return last
 
 
 def parse(data):
@@ -54,7 +74,7 @@ def parse(data):
     if name == 'SessionStart':
         e.update(event='session_start', reason='startup')
     elif name == 'PreInvocation':
-        e.update(event='pre_invocation', invocation=data.get('invocationNum', 0))
+        e.update(event='pre_invocation', invocation=data.get('invocationNum', 0), checkpoint=last_checkpoint(e['transcript']))
     elif name == 'PostInvocation':
         e.update(event='step')
     elif name in ('PreToolUse', 'PostToolUse'):

@@ -88,7 +88,12 @@ class Adapters(Home):
         self.assertEqual(set(d['hookSpecificOutput']), {'hookEventName', 'additionalContext'})
         self.assertEqual(d['hookSpecificOutput']['hookEventName'], 'SessionStart')
 
+    def govern(self):
+        from agentkit import seats
+        seats.set_governance(f'dir:{self.project.resolve()}')
+
     def test_stop_replies(self):
+        self.govern()  # stop checks send the agent back once a governance window exists
         self.run_hook('codex', self.fix(load('codex/session_start.json')))
         out, _, _ = self.run_hook('codex', self.fix(load('codex/stop.json')))
         d = json.loads(out)
@@ -105,6 +110,27 @@ class Adapters(Home):
         self.run_hook('antigravity', self.fix(dict(load('antigravity/pre_invocation.json'), invocationNum=0, initialNumSteps=7)))
         out, _, _ = self.run_hook('antigravity', self.fix(dict(load('antigravity/stop.json'), continuationActive=True)))
         self.assertEqual(json.loads(out), {})
+        # the continuation counts once: the same words sent again start a new turn, checked again
+        self.run_hook('antigravity', self.fix(dict(load('antigravity/pre_invocation.json'), invocationNum=0)))
+        out, _, _ = self.run_hook('antigravity', self.fix(load('antigravity/stop.json')))
+        self.assertEqual(json.loads(out)['decision'], 'continue')
+
+    def test_antigravity_checkpoint_counts_as_compaction(self):
+        tr = self.tmp / 'transcript_full.jsonl'
+        tr.write_text(json.dumps({'step_index': '1', 'type': 'USER_INPUT', 'content': 'hi'}) + '\n')
+        first = self.fix(dict(load('antigravity/pre_invocation.json'), transcriptPath=str(tr)))
+        out, _, _ = self.run_hook('antigravity', first)
+        self.assertIn('one fact per file', out.lower())
+        with open(tr, 'a') as f:
+            f.write(json.dumps({'step_index': '40', 'type': 'CHECKPOINT', 'content': 'summary'}) + '\n')
+        out, _, _ = self.run_hook('antigravity', dict(first, lastUserInput='next thing', invocationNum=0))
+        self.assertIn('open to-dos, see', out)
+
+    def test_codex_relative_patch_paths_are_made_absolute(self):
+        from agentkit import adapters
+        from agentkit.adapters import codex
+        e = adapters.normalize(dict(codex.parse(load('codex/pre_tool_patch.json')), cwd=str(self.project)))
+        self.assertEqual(e['tool']['paths'], [str((self.project / 'src/a.py').resolve()), str((self.project / 'docs/b.md').resolve())])
 
     def test_antigravity_post_tool_is_empty_and_feedback_waits(self):
         from agentkit import memory

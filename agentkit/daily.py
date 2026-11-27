@@ -5,16 +5,21 @@ into one inbox item, `daily-review`:
   global memory  format, expired, failed verify, rules waiting for confirmation, rules that never fire
   seat memory    format, expired, failed verify, entries that look like rules, the same fact in several seats
                  (candidates for global memory)
-  look-back      yesterday's user messages that read like corrections or standing instructions
+  look-back      every seat's user messages since the last run (corrections and standing instructions first),
+                 with the transcript to read: governance turns what should outlive the conversation into
+                 memory or norms
+  inbox          items open for more than a week
 
 Seats see their own to-do changes on their next message. The rule self-test and the weekly digest run too.
+Verify commands run only when the user approved them.
 """
 import json
 import subprocess
 import time
 from collections import Counter
+from pathlib import Path
 
-from . import config, govern, memory, norms, rules, seats, session, store, todo
+from . import activity, config, govern, memory, norms, rules, seats, session, store, todo
 from .i18n import t
 
 
@@ -56,22 +61,22 @@ def rule_hits(days=90):
 
 
 def review():
-    out = {'norms': [], 'global': [], 'seats': [], 'promote': [], 'lookback': []}
+    out = {'norms': [], 'global': [], 'seats': [], 'promote': [], 'lookback': [], 'inbox': []}
     if config.feature('norms'):
         out['norms'] += norms.problems(norms.global_file(), 'global')
         cov = norms.coverage()
-        out['norms'] += [t('review.norm-broken', f=r['file'], line=r['line'], ids=', '.join(r['missing'])) for r in cov if r['force'] == 'broken']
+        out['norms'] += [t('review.norm-missing', id=r.id, norm=norms.phrase(r)) for r in norms.orphans()]
         text_only = [r for r in cov if r['force'] == 'text']
         if text_only:
             out['norms'].append(t('review.norm-text', n=len(text_only)) + ''.join(f"\n    - {r['text'][:100]}" for r in text_only[:8]))
     if config.feature('memory'):
         out['global'] += store_findings(memory.global_dir(), 'global')
         hits = rule_hits()
-        for spec in memory.global_rules():
-            if spec.get('pending'):
-                out['global'].append(t('review.pending', name=spec['id'], n=hits.get(spec['id'], 0)))
-            elif hits.get(spec['id'], 0) == 0 and spec.get('action') == 'block':
-                out['global'].append(t('review.no-hits', name=spec['id']))
+        for r in rules.global_rule_list():
+            if getattr(r, 'unconfirmed', False):
+                out['global'].append(t('review.pending', name=r.id, n=hits.get(r.id, 0)))
+            elif hits.get(r.id, 0) == 0 and r.action == 'block':
+                out['global'].append(t('review.no-hits', name=r.id))
         names = Counter()
         for d in memory.all_stores()[1:]:
             seat = memory.seat_of_home(d.parent)
@@ -79,22 +84,51 @@ def review():
             for row in memory.summary(d):
                 names[row['name']] += 1
         out['promote'] = [n for n, c in names.items() if c > 1]
-    since = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() - 86400))
+    out['lookback'] = lookback()
+    out['inbox'] = [t('review.overdue', id=x['id'], kind=x['kind'], days=int((time.time() - x.get('created_unix', 0)) / 86400),
+                      text=x['text'][:80]) for x in govern.open_items() if time.time() - x.get('created_unix', 0) > 7 * 86400]
+    out['global'] += knowledge_dirs()
+    return out
+
+
+def lookback(per_seat=12):
+    """User messages of each seat since the last daily run (the watermark), flagged ones first, with the
+    transcript they came from."""
+    last = store.read_json(store.state('daily.json'), {}).get('checked') or \
+        time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() - 86400))
+    by_seat = {}
     pl = store.state('prompts.jsonl')
     if pl.exists():
-        for line in pl.read_text().splitlines():
+        for line in pl.read_text(errors='replace').splitlines():
             try:
                 p = json.loads(line)
             except ValueError:
                 continue
-            if p.get('t', '') >= since and p.get('flags'):
-                out['lookback'].append(f"{seats.label(p['seat'])} [{','.join(p['flags'])}]: {p['prompt'][:160]}")
+            if p.get('t', '') >= last and p.get('seat'):
+                by_seat.setdefault(p['seat'], []).append(p)
+    rows = []
+    for seat, ps in sorted(by_seat.items()):
+        ps.sort(key=lambda p: (not p.get('flags'), p.get('t', '')))
+        files = sorted({p['transcript'] for p in ps if p.get('transcript')})
+        rows.append(t('review.lookback-seat', seat=seats.label(seat), n=len(ps), files=', '.join(files[:3]) or '-'))
+        rows += [f"  [{','.join(p['flags']) or '-'}] {p['prompt'][:160]}" for p in ps[:per_seat]]
+    return rows
+
+
+def knowledge_dirs():
+    """Antigravity can write its own knowledge items into a project; governance takes them into memory."""
+    out = []
+    for seat in seats.registry()['seats']:
+        if seat.startswith('dir:'):
+            k = Path(seat[4:]) / 'knowledge'
+            if k.is_dir() and any(k.iterdir()):
+                out.append(t('review.knowledge', dir=k))
     return out
 
 
 def review_text(r):
     parts = [t('daily.review')]
-    for key in ('norms', 'global', 'seats', 'lookback'):
+    for key in ('norms', 'global', 'seats', 'inbox', 'lookback'):
         rows = r[key]
         parts.append(t(f'review.{key}', n=len(rows)) + (''.join(f'\n  - {x}' for x in rows[:15]) if rows else ' ' + t('review.clean')))
     if r['promote']:
@@ -125,24 +159,24 @@ def run(weekly_day=0):
         govern.add('unapproved', t('daily.unapproved') + ''.join(f"\n- {x['title']}: {x['output']}" for x in unapproved),
                    dedupe='unapproved')
     r = review()
-    govern.add('daily-review', review_text(r), dedupe='daily-review')
     fails = rules.self_test()
+    last = store.read_json(store.state('daily.json'), {})
+    result = {'checked': store.now(), 'run': time.time(), 'todo': rows, 'selftest': fails, 'review': r, 'digest_unix': last.get('digest_unix', 0)}
+    store.write_json(store.state('daily.json'), result)  # saved first: nothing below can lose today's results
+    govern.add('daily-review', review_text(r), dedupe='daily-review')
     if fails:
         govern.add('selfcheck', t('daily.selfcheck') + ''.join(f'\n- {i} (want {e}): {ex}' for i, e, ex in fails[:20]),
                    dedupe='selfcheck')
-    last = store.read_json(store.state('daily.json'), {})
     if time.localtime().tm_wday == weekly_day or time.time() - last.get('digest_unix', 0) > 8 * 86400:
         govern.digest()
-        digest_unix = time.time()
-    else:
-        digest_unix = last.get('digest_unix', 0)
+        result['digest_unix'] = time.time()
+        store.write_json(store.state('daily.json'), result)
     govern.rotate_blocks()
     govern.prune_errors()
     govern.prune_inbox()
     prune_prompts()
     session.prune()
-    store.write_json(store.state('daily.json'), {'checked': store.now(), 'todo': rows, 'selftest': fails,
-                                                 'review': r, 'digest_unix': digest_unix})
-    store.commit('daily')
+    activity.prune()
+    store.commit('daily', 'agent-kit', [store.path('governance')] + [d / 'MEMORY.md' for d in memory.all_stores()])
     findings = sum(len(r[k]) for k in ('norms', 'global', 'seats'))
     return t('daily.summary', todo=len([x for x in rows if x['state'] != 'open']), memory=findings, fails=len(fails))

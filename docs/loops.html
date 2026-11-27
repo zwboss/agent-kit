@@ -27,14 +27,14 @@
 <g font-size="13" fill="#17202e">
 <rect x="60" y="194" width="220" height="226" rx="6" fill="#fff" stroke="#9fb3cc"/>
 <text x="74" y="216" fill="#5b6778">代码自动抓，不靠自觉上报：</text>
-<text x="74" y="240">· 你的否定、纠正</text>
+<text x="74" y="240">· 你的否定、纠正（问句不算）</text>
 <text x="74" y="262">· 规则拦截</text>
 <text x="74" y="284">· 自检失败</text>
 <text x="74" y="306">· agent 收回说过的话</text>
 <text x="74" y="328">· 反复返工、提交被回滚</text>
 <text x="74" y="350">· 被同一规则连续拦</text>
 <text x="74" y="372">· 别的会话发现的错</text>
-<text x="74" y="394">· 超出职责的动作</text>
+<text x="74" y="394">· 写到登记范围之外</text>
 
 <rect x="320" y="194" width="220" height="226" rx="6" fill="#fff" stroke="#9fb3cc"/>
 <text x="334" y="220">· 错误记录开一条</text>
@@ -76,12 +76,12 @@
 <!-- ===== Panel 2: execution ===== -->
 <rect x="40" y="494" width="1320" height="290" rx="10" fill="#f3eef8" stroke="#6b4a9b" stroke-width="1.5"/>
 <text x="60" y="522" font-size="18" font-weight="600" fill="#4a3170">二、已有的规范和记忆怎么确保执行</text>
-<text x="420" y="522" font-size="13" fill="#5b6778">要“执行”的只有规范；记忆只要读到、而且是对的。记忆里写“要这样做”会被拦，它属于规范。</text>
+<text x="420" y="522" font-size="13" fill="#5b6778">要“执行”的只有规范；记忆只要读到、而且是对的。记忆里写“要这样做”会被标出来，它属于规范。</text>
 <g font-size="13" fill="#17202e">
 <rect x="60" y="536" width="630" height="232" rx="8" fill="#fff" stroke="#6b4a9b"/>
 <text x="78" y="562" font-size="16" font-weight="600" fill="#4a3170">规范（CLAUDE.md 等，必读）</text>
 <rect x="78" y="576" width="96" height="30" rx="6" fill="#6b4a9b"/><text x="126" y="596" text-anchor="middle" fill="#fff">读到</text>
-<text x="188" y="596">会话开始注入；压缩后提醒；一改就推给所有运行中的会话</text>
+<text x="188" y="596">各家自己加载（含压缩后）；一改就推给所有运行中的会话</text>
 <rect x="78" y="616" width="96" height="48" rx="6" fill="#6b4a9b"/><text x="126" y="645" text-anchor="middle" fill="#fff">照做</text>
 <text x="188" y="636">能拦的 → hook，确定执行</text>
 <text x="188" y="656">只有文字的 → 违反一次就是一个错，进纠错闭环，再犯升级成 hook</text>
@@ -94,7 +94,7 @@
 <rect x="710" y="536" width="630" height="232" rx="8" fill="#fff" stroke="#6b4a9b"/>
 <text x="728" y="562" font-size="16" font-weight="600" fill="#4a3170">记忆（全局记忆 + 每个窗口一份）</text>
 <rect x="728" y="576" width="110" height="30" rx="6" fill="#8e6cbf"/><text x="783" y="596" text-anchor="middle" fill="#fff">读到</text>
-<text x="852" y="596">注入全局和本窗口的索引；带触发条件的到点出现</text>
+<text x="852" y="596">全局索引随规范加载；本窗口索引开场和压缩后注入，漏了下一条补</text>
 <rect x="728" y="616" width="110" height="48" rx="6" fill="#8e6cbf"/><text x="783" y="645" text-anchor="middle" fill="#fff">用到时想起</text>
 <text x="852" y="636">要动记忆里提到的路径或命令之前，</text>
 <text x="852" y="656">自动提示“有一条相关记忆”</text>
@@ -115,7 +115,7 @@
 <text x="78" y="902">· 回复里说了“之后我会……”却没记</text>
 <text x="92" y="922" fill="#5b6778">→ 回复结束不了</text>
 <text x="78" y="952">· 请别的工位做的事</text>
-<text x="92" y="972" fill="#5b6778">→ 自动记到对方的小节下</text>
+<text x="92" y="972" fill="#5b6778">→ 治理窗口写进对方的待办</text>
 <text x="78" y="1002">· 要你决定的事</text>
 <text x="92" y="1022" fill="#5b6778">→ 标“等用户”，每周简报里用选项问你</text>
 

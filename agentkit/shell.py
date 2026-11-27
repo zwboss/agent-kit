@@ -1,0 +1,422 @@
+"""One parser for shell commands, shared by every check that reads a command (read-only, write protection,
+push and force-push detection, test pipes, governance commands). `bash -c`, `eval` and the remote command of
+`ssh host '...'` are parsed too.
+
+`commands(cmd)` splits a command line into simple commands: each has its words (`argv`, wrappers such as
+`env X=1`, `nohup`, `timeout 5` or `sudo` taken off), its redirections, the operator that follows it, and
+its raw text (heredoc bodies included, so a path mentioned only inside a heredoc still counts). `bash -c`
+scripts are parsed as well. Anything it cannot read safely is marked `opaque`, and checks treat opaque as
+"may do anything".
+"""
+import os
+import re
+import shlex
+
+OPS = set('();<>|&')
+SEPARATORS = {';', '&&', '||', '|', '&', '|&', '(', ')'}
+HEREDOC = re.compile(r'<<-?\s*([\'"]?)([A-Za-z_][\w.-]*)\1')
+WRAPPERS = {'nohup', 'time', 'nice', 'exec', 'builtin', 'stdbuf', 'caffeinate', 'chronic', 'unbuffer'}
+SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
+
+
+class Cmd:
+    def __init__(self, argv, redirects, sep, raw, opaque=False):
+        self.argv, self.redirects, self.sep, self.raw, self.opaque = argv, redirects, sep, raw, opaque
+
+    @property
+    def name(self):
+        return os.path.basename(self.argv[0]) if self.argv else ''
+
+    def __repr__(self):
+        return f'Cmd({self.argv!r}, {self.redirects!r}, sep={self.sep!r}{", opaque" if self.opaque else ""})'
+
+
+def _heredocs(cmd):
+    """Take heredoc bodies out of the command line: (text without bodies, [bodies in order])."""
+    lines = cmd.split('\n')
+    out, bodies, i = [], [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        for m in HEREDOC.finditer(_strip_comments(line)):
+            body = []
+            while i < len(lines) and lines[i].strip() != m.group(2):
+                body.append(lines[i])
+                i += 1
+            i += 1
+            bodies.append('\n'.join(body))
+    return '\n'.join(out), bodies
+
+
+def _strip_comments(text):
+    """Drop `# ...` comments (a # that starts a word, outside quotes)."""
+    out, quote, i = [], '', 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            if ch == '\\' and quote == '"' and i + 1 < len(text):
+                out.append(text[i + 1])
+                i += 1
+            elif ch == quote:
+                quote = ''
+        elif ch in '\'"':
+            quote = ch
+            out.append(ch)
+        elif ch == '\\' and i + 1 < len(text):
+            out.append(ch + text[i + 1])
+            i += 1
+        elif ch == '#' and (i == 0 or text[i - 1] in ' \t\n;|&('):
+            while i < len(text) and text[i] != '\n':
+                i += 1
+            continue
+        else:
+            out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+KEYWORDS = {'if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{', '}', 'fi', 'done', 'esac'}
+
+
+def _unwrap(argv):
+    """The command a wrapper runs: `env A=1 x` -> x, `timeout 5 x` -> x, `sudo -u u x` -> x, `command x` -> x."""
+    while argv:
+        while argv and (re.fullmatch(r'[A-Za-z_]\w*=.*', argv[0]) or argv[0] in KEYWORDS):
+            argv = argv[1:]
+        if not argv or argv[0] == 'for':
+            return []
+        name = os.path.basename(argv[0])
+        if name == 'env':
+            argv = argv[1:]
+            while argv and (argv[0].startswith('-') or re.fullmatch(r'[A-Za-z_]\w*=.*', argv[0])):
+                argv = argv[2:] if argv[0] in ('-u', '-C', '-S', '--unset', '--chdir') else argv[1:]
+            continue
+        if name == 'command':
+            if len(argv) > 1 and argv[1] in ('-v', '-V'):
+                return argv
+            argv = argv[1:]
+            continue
+        if name in WRAPPERS:
+            argv = argv[1:]
+            while argv and argv[0].startswith('-'):
+                argv = argv[2:] if argv[0] in ('-n', '-o', '-e', '-i') else argv[1:]
+            continue
+        if name == 'timeout':
+            argv = [a for a in argv[1:]]
+            while argv and argv[0].startswith('-'):
+                argv = argv[2:] if argv[0] in ('-s', '-k', '--signal', '--kill-after') else argv[1:]
+            argv = argv[1:]  # the duration
+            continue
+        if name in ('sudo', 'doas'):
+            argv = argv[1:]
+            while argv and argv[0].startswith('-'):
+                argv = argv[2:] if argv[0] in ('-u', '-g', '-C', '-D', '-h', '-p', '-U', '-r', '-t') else argv[1:]
+            continue
+        if name == 'xargs':
+            argv = argv[1:]
+            while argv and argv[0].startswith('-'):
+                argv = argv[2:] if argv[0] in ('-I', '-L', '-n', '-P', '-s', '-d', '-E', '-a') else argv[1:]
+            continue
+        return argv
+    return argv
+
+
+REDIRECTS = {'<', '>', '>>', '>&', '&>', '&>>', '<<', '<<<', '>|', '<>', '<&'}
+
+
+def commands(cmd, depth=0):
+    """[Cmd] for a command line; `bash -c '<script>'` and `eval` add the commands they run."""
+    text, bodies = _heredocs(cmd or '')
+    text = _strip_comments(text)
+    opaque = bool(re.search(r'`|\$\(|<\(|>\(|\bcase\b', text))
+    lex = shlex.shlex(text, posix=True, punctuation_chars=''.join(OPS) + '\n')
+    lex.whitespace = ' \t\r'
+    lex.whitespace_split = True
+    lex.commenters = ''
+    try:
+        tokens = list(lex)
+    except ValueError:
+        return [Cmd(text.split(), [], ';', cmd or '', opaque=True)]
+    out, argv, redirects, extra = [], [], [], []
+    i = 0
+
+    def flush(sep):
+        if argv or redirects:
+            raw = ' '.join(argv + [t for _, t in redirects] + extra)
+            out.append(Cmd(_unwrap(list(argv)), list(redirects), sep, raw, opaque))
+
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok and set(tok) <= OPS | {'\n'}:
+            op = tok.replace('\n', '')
+            if op in REDIRECTS:
+                fd = argv.pop() if argv and argv[-1].isdigit() else ''
+                target = tokens[i + 1] if i + 1 < len(tokens) else ''
+                redirects.append((fd + op, target))
+                if op == '<<' and bodies:
+                    extra.append(bodies.pop(0))
+                i += 2
+                continue
+            flush(op or ';')
+            argv, redirects, extra = [], [], []
+            i += 1
+            continue
+        argv.append(tok)
+        i += 1
+    flush(';')
+    if depth < 3:
+        for c in list(out):
+            if c.name in SHELLS:
+                j = next((k for k, a in enumerate(c.argv) if k and re.fullmatch(r'-\w*c\w*', a)), None)
+                if j is not None and j + 1 < len(c.argv):
+                    out += commands(c.argv[j + 1], depth + 1)
+            elif c.name == 'eval' and len(c.argv) > 1:
+                out += commands(' '.join(c.argv[1:]), depth + 1)
+            elif c.name == 'ssh':
+                remote = ssh_command(c.argv)
+                if remote:
+                    out += commands(remote, depth + 1)
+    return out
+
+
+SSH_VALUE = set('bcDEeFIiJLlmOopQRSWwB')
+
+
+def ssh_command(argv):
+    """The command an `ssh [options] host command...` line runs on the other side ('' for a login)."""
+    i = 1
+    while i < len(argv) and argv[i].startswith('-'):
+        a = argv[i]
+        i += 2 if len(a) == 2 and a[1] in SSH_VALUE else 1
+    return ' '.join(argv[i + 1:]) if i < len(argv) else ''
+
+
+# ------------------------------------------------------------------ read-only
+
+READ_COMMANDS = set('''ls cat head tail grep egrep fgrep rg wc sort uniq cut tr pwd echo printf date which file stat du df
+jq tree basename dirname true false test [ cd diff cmp column nl less more tac realpath readlink ps uname whoami id
+hostname type fold paste comm expand unexpand rev seq sleep wait'''.split())
+GIT_READ = {'status', 'log', 'diff', 'show', 'branch', 'rev-parse', 'ls-files', 'blame', 'grep', 'remote', 'describe',
+            'rev-list', 'cat-file', 'shortlog', 'reflog', 'ls-tree', 'merge-base', 'tag', 'name-rev', 'config', 'worktree',
+            'stash', 'version', 'help'}
+GIT_VALUE_OPTIONS = ('-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env')
+SED_SCRIPT = re.compile(r'''^\s*(?:(?:\d+|\$|/(?:[^/\\]|\\.)*/)(?:\s*,\s*(?:\d+|\$|/(?:[^/\\]|\\.)*/|\+\d+))?\s*!?\s*)?
+    (?:[pl=dq]|s(.)(?:(?!\1)[^\\]|\\.)*\1(?:(?!\1)[^\\]|\\.)*\1[gpiImM0-9]*)?\s*$''', re.X)
+
+
+def git_parts(argv):
+    """(global options, subcommand, its arguments) of a git command line."""
+    i, opts = 1, []
+    while i < len(argv) and argv[i].startswith('-'):
+        a = argv[i]
+        opts.append(a)
+        if a in GIT_VALUE_OPTIONS:
+            opts.append(argv[i + 1] if i + 1 < len(argv) else '')
+            i += 2
+        else:
+            i += 1
+    return opts, (argv[i] if i < len(argv) else ''), argv[i + 1:]
+
+
+def git_read_only(argv):
+    opts, sub, args = git_parts(argv)
+    if any(o == '-c' or o.startswith(('-c', '--config-env', '--exec-path')) for o in opts):
+        return False  # -c can define aliases and helpers that run anything
+    if sub not in GIT_READ or any(a.startswith(('--output', '--ext-diff', '-O', '--open-files-in-pager')) for a in args):
+        return False
+    if sub == 'branch' and any(a in ('-d', '-D', '-m', '-M', '-c', '-C', '-f', '-u', '--delete', '--move', '--copy', '--force',
+                                     '--set-upstream-to', '--unset-upstream', '--edit-description') or
+                               re.fullmatch(r'-[a-zA-Z]*[dDmMcCfu][a-zA-Z]*', a) for a in args):
+        return False
+    if sub == 'branch' and [a for a in args if not a.startswith('-')] and not any(
+            a in ('-l', '--list', '-a', '-r', '--contains', '--merged', '--no-merged', '--points-at', '--show-current',
+                  '-v', '-vv') for a in args):
+        return False  # `git branch name` creates a branch
+    if sub == 'remote' and args[:1] and args[0] not in ('-v', 'show', 'get-url', '--verbose'):
+        return False
+    if sub == 'tag' and (args and not set(args) <= {'-l', '--list', '-n'} and not any(a in ('-l', '--list') for a in args)):
+        return False
+    if sub == 'config' and not any(a in ('--get', '--get-all', '--list', '-l', '--get-regexp', 'get', 'list') for a in args):
+        return False
+    if sub == 'worktree' and args[:1] != ['list']:
+        return False
+    if sub == 'stash' and args[:1] not in (['list'], ['show']):
+        return False
+    return True
+
+
+def sed_read_only(argv):
+    if any(a.startswith('-i') or a.startswith('--in-place') or a in ('-s', '--separate') and False for a in argv[1:]):
+        return False
+    scripts, i, rest = [], 1, []
+    while i < len(argv):
+        a = argv[i]
+        if a in ('-e', '--expression'):
+            scripts.append(argv[i + 1] if i + 1 < len(argv) else '')
+            i += 2
+            continue
+        if a in ('-f', '--file'):
+            return False
+        if a.startswith('-'):
+            i += 1
+            continue
+        rest.append(a)
+        i += 1
+    if not scripts and rest:
+        scripts = [rest[0]]
+    return all(SED_SCRIPT.match(part) for s in scripts for part in re.split(r';|\n', s) if part.strip())
+
+
+def simple_read_only(c, extra=()):
+    if c.opaque:
+        return False
+    for op, target in c.redirects:
+        if '>' in op and target not in ('/dev/null', '/dev/stderr', '/dev/stdout') and not (op.endswith('&') and target.isdigit()):
+            return False
+    w = c.argv
+    if not w:
+        return True
+    name = c.name
+    if name == 'git':
+        return git_read_only(w)
+    if name == 'sed':
+        return sed_read_only(w)
+    if name == 'find':
+        return not any(a in ('-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls')
+                       for a in w)
+    if name == 'rg':
+        return not any(a.startswith('--pre') for a in w)
+    if name == 'sort':
+        return not any(a == '-o' or a.startswith(('-o', '--output')) for a in w[1:])
+    if name == 'uniq':
+        return len([a for a in w[1:] if not a.startswith('-')]) < 2
+    if name == 'tree':
+        return '-o' not in w
+    if name == 'date':
+        return not any(a in ('-s', '--set') or a.startswith('--set') for a in w)
+    if name == 'hostname':
+        return not [a for a in w[1:] if not a.startswith('-')]
+    if name == 'file':
+        return not any(a in ('-C', '--compile') for a in w)
+    if name == 'command':
+        return True  # only `command -v|-V` reaches here
+    if name == 'agent-kit':
+        sub = w[1:3]
+        return (sub[:1] in (['status'], ['doctor'], ['rules'], ['help'], ['--help'], ['version'], ['activity'], ['watch'])
+                or sub in (['inbox'], ['inbox', 'list'], ['inbox', 'show'], ['seat'], ['seat', 'list'], ['memory'],
+                           ['memory', 'list'], ['memory', 'lint'], ['todo'], ['todo', 'list'], ['todo', 'lint'], ['norms'],
+                           ['norms', 'list'], ['norms', 'check'], ['error'], ['error', 'list']))
+    return name in READ_COMMANDS or name in extra
+
+
+def read_only(cmd, extra=()):
+    """True when every simple command only reads and nothing is redirected into a file. Anything it cannot
+    parse counts as not read-only. This is a judgment for interactive checks only: nothing is ever run
+    unattended because it looks read-only (verify commands need the user's approval)."""
+    cs = commands(cmd)
+    return all(simple_read_only(c, extra) for c in cs)
+
+
+# ------------------------------------------------------------------ what a command does
+
+def git_subcommand(c):
+    return git_parts(c.argv)[1] if c.name == 'git' else ''
+
+
+def pushes(cmd):
+    """The command runs `git push` (not a dry run)."""
+    for c in commands(cmd):
+        if git_subcommand(c) == 'push':
+            args = git_parts(c.argv)[2]
+            if not any(a in ('--dry-run', '-n') or re.fullmatch(r'-[a-zA-Z]*n[a-zA-Z]*', a) for a in args):
+                return True
+    return False
+
+
+def force_pushes(cmd):
+    for c in commands(cmd):
+        if git_subcommand(c) != 'push':
+            continue
+        args = git_parts(c.argv)[2]
+        for a in args:
+            if a in ('--force', '-f') or (re.fullmatch(r'-[a-zA-Z]+', a) and 'f' in a):
+                return True
+            if a.startswith('+') and len(a) > 1:
+                return True
+            if a.startswith('--force') and not a.startswith(('--force-with-lease', '--force-if-includes')):
+                return True
+    return False
+
+
+def pipelines(cmd):
+    """Each simple command with the one it pipes into: [(producer, consumer)]."""
+    cs = commands(cmd)
+    return [(cs[i], cs[i + 1]) for i in range(len(cs) - 1) if cs[i].sep in ('|', '|&')]
+
+
+def words(cmd):
+    try:
+        return shlex.split(cmd, posix=True)
+    except ValueError:
+        return cmd.split()
+
+
+def mentioned_paths(c, cwd=''):
+    """Paths a simple command names (words with a slash or a dot-name, and redirection targets), made absolute
+    against `cwd`. Heredoc text counts too: a script fed to python or a shell may write anything it names."""
+    found = []
+    tokens = list(c.argv) + [t for _, t in c.redirects] + re.findall(r'[~\w./-]*/[\w.@+-]+(?:/[\w.@+-]*)*', c.raw)
+    for w in tokens:
+        for part in re.split(r'[=:,]', w) if not w.startswith('/') else [w]:
+            if '/' in part or re.fullmatch(r'\.?[\w-]+\.(?:md|json|py|toml|ya?ml|txt|sh)', part):
+                found.append(absolute(part, cwd))
+    return [p for p in dict.fromkeys(found) if p]
+
+
+def absolute(p, cwd=''):
+    p = os.path.expandvars(os.path.expanduser(str(p).strip('\'"')))
+    if not p:
+        return ''
+    if not os.path.isabs(p):
+        p = os.path.join(cwd or os.getcwd(), p)
+    try:
+        return os.path.realpath(p)
+    except OSError:
+        return os.path.normpath(p)
+
+
+def walk(cmd, cwd=''):
+    """[(simple command, the directory it runs in)], following `cd` through the command line."""
+    out, here = [], cwd or os.getcwd()
+    for c in commands(cmd):
+        out.append((c, here))
+        if c.name in ('cd', 'pushd') and c.sep in (';', '&&', '\n') and len(c.argv) > 1 and not c.argv[1].startswith('-'):
+            here = absolute(c.argv[1], here)
+    return out
+
+
+WRITERS_LAST = {'cp', 'mv', 'install', 'ln', 'rsync', 'scp'}
+WRITERS_ALL = {'touch', 'mkdir', 'rm', 'rmdir', 'truncate', 'chmod', 'chown', 'tee', 'unlink', 'shred'}
+
+
+def write_targets(c, cwd=''):
+    """Paths a simple command writes, as far as its words tell (redirections are listed separately)."""
+    args = [a for a in c.argv[1:] if not a.startswith('-')]
+    name = c.name
+    if name in WRITERS_LAST and args:
+        last = args[-1]
+        return [] if ':' in last.split('/')[0] else [absolute(last, cwd)]
+    if name in WRITERS_ALL:
+        return [absolute(a, cwd) for a in args if not (name in ('chmod', 'chown') and a is args[0])]
+    if name in ('sed', 'perl') and any(a.startswith('-i') or a.startswith('--in-place') for a in c.argv):
+        return [absolute(a, cwd) for a in args[1:]]
+    if name == 'dd':
+        return [absolute(a[3:], cwd) for a in c.argv if a.startswith('of=')]
+    if name == 'git':
+        opts, sub, _ = git_parts(c.argv)
+        if not git_read_only(c.argv):
+            where = next((opts[i + 1] for i, o in enumerate(opts) if o == '-C' and i + 1 < len(opts)), '')
+            return [absolute(where or '.', cwd)]
+    return []

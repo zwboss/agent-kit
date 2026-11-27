@@ -1,9 +1,14 @@
 """Seats: who a session is. A seat is a named session (a name given by the user's launcher) or a project
-directory. The registry (seats.json) holds each seat's duty and tags; one seat is the governance seat.
+directory (a git worktree counts as its main repository). A session's seat is fixed the first time it is
+seen. The registry (seats.json) holds each seat's duty, tags and scope; one seat may be the governance seat.
 
-Tiers unfold by use: 0 = one seat (it governs itself in the background); 1 = several seats, new ones are
-admitted automatically and reviewed later; 2 = strict (policy "strict": true), new seats are read-only
-until admitted.
+Tiers are the user's choice, never inferred from how many directories were opened:
+  0 = no governance seat: every session looks after itself (the default);
+  1 = the user named a governance seat (`agent-kit seat governance`): it lands norms and global memory and
+      reviews; new seats are admitted automatically and reviewed later;
+  2 = strict (policy "strict": true): new seats are read-only until admitted.
+Ephemeral sessions (workers, snapshots, forks; policy "ephemeral_env" / "ephemeral_paths") get the safety
+rules but no seat, no memory and no stop checks.
 """
 import fnmatch
 import glob
@@ -34,9 +39,20 @@ def registry():
 
 
 def project_root(cwd):
+    """The git repository a directory belongs to (a linked worktree maps to its main repository), else the
+    directory itself."""
     cwd = cwd or os.getcwd()
     try:
-        p = subprocess.run(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], capture_output=True, text=True, timeout=3)
+        p = subprocess.run(['git', '-C', cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'],
+                           capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL)
+        lines = p.stdout.split('\n')
+        if p.returncode == 0 and len(lines) >= 2 and lines[1].strip():
+            common = Path(lines[0].strip())
+            if common.name == '.git':
+                return str(common.parent.resolve())
+            return str(Path(lines[1].strip()).resolve())
+        p = subprocess.run(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], capture_output=True, text=True, timeout=3,
+                           stdin=subprocess.DEVNULL)  # git older than 2.31
         if p.returncode == 0 and p.stdout.strip():
             return str(Path(p.stdout.strip()).resolve())
     except (OSError, subprocess.TimeoutExpired):
@@ -62,15 +78,29 @@ def seat_name(session_id):
     return ''
 
 
+def ephemeral(e):
+    """A session that is not a seat: a worker another tool started, a snapshot directory, a fork answering a
+    question. Recognised by an environment variable (policy "ephemeral_env") or its directory ("ephemeral_paths")."""
+    pol = config.policy()
+    if any(os.environ.get(v) for v in pol.get('ephemeral_env') or ['AGENT_KIT_EPHEMERAL']):
+        return True
+    cwd = str(Path(e.get('cwd') or os.getcwd()).expanduser())
+    return any(fnmatch.fnmatch(cwd, str(config.expand(g))) for g in pol.get('ephemeral_paths') or [])
+
+
 def identify(e, s):
-    """Seat id of the session behind event `e` ('name:<n>' or 'dir:<project root>'), cached per session."""
-    if s.get('seat') and s.get('seat_cwd') == e.get('cwd'):
+    """Seat id of the session behind event `e` ('name:<n>' or 'dir:<project root>'). Fixed for the session the
+    first time it is seen, so `cd` into another repository does not make a new seat."""
+    if s.get('seat'):
         return s['seat']
+    if ephemeral(e):
+        s['seat'], s['ephemeral'] = '', True
+        s['project'] = project_root(e.get('cwd'))
+        return ''
     name = seat_name(e.get('session', ''))
     root = project_root(e.get('cwd'))
     s['project'] = root
     s['seat'] = f'name:{name}' if name else f'dir:{root}'
-    s['seat_cwd'] = e.get('cwd')
     return s['seat']
 
 
@@ -100,7 +130,7 @@ def strict():
 def tier():
     if strict():
         return 2
-    return 1 if len(registry()['seats']) > 1 else 0
+    return 1 if governance() else 0
 
 
 def strict_applies(seat):
@@ -146,19 +176,26 @@ def duty(seat):
     return registry()['seats'].get(seat, {}).get('duty', '')
 
 
-def admit(seat, duty_text='', tags_=None, by='governance', session_id=''):
+def scope(seat):
+    """Directories a seat writes in (set when it is registered; empty = no scope check)."""
+    return list(registry()['seats'].get(seat, {}).get('scope') or [])
+
+
+def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_=None):
     with store.update_json(store.path(REGISTRY)) as r:
         r.setdefault('seats', {})
         r.setdefault('pending', {})
         entry = r['seats'].setdefault(seat, {})
         entry.update(duty=duty_text or entry.get('duty', ''), tags=list(tags_ if tags_ is not None else entry.get('tags', [])),
                      since=entry.get('since', store.today()), by=by)
+        if scope_ is not None:
+            entry['scope'] = [str(config.expand(x)) for x in scope_ if x]
         if session_id:
             entry.setdefault('sessions', [])
             if session_id not in entry['sessions']:
                 entry['sessions'].append(session_id)
         r['pending'].pop(seat, None)
-    store.commit(f'seats: admit {label(seat)}', by)
+    store.commit(f'seats: admit {label(seat)}', by, [store.path(REGISTRY)])
 
 
 def drop(seat):
@@ -166,22 +203,23 @@ def drop(seat):
         r.setdefault('seats', {}).pop(seat, None)
         if r.get('governance') == seat:
             r['governance'] = ''
-    store.commit(f'seats: drop {label(seat)}')
+    store.commit(f'seats: drop {label(seat)}', 'governance', [store.path(REGISTRY)])
 
 
-def set_governance(seat):
+def set_governance(seat, by='user'):
+    """The user names the governance seat (tier 1 from now on)."""
     with store.update_json(store.path(REGISTRY)) as r:
         r['governance'] = seat
-        r.setdefault('seats', {}).setdefault(seat, {'duty': '', 'tags': [], 'since': store.today(), 'by': 'first'})
-    store.commit(f'seats: governance is {label(seat)}')
+        r.setdefault('seats', {}).setdefault(seat, {'duty': '', 'tags': [], 'since': store.today(), 'by': by})
+        r.setdefault('pending', {}).pop(seat, None)
+    store.commit(f'seats: governance is {label(seat)}', by, [store.path(REGISTRY)])
 
 
 def on_session_start(seat, session_id, asked=''):
     """Returns 'governance' | 'known' | 'admitted' | 'pending'."""
-    if not governance():
-        set_governance(seat)
+    if seat == governance():
         return 'governance'
-    if seat == governance() or seat in named_in_policy():
+    if seat in named_in_policy():
         return 'known'
     if seat in registry()['seats'] and registered(seat, session_id):
         return 'known'

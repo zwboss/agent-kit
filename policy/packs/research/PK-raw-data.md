@@ -1,6 +1,6 @@
 ---
 name: PK-raw-data
-description: "Raw data is read-only: write derived data elsewhere, so every result can be re"
+description: "Raw data is read-only; derived data goes elsewhere"
 metadata:
   type: rule
 when:

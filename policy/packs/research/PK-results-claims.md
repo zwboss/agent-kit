@@ -1,6 +1,6 @@
 ---
 name: PK-results-claims
-description: A claim of improvement should name the result file or run it comes from, and t
+description: "An improvement claim names its result file and period"
 metadata:
   type: rule
 when:
