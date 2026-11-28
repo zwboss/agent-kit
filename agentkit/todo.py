@@ -17,7 +17,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import config, store
+from . import config, shell, store
 from .i18n import t
 
 ITEM = re.compile(r'^- \[ \] (.+)$')
@@ -79,6 +79,8 @@ def lint(path):
             errors.append(t('todo.no-done-when', f=name, line=it['line']))
         if it.get('due') and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', it['due']):
             errors.append(t('todo.bad-date', f=name, line=it['line']))
+        if it.get('verify') and not shell.is_command(it['verify']):
+            errors.append(t('todo.verify-not-command', f=name, line=it['line']))
     if cap_items and len(items) > cap_items:
         errors.append(t('todo.too-many', f=name, n=len(items), cap=cap_items))
     return errors
@@ -131,7 +133,7 @@ def pending():
     out = []
     for f in all_files():
         for it in parse(f):
-            if it.get('verify') and not approved(it['verify']) and it['verify'] not in out:
+            if it.get('verify') and shell.is_command(it['verify']) and not approved(it['verify']) and it['verify'] not in out:
                 out.append(it['verify'])
     for d in memory.all_stores():
         for _, cmd in memory.verify_commands(d):
@@ -181,7 +183,9 @@ def check_all():
             key = hashlib.sha1(f"{f}|{it['title']}".encode()).hexdigest()[:16]
             first = seen.setdefault(key, time.time())
             base = dict(file=str(f), seat=seat, title=it['title'][:120])
-            if it.get('verify'):
+            if it.get('verify') and not shell.is_command(it['verify']):
+                rows.append(dict(base, state='invalid', output=it['verify'][:200]))  # a sentence: never run
+            elif it.get('verify'):
                 if not approved(it['verify']):
                     rows.append(dict(base, state='unapproved', output=it['verify'][:200], cmd=it['verify']))
                     continue

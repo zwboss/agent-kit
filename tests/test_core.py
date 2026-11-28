@@ -888,6 +888,26 @@ class Core(Home):
         self.assertFalse(todo.approved('test -f /tmp/other'))
         self.assertTrue(todo.approved('test -f /tmp/shipped'))
 
+    def test_a_sentence_in_verify_is_never_run_nor_listed_for_approval(self):
+        self.start()
+        self.govern_here()
+        from agentkit import memory, todo
+        d = memory.seat_dir(self.me())
+        n = d / 'speed.md'
+        n.write_text(NOTE.format(name='speed', desc='How fast the offline run is', type='fact',
+                                 extra='verify: the numbers hold for this build; re-measure after the engine changes',
+                                 body='About 40 s a day.'))
+        out, err, code = self.write(n)
+        self.assertEqual(code, 2)
+        self.assertIn('verify must be a read-only command', err)
+        self.assertEqual(memory.verify_commands(d), [])
+        f = todo.file_of(self.me())
+        f.write_text('- [ ] measure again\n  verify: when the engine changes, measure again\n')
+        self.assertTrue(any('not a sentence' in x for x in todo.lint(f)))
+        self.assertEqual(todo.pending(), [])                           # never put to the user as a command
+        rows = [r for r in todo.check_all() if r['title'] == 'measure again']
+        self.assertEqual(rows[0]['state'], 'invalid')                  # and never run
+
     def test_a_norm_file_fixed_elsewhere_has_no_size_budget(self):
         self.start()
         from agentkit import norms

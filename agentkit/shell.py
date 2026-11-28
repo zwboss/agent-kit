@@ -475,6 +475,29 @@ def touched_paths(c, cwd=''):
     return mentioned_paths(c, cwd) + redirected
 
 
+SHELL_BUILTINS = {'cd', 'test', '[', '[[', 'true', 'false', 'echo', 'printf', 'command', 'type', 'exit', 'export',
+                  'set', 'read', 'source', '.', 'eval', 'exec', 'if', 'then', 'else', 'fi', 'for', 'while', 'do', 'done',
+                  'case', 'esac', '!', '{', '}', '(', ')', 'pwd', 'shift', 'unset', 'trap', 'wait', 'times'}
+
+
+def is_command(text):
+    """A text that reads as a shell command line: every simple command in it names something that runs (a shell
+    builtin, a program on PATH, an executable path). A sentence put where a command belongs does not."""
+    import shutil
+    cmds = commands(text or '')
+    if not cmds:
+        return False
+    for c in cmds:
+        name = c.name
+        if not name or name in SHELL_BUILTINS or shutil.which(name):
+            continue
+        path = os.path.expanduser(name)
+        if '/' in name and os.path.isfile(path) and os.access(path, os.X_OK):
+            continue
+        return False
+    return True
+
+
 def python_reads_only(c):
     """`python -c CODE` whose code opens nothing for writing and calls nothing that writes."""
     if not re.fullmatch(r'python[\d.]*', c.name) or '-c' not in c.argv or '<<' in c.raw:

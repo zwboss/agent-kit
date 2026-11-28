@@ -215,6 +215,8 @@ M = {
     'cli.quote-used': ("这句用户原话已经用来批准过一次了；同一句话不能再批准别的。请用户对这次的事明确说一句。", "These words of the user approved something once already; they cannot approve anything else. Ask the user to say it for this one."),
     'todo.revoked': ("已撤销批准：{cmd}", "Approval taken back: {cmd}"),
     'todo.not-approved': ("这条命令本来就没有批准：{cmd}", "This command was not approved: {cmd}"),
+    'memory.verify-not-command': ("{f}：verify 要写一条只读命令（它的输出变了，说明这条记忆可能错了）；说明文字写进 evidence 或 source。", "{f}: verify must be a read-only command (its output changing means this entry may be wrong); a description goes into evidence or source."),
+    'todo.verify-not-command': ("{f}:{line}：verify 要写一条只读命令，不是一句说明；说不出命令就用 due 或 waiting。", "{f}:{line}: verify must be a read-only command, not a sentence; without one, use due or waiting."),
     'init.uninstalled': ('已卸载插件和定时任务；数据还在 {home}（要删就自己删）。', 'Plugin and schedule removed; your data stays in {home} (delete it yourself if you want).'),
     # cli
     'cli.description': ('agent-kit：规则从纠错里长出来，记忆保持干净，待办每天核对。', 'agent-kit: rules that grow from corrections, clean memory, to-dos checked daily.'),

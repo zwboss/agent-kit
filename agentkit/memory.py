@@ -28,7 +28,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from . import config, front, store
+from . import config, front, store, shell
 from .i18n import t
 
 TYPES = ('user', 'fact', 'decision', 'reference', 'rule')
@@ -197,6 +197,8 @@ def lint(d):
             errors.append(t('memory.no-stale', f=p.name))
         if fm.get('expires') and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(fm['expires'])):
             errors.append(t('memory.bad-date', f=p.name))
+        if fm.get('verify') and not shell.is_command(str(fm['verify'])):
+            errors.append(t('memory.verify-not-command', f=p.name))
         if max_desc and len(str(fm.get('description', ''))) > max_desc:
             errors.append(t('memory.long-desc', f=p.name, n=len(str(fm['description'])), cap=max_desc))
         size = len(p.read_text(errors='replace'))
@@ -429,7 +431,10 @@ def expired(d):
 
 
 def verify_commands(d):
-    return [(p, fm['verify']) for p in notes(d) for fm in [parse(p)[0]] if fm and fm.get('verify')]
+    """(entry, command) for the entries whose verify is a command line; a sentence there is a lint error and is
+    never listed for approval nor run."""
+    return [(p, fm['verify']) for p in notes(d) for fm in [parse(p)[0]]
+            if fm and fm.get('verify') and shell.is_command(str(fm['verify']))]
 
 
 def global_rules():
