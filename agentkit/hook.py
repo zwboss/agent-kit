@@ -479,10 +479,6 @@ def on_after_tool(e, s, ctx):
     if tl.get('kind') == 'shell':
         ctx['response'] = tl.get('response')
         shell_effects(tl.get('command', ''), s, ctx)
-    s['tools'] = s.get('tools', 0) + 1
-    every = config.budget('language_reminder_every')
-    if every and config.language() == 'zh' and s['tools'] % every == 0:
-        session.queue(s, t('reply.reminder'))  # long autonomous work is where replies drift to English
     if e['harness'] == 'antigravity':  # PostToolUse cannot reach the model: hold for the next step
         for f in feedback:
             session.queue(s, f)

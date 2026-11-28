@@ -9,7 +9,7 @@ import time
 from . import store
 
 TURN_FIELDS = dict(turn_start=0.0, prompt='', pushed=False, ci_checked=False, touched_todo=False, touched_durable=False,
-                   proposed=False, stop_blocked=[], blocks={}, edits={}, signals=[], tools=0)
+                   proposed=False, stop_blocked=[], blocks={}, edits={}, signals=[])
 
 
 def _file(sid):

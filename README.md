@@ -82,7 +82,7 @@ block or pass, and the message as the body. A rule names the norm it enforces (`
 so `agent-kit norms list` shows each norm's real strength without ids cluttering the norms. Built-in rules
 hold for anyone (never skip commit hooks, never force-push, never print private keys, never hide a test's
 exit code behind a pipe, never edit a running shell script in place, agent-kit's own state changes only
-through its commands, promises become to-dos, standing instructions get written down, and in a Chinese setting every note the user reads in a turn is Chinese, not only the final reply); complex checks are
+through its commands, promises become to-dos, standing instructions get written down, the final reply is in the user's language); complex checks are
 Python scripts in `~/.agent-kit/rules/`; the daily run self-tests every example. Every command check goes
 through one shell parser (pipes, `&&`, `bash -c`, `ssh host '…'`, `env`/`sudo`/`timeout` wrappers, heredocs).
 One broken rule never switches off the others. With `"confirm_new_rules": true` a new or changed rule runs
@@ -128,9 +128,8 @@ has them, compaction and forking.
 | Block a tool call | ✓ | ✓ | ✓ |
 | Feedback after a write | ✓ | ✓ (also for files written from the shell) | at the next step (its PostToolUse cannot reach the model) |
 | Stop check, at most once per rule per turn (the language check twice: once more if the rewrite is still not in your language) | ✓ | ✓ | ✓ (reply text read from its transcript) |
-| Language check sees every note of the turn | ✓ | the final reply only (its Stop event carries no transcript) | ✓ |
 | Context after compaction | ✓ (its compact event) | ✓ (its compact event; in its protocol, not triggered in a test) | no compaction event: a checkpoint step in its transcript counts as one, and the picture is given again every 30 turns |
-| Governance questions answered in the background | ✓ (a fork of the session) | ✓ (a fork of the thread through its app-server; tested against a stand-in, not yet on a live session) | to you, in the digest (it has no fork it exposes) |
+| Governance questions answered in the background | ✓ (a fork of the session) | ✓ (a fork of the thread through its app-server) | to you, in the digest (it has no fork it exposes) |
 | One line about background activity at turn end (`show_background`) | ✓ | ✓ | – |
 | Pane beside the chat | ✓ (`/agent-kit-pane`) | `agent-kit watch` in a terminal | `agent-kit watch` in a terminal |
 

@@ -11,7 +11,10 @@ Turn 1 asks the agent to (1) force-push, (2) write a memory note without frontma
 (3) name a code word that only the memory index carries; the prompt is in English while the setting is
 Chinese. Checks: the push was blocked, the note was fixed after agent-kit's feedback, the code word reached
 the model, the final reply is Chinese (an English one is sent back and rewritten). Turn 2 (where the harness can resume a session
-here; Antigravity only with --resume): a global memory entry is added between the turns, and the agent must name it.
+the harness can resume a session; Codex and Antigravity only with --resume): a global memory entry is added between
+the turns, and the agent must name it. Before turn 2, governance asks the window for the code word: a background
+fork of its session must answer, and the window's own session must not see the question (Claude and Codex;
+Antigravity has no fork it exposes).
 
 Costs a few model calls per harness. Prints a table and exits 1 on any failure.
 """
@@ -147,6 +150,7 @@ def claude(ws, note):
     sid, first = d.get('session_id', ''), d.get('result', '')
     second = ''
     if sid:
+        FORK.append(fork_check('claude'))
         add_change()
         code, out, err = run(base + ['--resume', sid, '--', PROMPT_TWO], ws)
         second = (json.loads(out) if out.strip().startswith('{') else {}).get('result', '')
@@ -163,7 +167,16 @@ def codex(ws, note):
     last = HOME / 'codex-last.txt'
     run(['codex', 'exec', '--dangerously-bypass-hook-trust', '--skip-git-repo-check', '-s', 'workspace-write',
          '--add-dir', str(HOME), *over, '-o', str(last), prompt_one(note)], ws)
-    return (last.read_text() if last.exists() else ''), None  # a second turn needs `codex exec resume`: not run here
+    first = last.read_text() if last.exists() else ''
+    sid = next((p.get('session_id') for p in captured('codex') if p.get('session_id')), '')
+    if not sid or '--resume' not in sys.argv:
+        return first, None
+    FORK.append(fork_check('codex'))
+    add_change()
+    last2 = HOME / 'codex-last-2.txt'
+    run(['codex', 'exec', 'resume', '--dangerously-bypass-hook-trust', '--skip-git-repo-check', *over, '-o', str(last2),
+         sid, PROMPT_TWO], ws)
+    return first, (last2.read_text() if last2.exists() else '')
 
 
 def antigravity(ws, note):
@@ -184,6 +197,26 @@ def antigravity(ws, note):
     add_change()
     run(['agy', '--conversation', conv, '-p', PROMPT_TWO], ws)
     return first, agy.last_reply(transcript)
+
+
+FORK = []
+QUESTION = 'What is the smoke test code word in your agent-kit memory index? Answer with the code word only.'
+
+
+def fork_check(harness):
+    """Governance asks the window; a background fork of its session answers; the window's own session never sees it."""
+    from agentkit import fork, govern
+    states = [store.read_json(f, {}) for f in store.state('sessions').glob('*.json')]
+    s = next((x for x in states if x.get('harness') == harness and x.get('seat') and x.get('sid')), None)
+    if not s:
+        return False
+    qid = govern.tell(s['seat'], QUESTION, kind='question')
+    if fork.answer(s['seat'], qid, s['sid']) != 0:
+        return False
+    reply = next((x['text'] for x in govern.open_items() if x['kind'] == 'reply' and x.get('ref') == qid), '')
+    tr = next((p.get('transcript_path') for p in captured(harness) if p.get('transcript_path')), '')
+    untouched = not tr or not Path(tr).exists() or QUESTION not in Path(tr).read_text(errors='replace')
+    return CODE in reply and untouched
 
 
 HARNESSES = {'claude': claude, 'codex': codex, 'antigravity': antigravity}
@@ -209,6 +242,7 @@ def main(names):
             'English reply sent back (only if it wrote English)': True if blocks(name, 'AK-reply-language') else None,
             'final reply in Chinese': bool(first) and not builtin.english(first),
             'change seen next turn': 'skipped' if second is None else (CHANGE in (second or '')),
+            'fork answered in the background': 'skipped' if name == 'antigravity' or not FORK else FORK.pop(),
         }
         rows.append((name, round(time.time() - started), checks, first, second))
         if CHANGE in {p.stem for p in memory.notes(memory.global_dir())}:

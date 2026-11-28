@@ -416,8 +416,7 @@ def english(text):
 
 
 def reply_language(e, ctx):
-    """In a Chinese setting, everything the user reads is Chinese: the final reply and the notes written while
-    the agent worked (a final reply in Chinese does not make up for an hour of English progress notes)."""
+    """In a Chinese setting, the final reply is Chinese (notes written while working may be in any language)."""
     if config.language() != 'zh':
         return None
     said = (ctx.get('state') or {}).get('prompt', '')
@@ -425,12 +424,6 @@ def reply_language(e, ctx):
         return None  # the user asked for English in this message
     if english(e.get('reply', '')):
         return t('rule.reply-language')
-    if 'AK-reply-language' in ((ctx.get('state') or {}).get('stop_blocked') or []):
-        return None  # sent back once already: only the rewritten reply counts, earlier notes cannot be changed
-    others = [x for x in e.get('turn_texts') or [] if x.strip() != e.get('reply', '').strip() and english(x)]
-    if others:
-        sample = clean_reply(others[0]).strip().splitlines()[0][:60]
-        return t('rule.reply-language-turn', n=len(others), sample=sample)
 
 
 def push_ci(e, ctx):
@@ -503,8 +496,8 @@ RULES = [
                   ({'event': 'turn_stop', 'reply': 'ok', 'state': {'prompt': 'why does this always fail'}}, 'pass'),
                   ({'event': 'turn_stop', 'reply': 'ok', 'state': {'prompt': '以后都要跑测试', 'touched_durable': True}}, 'pass')]),
     Rule('AK-reply-language', ['turn_stop'], reply_language, fields=F(
-        reversible='yes, but the user already read it', evidence='replies and progress notes drifted to English during long autonomous work',
-        detect='share of CJK letters in every text of the turn, code and paths left out'),
+        reversible='yes', evidence='final replies drifted to English after long autonomous work',
+        detect='share of CJK letters in the final reply, code, paths and identifiers left out'),
         examples=[]),
     Rule('AK-push-ci', ['turn_stop'], push_ci, action='off', fields=F(
         reversible='yes', evidence='pushes reported as done while CI was red', detect='a push this turn and no CI check after it'),
@@ -534,8 +527,6 @@ def dynamic_examples():
                                 (write('/tmp/notes.txt', governance=False, tier=1), 'pass')],
         'AK-reply-language': [] if config.language() != 'zh' else [
             ({'event': 'turn_stop', 'reply': 'Changes now reach a window the way you chose: each window compares for itself.'}, 'block'),
-            ({'event': 'turn_stop', 'reply': '已修好，测试全过。',
-              'turn_texts': ['Updating the tests: a session is not told about what it wrote itself.', '已修好，测试全过。']}, 'block'),
             ({'event': 'turn_stop', 'reply': '已推送：`git push origin main`，CI 在 https://github.com/x/y/actions 通过。'}, 'pass'),
             ({'event': 'turn_stop', 'reply': 'OK'}, 'pass'),
             ({'event': 'turn_stop', 'reply': '已跑 strategy_contract source_check test_guard ci-status window_registry.py memory_tool.py live_checks.sh，全部通过。'}, 'pass')],

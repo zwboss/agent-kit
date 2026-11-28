@@ -59,22 +59,6 @@ def last_reply(transcript):
     return text
 
 
-def turn_texts(transcript):
-    """The model's texts since the last user input."""
-    out = []
-    for line in tail_lines(transcript):
-        try:
-            d = json.loads(line)
-        except ValueError:
-            continue
-        kind = str(d.get('type') or '').upper()
-        if kind == 'USER_INPUT':
-            out = []
-        elif kind == 'PLANNER_RESPONSE' and str(d.get('content') or '').strip():
-            out.append(str(d['content']))
-    return out
-
-
 def last_checkpoint(transcript):
     """Index of the last CHECKPOINT step (a compacted history) in the transcript tail, or ''."""
     last = ''
@@ -106,7 +90,7 @@ def parse(data):
         if name == 'PostToolUse':
             e['tool']['response'] = data.get('toolResponse') or data.get('toolResult') or data.get('result')
     elif name == 'Stop':
-        e.update(event='turn_stop', reply=last_reply(e['transcript']), turn_texts=turn_texts(e['transcript']),
+        e.update(event='turn_stop', reply=last_reply(e['transcript']),
                  stop_active=bool(data.get('continuationActive')),
                  stop_reason=data.get('terminationReason', ''))
     else:

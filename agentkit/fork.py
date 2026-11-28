@@ -4,8 +4,8 @@ The window itself never sees the question, and its own conversation is not touch
 
 Each harness forks through its own interface: Claude Code `claude -p --resume <id> --fork-session`; Codex its
 app-server's `thread/fork` (a new thread from the window's, read-only sandbox, every approval declined).
-Antigravity has no fork it exposes: there `start` returns False and the question goes to the user in the
-weekly digest. The fork runs as an ephemeral session (AGENT_KIT_EPHEMERAL=1) and changes no files.
+Antigravity forks only in its interactive interface (/fork): there `start` returns False and the question goes
+to the user in the weekly digest. The fork runs as an ephemeral session (AGENT_KIT_EPHEMERAL=1) and changes no files.
 """
 import json
 import os
