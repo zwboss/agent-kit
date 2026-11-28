@@ -468,7 +468,9 @@ def mentioned_paths(c, cwd=''):
     write anything it names."""
     found = []
     raw = re.sub(r'\w+://\S+', ' ', c.raw.replace(c.argv[0], ' ', 1) if c.argv else c.raw)  # not the program, not a URL
-    tokens = [a for a in c.argv[1:] if '://' not in a] + [t for _, t in c.redirects] + \
+    raw = re.sub(r'\$\([^)]*\)|`[^`]*`|[<>]\([^)]*\)', ' ', raw)  # a substitution is checked as a command of its own
+    tokens = [a for a in c.argv[1:] if '://' not in a and '$(' not in a and '`' not in a and '<(' not in a] + \
+        [t for _, t in c.redirects] + \
         re.findall(r'[~\w./-]*/[\w.@+-]+(?:/[\w.@+-]*)*', raw)
     for w in tokens:
         for part in re.split(r'[=:,]', w) if not w.startswith('/') else [w]:
@@ -524,6 +526,8 @@ def touched_paths(c, cwd=''):
     named = python_targets(c, cwd)
     if named is not None:
         return named + redirected
+    if inline_script(c) and not any(a.startswith('-i') for a in c.argv):
+        return [absolute('.', cwd)] + redirected  # where it runs: the paths in its text are not told apart
     if c.name in READ_COMMANDS and c.name != 'sort':
         return redirected  # cat, echo, grep... write only where redirected; heredoc text is data, a substitution is its own command
     if c.opaque:
@@ -567,14 +571,18 @@ def is_command(text):
     return True
 
 
+INTERPRETERS = re.compile(r'python[\d.]*|node|ruby|perl|php|Rscript|julia|osascript')
+
+
 def python_code(c):
-    """The code a python command runs from its command line: `-c CODE`, or a heredoc fed to `python -`; else None."""
+    """The code a python command runs from its command line: `-c CODE`, or a heredoc fed to the interpreter as its
+    script (`python3 -`, `python3 -I -`, `python3 <<EOF`); else None."""
     if not re.fullmatch(r'python[\d.]*', c.name):
         return None
     if '-c' in c.argv:
         return ' '.join(c.argv[c.argv.index('-c') + 1:])
-    if any(op.startswith('<<') for op, _ in c.redirects) and (len(c.argv) == 1 or c.argv[1] == '-'
-                                                             or c.argv[1].startswith('-') and len(c.argv) == 2):
+    rest = [a for a in c.argv[1:] if a != '-']
+    if any(op.startswith('<<') for op, _ in c.redirects) and all(a.startswith('-') and a not in ('-m',) for a in rest):
         return c.raw  # a heredoc fed to the interpreter: its body is in the raw text
     return None
 
@@ -585,19 +593,40 @@ def python_reads_only(c):
     return code is not None and not PY_WRITES.search(code)
 
 
-PY_TARGET = re.compile(r"(?:Path|open|expanduser|unlink|remove|rmtree|makedirs|mkdir|to_\w+|savefig|savez?)"
-                       r"\(\s*[rbf]?['\"]([^'\"\n]+)['\"]")  # calls whose first argument is where they write
+LIT = r"""[rbf]{0,2}['"]([^'"\n]+)['"]"""
+WMODE = r"""\s*,\s*(?:mode\s*=\s*)?[rbf]?['"][rbt]*[wax+]"""
+PATH_WRITE = r'\.(?:write_text|write_bytes|touch|mkdir|unlink|rmdir|rename|replace|symlink_to|hardlink_to|' \
+             r"""open\(\s*['"][rbt]*[wax+])"""
+PY_FIRST = re.compile(r'(?:os\.remove|os\.unlink|os\.rmdir|shutil\.rmtree|os\.makedirs|os\.mkdir|\.to_(?:csv|parquet|pickle|'
+                      r'json|excel|feather|hdf)|savefig|np\.save|np\.savez\w*|\.save)\(\s*' + LIT)
+PY_SECOND = re.compile(r'(?:shutil\.(?:copy\w*|move)|os\.(?:rename|replace))\([^,]+,\s*' + LIT)
+PY_OPEN = re.compile(r'open\(\s*' + LIT + WMODE)
+PY_PATH = re.compile(r'Path\(\s*' + LIT + r'\s*\)' + PATH_WRITE)
+PY_VAR = re.compile(r'(\w+)\s*=\s*(?:Path\(\s*)?' + LIT)
 
 
 def python_targets(c, cwd):
-    """Where writing python code writes: the paths its writing calls name literally, else the directory it runs
-    in (a path built in a variable is not followed; the guarded-path checks still read the raw text). None: not
-    python code given on the command line."""
+    """Where writing python code writes: the paths its writing calls name, literally or through a variable set
+    to a literal (an open for writing, a Path written to, to_csv, savefig, a removal, a copy's or move's
+    destination). A path that is only read or only part of the text written is not one. When no target can be
+    told, the directory it runs in. None: not python code given on the command line."""
     code = python_code(c)
     if code is None:
         return None
-    found = [m for m in PY_TARGET.findall(code) if '/' in m or re.search(r'\.\w{1,5}$', m)]
-    return [absolute(m, cwd) for m in found] or [absolute('.', cwd)]
+    found = [m for rx in (PY_OPEN, PY_PATH, PY_FIRST, PY_SECOND) for m in rx.findall(code)]
+    for var, value in PY_VAR.findall(code):
+        if re.search(r'open\(\s*' + re.escape(var) + WMODE, code) or \
+                re.search(r'(?:\b' + re.escape(var) + r'|Path\(\s*' + re.escape(var) + r'\s*\))' + PATH_WRITE, code):
+            found.append(value)
+    found = [m for m in found if '/' in m or re.search(r'\.\w{1,6}$', m)]
+    return [absolute(m, cwd) for m in dict.fromkeys(found)] or [absolute('.', cwd)]
+
+
+def inline_script(c):
+    """Another interpreter running code given on its command line (-e, or a heredoc): what it writes is not
+    told by the words in it."""
+    return (bool(INTERPRETERS.fullmatch(c.name)) and not c.name.startswith('python')
+            and ('-e' in c.argv or any(op.startswith('<<') for op, _ in c.redirects)))
 
 
 PY_WRITES = re.compile(r"open\([^)]*,\s*(?:mode\s*=\s*)?['\"][rbt]*[wax+]|\.write\(|write_(?:text|bytes)|\bunlink\(|os\.remove|"

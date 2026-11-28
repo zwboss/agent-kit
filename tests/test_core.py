@@ -1023,6 +1023,13 @@ class Core(Home):
                 (f'echo $(rm -rf {self.project}/build)', 2),                 # what a substitution runs is checked
                 (f'cd {lab} && cmake -G Ninja -DCMAKE_CXX_COMPILER=/usr/bin/c++ {self.project}', 0),  # a build writes here
                 (f"sed -i '' 's/a/b/' {self.project}/a.py", 2),
+                # a doc rewritten in this window's repository: read from elsewhere, a path from another machine in
+                # its text; only the file opened for writing is where it writes
+                (f"cd {lab} && python3 -I - <<'EOF'\nsrc=open('{self.project}/design.md').read()\n"
+                 f"src=src.replace('draft', 'final') + '''\n| advisers | `/home/someone/research/design/advisers/` |\n'''\n"
+                 f"open('docs/design.md','w').write(src)\nEOF", 0),
+                (f"cd {lab} && python3 -I - <<'EOF'\nout = '{self.project}/copy.md'\nwith open(out, 'w') as f: f.write('x')\nEOF", 2),
+                (f"cd {lab} && python3 - <<'EOF'\nfrom pathlib import Path\np = Path('{self.project}/n.md'); p.write_text('x')\nEOF", 2),
                 (f'export X={self.project}/y', 0),
                 (f'touch {lab}/ok.txt', 0)):
             _, err, code = self.bash(cmd, 's2', lab)
