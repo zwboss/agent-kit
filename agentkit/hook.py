@@ -487,11 +487,12 @@ def on_after_tool(e, s, ctx):
     if tl.get('kind') == 'shell':
         ctx['response'] = tl.get('response')
         shell_effects(tl.get('command', ''), s, ctx)
+    told = s.pop('notes', [])  # warnings: said, without stopping the agent
     if e['harness'] == 'antigravity':  # PostToolUse cannot reach the model: hold for the next step
-        for f in feedback:
+        for f in feedback + told:
             session.queue(s, f)
         return {}
-    return {'feedback': feedback, 'inject': session.take(s)}
+    return {'feedback': feedback, 'inject': told + session.take(s)}
 
 
 def after_write(p, s, ctx, me, tl):
@@ -504,8 +505,9 @@ def after_write(p, s, ctx, me, tl):
     if d is not None:
         s['touched_durable'] = True
         if config.feature('memory'):
-            problems, ok = memory.after_write(p)
+            problems, told, ok = memory.after_write(p)
             out += problems
+            s.setdefault('notes', []).extend(told)
             if ok:
                 keep(ctx, p, f'memory: {Path(p).name}')
                 keep(ctx, d / 'MEMORY.md', 'memory index')

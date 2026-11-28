@@ -205,6 +205,10 @@ M = {
     'adopt.accepted': ("验收通过（{n} 项）。", "Acceptance passed ({n} check(s))."),
     'daily.checks': ("自检没通过（每日任务运行的 adopt.checks）：", "Self-checks that failed (adopt.checks, run daily):"),
     'doctor.seats': ("登记的窗口（安装后收到过钩子的才算切换完成；没有的，等它下一次动作，或重启它）：", "Registered windows (switched once a hook came from them after the install; for the rest, wait for their next action or restart them):"),
+    'todo.approved-n': ("共批准 {n} 条。", "{n} approved."),
+    'adopt.todos-undone': ("{seat} 有 {n} 条迁过来的待办没写怎样算做完（verify / due / waiting 至少一项），请补上：", "{seat}: {n} adopted to-do(s) say neither verify, due nor waiting; add one:"),
+    'init.data-exists': ("数据目录 {home} 已存在（上次安装于 {at}，全局记忆 {mem} 条，{seats} 个窗口），沿用其中的内容。", "The data directory {home} exists already (installed {at}, {mem} global memory entries, {seats} windows): it is used as it is."),
+    'doctor.size-exempt': ("不限（策略 norms_size_exempt）", "no budget (policy norms_size_exempt)"),
     'init.uninstalled': ('已卸载插件和定时任务；数据还在 {home}（要删就自己删）。', 'Plugin and schedule removed; your data stays in {home} (delete it yourself if you want).'),
     # cli
     'cli.description': ('agent-kit：规则从纠错里长出来，记忆保持干净，待办每天核对。', 'agent-kit: rules that grow from corrections, clean memory, to-dos checked daily.'),

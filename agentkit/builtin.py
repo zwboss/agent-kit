@@ -210,7 +210,7 @@ def shell_touches(cmd, guarded, cwd, skip=None, also=None):
             named = shell.touched_paths(c, here)
         for p in named:
             hits += under(p, guarded) + ([also(p)] if also and also(p) else [])
-        if (skip and skip(c) and not c.opaque) or (c.name in shell.KNOWN_ARGS and not c.opaque):
+        if (skip and skip(c) and not c.opaque) or (c.name in shell.KNOWN_ARGS and not c.opaque) or shell.python_reads_only(c):
             continue  # the paths such a command changes are known: a path it only reads is fine
         h = str(store.home())
         for g in guarded:  # a guarded path written with ~ or $HOME inside quotes or a script

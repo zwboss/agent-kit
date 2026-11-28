@@ -461,6 +461,8 @@ def touched_paths(c, cwd=''):
     their targets (and a move's sources, which disappear), for anything else every path it names."""
     redirected = [absolute(t, cwd) for op, t in c.redirects if '>' in op and t not in ('/dev/null', '/dev/stderr', '/dev/stdout')
                   and not (op.endswith('&') and t.isdigit())]
+    if python_reads_only(c):
+        return redirected
     if c.opaque:
         return mentioned_paths(c, cwd) + redirected
     if c.name in WRITERS_LAST | WRITERS_ALL | {'dd', 'sed', 'perl'}:
@@ -471,6 +473,18 @@ def touched_paths(c, cwd=''):
             out = mentioned_paths(c, cwd)
         return out + redirected
     return mentioned_paths(c, cwd) + redirected
+
+
+def python_reads_only(c):
+    """`python -c CODE` whose code opens nothing for writing and calls nothing that writes."""
+    if not re.fullmatch(r'python[\d.]*', c.name) or '-c' not in c.argv or '<<' in c.raw:
+        return False
+    return not PY_WRITES.search(' '.join(c.argv[c.argv.index('-c') + 1:]))
+
+
+PY_WRITES = re.compile(r"open\([^)]*,\s*(?:mode\s*=\s*)?['\"][rbt]*[wax+]|\.write|write_(?:text|bytes)|unlink|remove|rename|replace\(|rmtree|"
+                       r'mkdir|makedirs|touch|dump\(|copy|move|chmod|chown|symlink|link_to|subprocess|system\(|popen|exec|'
+                       r'truncate|set_config|update_json|__import__|importlib', re.I)
 
 
 def write_targets(c, cwd=''):

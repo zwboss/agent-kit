@@ -36,7 +36,8 @@ ALIASES = {'project': 'fact', 'feedback': 'decision'}
 STALE_KEYS = ('verify', 'expires', 'source', 'evidence')
 APPEND = re.compile(r'已改为|改为了|之前是|此前的规则|已被取代|已推翻|superseded|replaces the earlier|previously|no longer applies|'
                     r'was changed to', re.I)
-TODO = re.compile(r'^\s*[-*\s]*\**\s*(Next|TODO|下一步|待办)\**\s*[:：]|\bnext steps?\b|\bTODO\b|待处理|尚未完成', re.I)
+TODO = re.compile(r'^\s*[-*\s]*\**\s*(Next|TODO|下一步|待办)\**\s*[:：]|\bnext steps?\b|(?-i:\bTODO\b)|待处理|尚未完成', re.I)
+CODE = re.compile(r'`[^`]*`')
 DIRECTIVE = re.compile(r'不要|不能|禁止|必须|一律|务必|绝不|\b[Nn]ever\b|\b[Aa]lways\b|\b[Mm]ust\b')
 SECRET = re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{30,}\b|'
                     r'\bsk-[A-Za-z0-9_-]{20,}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}\b')
@@ -211,7 +212,7 @@ def lint(d):
         for m in APPEND.finditer(body):
             warnings.append(t('memory.append', f=p.name, line=body[:m.start()].count('\n') + 1, word=m.group(0)))
         for n, line in enumerate(body.splitlines(), 1):
-            m = TODO.search(line)
+            m = TODO.search(CODE.sub(' ', line))  # identifiers in `code` are names, not to-dos
             if m:
                 warnings.append(t('memory.todo', f=p.name, line=n, word=m.group(0).strip()))
             if not glob and typ != 'decision' and DIRECTIVE.search(line):
@@ -254,8 +255,9 @@ def rule_problems(p, fm):
 
 
 def after_write(path):
-    """Index and check a store after one of its entries was written. Returns (problems for the writer, ok):
-    `ok` is False when the entry itself has an error (a secret, a bad header...), and then it is not committed."""
+    """Index and check a store after one of its entries was written. Returns (errors, notes, ok): errors must be
+    fixed now; notes (warnings, similar or superseded entries) are told without stopping the agent. `ok` is
+    False when the entry itself has an error (a secret, a bad header...), and then it is not committed."""
     d = store_of(path)
     if d is None:
         return [], False
@@ -265,17 +267,18 @@ def after_write(path):
     files = {q.name for q in notes(d)}
     mine = [x for x in errors if x.startswith((name + ':', name + '：', name + ' ')) or f' {name}:' in x]
     store_wide = [x for x in errors if not any(f in x for f in files)]  # too many entries, an index out of date...
-    problems = mine + store_wide + [w for w in warnings if w.startswith(name)]
+    problems = mine + store_wide
+    notes_ = [w for w in warnings if w.startswith(name)]
     p = Path(path)
     if p.exists():
-        problems += similar(p)
+        notes_ += similar(p)
         if not mine and is_global(d) and triggered(parse(p)[0]):
             from . import rules
             fails = rules.self_test(only={p.stem})
             problems += [t('memory.rule-example-fails', f=name, expect=e, ex=ex) for _, e, ex in fails]
             mark_health(p, bool(fails))
             mine += fails
-    return problems + superseded(p), not mine and not store_wide
+    return problems, notes_ + superseded(p), not mine and not store_wide
 
 
 def mark_health(p, failing):
@@ -365,10 +368,13 @@ def names(d):
     return sorted(p.stem for p in notes(d))
 
 
+RECALL_VERSION = 2  # files only: a directory would match every command under it
+
+
 def mentions(d):
     d = Path(d)
     cache = store.state('recall', hashlib.sha1(str(d).encode()).hexdigest()[:12] + '.json')
-    stamp = [[p.name, p.stat().st_mtime] for p in notes(d)]
+    stamp = [RECALL_VERSION] + [[p.name, p.stat().st_mtime] for p in notes(d)]  # a new matching rule redoes the map
     c = store.read_json(cache, {})
     if c.get('stamp') == stamp:
         return c.get('map', {})
@@ -380,7 +386,7 @@ def mentions(d):
         found = set()
         for a, b in MENTION.findall(body):
             m = (a or b).rstrip('.,;:)')
-            if '/' in m or re.search(r'\.\w{1,5}$', m):
+            if re.search(r'\.\w{1,5}$', m):
                 found.add(m)
         if found:
             out[p.name] = {'mentions': sorted(found), 'name': (fm or {}).get('name', p.stem),

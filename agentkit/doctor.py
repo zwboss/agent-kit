@@ -51,7 +51,7 @@ def lines(cwd=None):
     out.append(f'  norms.md: {len(gn.read_text()) if gn.exists() else 0}/{cap}')
     root = seats.project_root(cwd or os.getcwd())
     for f in norms.project_files(root):
-        out.append(f'  {f}: {len(f.read_text())}/{config.budget("project_norms")}')
+        out.append(f'  {f}: {len(f.read_text())}/' + (t('doctor.size-exempt') if norms.size_exempt(f) else str(config.budget('project_norms'))))
     for d in memory.all_stores():
         plain = [p for p in memory.notes(d) if not memory.triggered(memory.parse(p)[0])]
         out.append(f'  {d}: {len(plain)}/{config.budget("memory_notes")} {t("doctor.notes")}')

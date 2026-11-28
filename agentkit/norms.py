@@ -57,6 +57,12 @@ def kind(path, project_root=None):
     return None
 
 
+def size_exempt(p):
+    """Norm files whose size is fixed elsewhere (policy "norms_size_exempt", globs): checked for cleanliness only."""
+    import fnmatch
+    return any(fnmatch.fnmatch(str(Path(p).expanduser()), str(config.expand(g))) for g in config.policy().get('norms_size_exempt') or [])
+
+
 def problems(path, which):
     p = Path(path)
     try:
@@ -68,7 +74,7 @@ def problems(path, which):
         which = 'project'  # the user's own text outside the block: cleanliness only, no size budget
         cap = None
     else:
-        cap = config.budget('global_norms' if which == 'global' else 'project_norms')
+        cap = None if size_exempt(p) else config.budget('global_norms' if which == 'global' else 'project_norms')
     out = []
     if cap and len(text) > cap:
         out.append(t('norms.too-big', f=p.name, n=len(text), cap=cap))

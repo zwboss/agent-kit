@@ -80,23 +80,45 @@ def todo_plan():
     return out
 
 
+def undone(plan):
+    """{seat: [titles]} of adopted items that say neither verify, due nor waiting: the to-do check wants one."""
+    out = {}
+    for seat, block in plan:
+        if not any(re.match(r'\s+(verify|due|waiting):', line) for line in block[1:]):
+            out.setdefault(seat or '-', []).append(block[0][len('- [ ] '):].strip()[:100])
+    return out
+
+
 def split_todos():
-    """Write each adopted item into its window's to-do file, once (an item already there by title is skipped).
-    Verify commands are not approved here: the daily check lists them for the user to approve once."""
+    """Write each adopted item into its window's to-do file, once: an item taken over before is never taken
+    again (done and deleted since, it stays done), nor one already there by title. Verify commands are not
+    approved here: the daily check lists them for the user to approve once. Returns ({seat: count written},
+    {seat: [titles written without a done-when]})."""
+    import hashlib
     from . import todo
-    written = {}
+    written, missing = {}, {}
+    cfg = config.config()
+    taken = set(cfg.get('todos_adopted') or [])
+    if cfg.get('installed') and 'todos_adopted' not in cfg:
+        # installed before this record existed: that install took every item then in the files
+        taken |= {hashlib.sha1(b[0][len('- [ ] '):].strip().encode()).hexdigest()[:16] for _, b in todo_plan()}
     for seat, block in todo_plan():
         if not seat:
             continue
         f = todo.file_of(seat)
         have = {it['title'] for it in todo.parse(f)}
         title = block[0][len('- [ ] '):].strip()
-        if title in have:
+        key = hashlib.sha1(title.encode()).hexdigest()[:16]
+        if title in have or key in taken:
+            taken.add(key)
             continue
+        taken.add(key)
         old = f.read_text() if f.exists() else ''
         store.write_text(f, old.rstrip('\n') + ('\n' if old.strip() else '') + '\n'.join(block) + '\n')
         written[seat] = written.get(seat, 0) + 1
-    return written
+        missing.update({k: missing.get(k, []) + v for k, v in undone([(seat, block)]).items()})
+    config.set_config(todos_adopted=sorted(taken))
+    return written, missing
 
 
 # ------------------------------------------------------------------ scheduled jobs
@@ -185,7 +207,9 @@ def preview(settings):
     pats = spec().get('hooks') or []
     hooks = [f"{ev}: {h.get('command', '')}" for ev, entries in (settings.get('hooks') or {}).items()
              for e in entries for h in e.get('hooks', []) if any(p in h.get('command', '') for p in pats)]
-    per = Counter(seat for seat, _ in todo_plan())
+    plan = todo_plan()
+    per = Counter(seat for seat, _ in plan)
     return {'replace_hooks': hooks, 'todos': {k or '-': v for k, v in per.items()},
+            'todos_without_done_when': undone(plan),
             'stop_jobs': spec().get('jobs') or [], 'daily_checks': spec().get('checks') or [],
             'acceptance': spec().get('acceptance') or []}

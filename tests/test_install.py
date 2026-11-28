@@ -270,5 +270,39 @@ json.dump(d, open(f, 'w'), indent=2)
         self.assertEqual(claude_md.read_text(), norms_before)
 
 
+    def test_the_preview_names_what_needs_care_and_a_second_install_keeps_done_items_done(self):
+        import os
+        from agentkit import todo
+        settings, prof = self.machine()
+        before = settings.read_bytes()
+        os.environ['CLAUDECODE'] = '1'
+        plan = json.loads(self.cli('init', '--plan', '--profile', str(prof))[1])
+        self.assertIsNone(plan['data_dir_exists'])
+        self.assertEqual(plan['adopt']['todos_without_done_when'], {})
+        q = Path(self.tmp / 'home' / '.claude' / 'memory' / 'todos.md')
+        q.write_text(q.read_text() + '- [ ] an item that says nothing about done\n')
+        plan = json.loads(self.cli('init', '--plan', '--profile', str(prof))[1])
+        self.assertEqual(plan['adopt']['todos_without_done_when'], {'name:boss': ['[ghost] an item that says nothing about done']})
+        code, out, _ = self.cli('init', '--yes', '--profile', str(prof))
+        self.assertIn('say neither verify, due nor waiting', out)
+        f = todo.file_of('name:builder')
+        f.write_text('')                                                # done and deleted
+        plan = json.loads(self.cli('init', '--plan', '--profile', str(prof))[1])
+        self.assertTrue(plan['data_dir_exists']['installed'])
+        code, out, _ = self.cli('init', '--yes', '--profile', str(prof))
+        self.assertEqual(code, 0, out)
+        self.assertIn('exists already', out)
+        self.assertEqual(todo.parse(f), [])                             # not taken over a second time
+        from agentkit import config
+        cfg = config.config()
+        cfg.pop('todos_adopted')                                        # an install from before the record existed
+        from agentkit import store
+        store.write_json(store.path('config.json'), cfg)
+        self.assertEqual(self.cli('init', '--yes', '--profile', str(prof))[0], 0)
+        self.assertEqual(todo.parse(f), [])                             # it took them all then
+        self.assertEqual(self.cli('uninstall')[0], 0)
+        self.assertEqual(settings.read_bytes(), before)                  # two installs, still back to every byte
+
+
 if __name__ == '__main__':
     unittest.main()

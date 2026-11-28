@@ -52,14 +52,17 @@ def default_harnesses():
 
 
 def load_profile(src):
-    """Copy a profile (policy.json, config.json, rules/*.py) into the data directory; git keeps what was there."""
+    """Copy a profile (policy.json, rules/*.py) into the data directory, and merge its config.json into the one
+    there: the install's own records (what it replaced, backed up and took over) must survive a second run.
+    git keeps what was there."""
     src = Path(src).expanduser()
     store.ensure_repo()
     copied = []
-    for name in ('policy.json', 'config.json'):
-        if (src / name).exists():
-            store.write_text(store.path(name), (src / name).read_text())
-            copied.append(store.path(name))
+    if (src / 'policy.json').exists():
+        store.write_text(store.path('policy.json'), (src / 'policy.json').read_text())
+        copied.append(store.path('policy.json'))
+    if (src / 'config.json').exists():
+        config.set_config(**store.read_json(src / 'config.json', {}))
     for f in sorted((src / 'rules').glob('*.py')) if (src / 'rules').is_dir() else []:
         store.write_text(store.path('rules', f.name), f.read_text())
         copied.append(store.path('rules', f.name))
@@ -133,10 +136,21 @@ def plan(harnesses=None):
                        {'value': 'none', 'label': t('init.daily-none'), 'description': t('init.daily-none-desc')}]}]
     qs = [q for q in qs if q['id'] not in preset]
     out = {'harnesses': hs, 'data_dir': str(store.home()), 'repo': str(store.REPO), 'existing': ex, 'questions': qs,
-           'preset': preset, 'language': config.language()}
+           'preset': preset, 'language': config.language(), 'data_dir_exists': existing_data()}
     if adopt.spec():
         out['adopt'] = adopt.preview(claude_settings())
     return out
+
+
+def existing_data():
+    """What an earlier install left in the data directory (kept and used again), or None."""
+    if not (store.home() / '.git').exists():
+        return None
+    cfg = store.read_json(store.path('config.json'), {})
+    d = memory.global_dir()
+    seats_dir = store.path('seats')
+    return {'installed': cfg.get('installed', ''), 'global_memory': len(list(d.glob('*.md'))) if d.exists() else 0,
+            'seats': len([p for p in seats_dir.iterdir() if p.is_dir()]) if seats_dir.exists() else 0}
 
 
 # ------------------------------------------------------------------ Claude Code settings
@@ -599,6 +613,10 @@ def apply(harnesses=None, manage=True, daily='09:00', dry=False, shells=True):
         out.append(schedule(daily, True)[1])
         return out
     out = []
+    earlier = existing_data()
+    if earlier:
+        out.append(t('init.data-exists', home=store.home(), at=earlier['installed'] or '-', mem=earlier['global_memory'],
+                     seats=earlier['seats']))
     store.ensure_repo()
     if not store.path('config.json').exists():
         store.write_json(store.path('config.json'), {'language': 'auto'})
@@ -614,8 +632,11 @@ def apply(harnesses=None, manage=True, daily='09:00', dry=False, shells=True):
     memory.global_dir().mkdir(parents=True, exist_ok=True)
     if manage:
         out += consolidate(hs) if (existing(hs)['norms'] or existing(hs)['memory']) else []
-        for seat, n in adopt.split_todos().items():
+        written, missing = adopt.split_todos()
+        for seat, n in written.items():
             out.append(t('adopt.todos', n=n, seat=seat))
+        for seat, titles in missing.items():  # a reminder, not a failed step
+            out.append('.. ' + t('adopt.todos-undone', seat=seat, n=len(titles)) + ''.join(f'\n   - {x}' for x in titles))
     shells_ok = {}
     for name, ok, msg in install_shells(hs) if shells else []:
         out.append(f"{'OK ' if ok else '!! '}{name}: {msg}")

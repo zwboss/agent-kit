@@ -275,8 +275,9 @@ class Core(Home):
         twin = d / 'deploy-target-releases.md'
         twin.write_text(NOTE.format(name='deploy-target-releases', desc='Where releases go first', type='fact',
                                     extra='source: me', body='staging'))
-        _, err, _ = self.write(twin)
-        self.assertIn('close to the existing', err)
+        out, _, code = self.write(twin)
+        self.assertIn('close to the existing', out)                    # said as context
+        self.assertEqual(code, 0)
 
     def test_secrets_and_other_sessions_files_are_not_committed(self):
         self.start()
@@ -339,6 +340,12 @@ class Core(Home):
         self.bash('vim tools/run.sh')
         out, _, _ = self.bash('vim tools/run.sh', post=True)
         self.assertIn('run-script', out)
+        m = d / 'workspace.md'
+        m.write_text(NOTE.format(name='workspace', desc='Where the code lives', type='fact', extra='source: user',
+                                 body='Everything is under `~/code/` and `~/code/app`.'))
+        memory.index(d)
+        out, _, _ = self.bash('cd ~/code/app && ls', post=True)
+        self.assertNotIn('workspace', out)                             # a directory is not a reason to recall
 
     def test_global_memory_is_rendered_and_changes_reach_running_sessions(self):
         self.start()
@@ -605,6 +612,13 @@ class Core(Home):
         _, err, code = self.bash(f'echo "{{}}" > {self.home()}/state/paused.json')
         self.assertEqual(code, 2)
         self.assertIn('AK-internal-files', err)
+        cfg = f'{self.home()}/config.json'
+        _, _, code = self.bash(f"python3 -c \"import json; print(json.load(open('{cfg}')))\"")
+        self.assertEqual(code, 0)                                      # code that only reads it
+        for write in (f"open('{cfg}', 'w').write('x')", f"__import__('os').remove('{cfg}')",
+                      f"__import__('pathlib').Path('{cfg}').write_text('x')"):
+            _, err, code = self.bash(f'python3 -c "{write}"')
+            self.assertEqual(code, 2, write)
 
     def test_policy_protection(self):
         self.start()
@@ -821,6 +835,48 @@ class Core(Home):
         self.assertEqual([m['text'][:16] for m in rest], ['message number 1', 'message number 2'])
 
     # ------------------------------------------------------------------ the daily run
+
+    def test_a_memory_warning_is_told_without_stopping_the_agent(self):
+        self.start()
+        self.govern_here()
+        from agentkit import memory
+        d = memory.seat_dir(self.me())
+        d.mkdir(parents=True, exist_ok=True)
+        n = d / 'rules-seen.md'
+        n.write_text(NOTE.format(name='rules-seen', desc='Which rule caught the promise', type='fact', extra='source: user',
+                                 body='The rule `AK-promise-todo` caught it; the todo file is fine.'))
+        out, err, code = self.write(n)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn('to-do', out + err)                           # a name in `code` and a plain "todo" are not to-dos
+        n.write_text(NOTE.format(name='rules-seen', desc='Which rule caught the promise', type='fact', extra='source: user',
+                                 body='TODO: check the other rules too.'))
+        out, err, code = self.write(n)
+        self.assertEqual(code, 0, err)                                 # a warning does not stop the agent
+        self.assertIn('looks like a to-do', out)                       # it is said, as context
+
+    def test_pending_verify_commands_are_approved_before_any_daily_run(self):
+        self.start()
+        self.govern_here()
+        from agentkit import todo
+        f = todo.file_of(self.me())
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text('- [ ] ship it\n  verify: test -f /tmp/shipped\n- [ ] decide\n  waiting: user\n')
+        self.assertEqual(todo.pending(), ['test -f /tmp/shipped'])
+        self.prompt('yes approve the pending checks')
+        code, out, _ = self.cli('todo', 'approve', '--pending', '--quote', 'yes approve the pending checks')
+        self.assertEqual(code, 0, out)
+        self.assertIn('1 approved', out)
+        self.assertTrue(todo.approved('test -f /tmp/shipped'))
+        self.assertEqual(todo.pending(), [])
+
+    def test_a_norm_file_fixed_elsewhere_has_no_size_budget(self):
+        self.start()
+        from agentkit import norms
+        big = self.project / 'AGENTS.md'
+        big.write_text('# Contract\n' + '- a line of the contract\n' * 300)
+        self.assertTrue(any('over the limit' in x for x in norms.problems(big, 'project')))
+        self.policy(norms_size_exempt=[str(big)])
+        self.assertEqual([x for x in norms.problems(big, 'project') if 'over the limit' in x], [])
 
     def test_daily_run(self):
         self.start()

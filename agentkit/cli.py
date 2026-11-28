@@ -344,11 +344,11 @@ def cmd_todo(a):
             return 1
         cmds = [x for x in (a.seat, a.text) if x]
         if a.pending:
-            cmds += [x.get('cmd') or x['output'] for x in store.read_json(store.state('daily.json'), {}).get('todo', [])
-                     if x['state'] == 'unapproved']
+            cmds += [c for c in todo.pending() if c not in cmds]
         for c in cmds:
             todo.approve(c)
             print(t('todo.approved', cmd=c[:120]))
+        print(t('todo.approved-n', n=len(cmds)))
         return 0
     if a.action == 'assign':
         seat = resolve_seat(a.seat)

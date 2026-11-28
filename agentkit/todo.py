@@ -111,6 +111,22 @@ def approve(cmd):
             c['approved_commands'].append(digest)
 
 
+def pending():
+    """Verify commands not approved yet, read from the to-do files and memory as they are now (no daily run
+    needed before an approval)."""
+    from . import memory
+    out = []
+    for f in all_files():
+        for it in parse(f):
+            if it.get('verify') and not approved(it['verify']) and it['verify'] not in out:
+                out.append(it['verify'])
+    for d in memory.all_stores():
+        for _, cmd in memory.verify_commands(d):
+            if not approved(cmd) and cmd not in out:
+                out.append(cmd)
+    return out
+
+
 def all_files():
     root = store.path('seats')
     return sorted(p / 'todo.md' for p in root.iterdir() if (p / 'todo.md').exists()) if root.exists() else []
