@@ -9,8 +9,9 @@ What a session is given, and when (windows are expected to stay open for a long 
                   index, to-dos, messages, and for governance the inbox;
   after compaction what the harness does not restore by itself: duty, memory index, a pointer to the
                   to-dos (norms come back natively);
-  every message   only what changed: norms, global memory, this seat's memory or to-dos changed by
-                  someone else, new messages.
+  every message   only what changed: norms, global memory, this window's memory, to-dos or duty changed
+                  by anyone but this session (each session compares the files with what it was shown), new
+                  messages.
 Before each user message the core checks that the base picture was given since the last start or
 compaction, and gives it then if not (a hook that failed, a harness without that event).
 
@@ -18,6 +19,7 @@ The core fails open: any internal error lets the agent continue and is written t
 so a bug in agent-kit never stops someone's work. `agent-kit off` pauses everything except logging.
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -187,18 +189,68 @@ def daily_lines(ctx, s):
     return [t('daily.todo-changed') + ''.join(f"\n- [{x['state']}] {x['title']} ({x['output'] or '-'})" for x in rows)]
 
 
-def global_changes(s):
-    """Global memory entries added or removed since this session last looked: one line, or nothing."""
-    now = memory.names(memory.global_dir())
-    before = s.get('global_seen')
-    s['global_seen'] = now
+def view(ctx):
+    """What this session has been shown of the shared files: a fingerprint per global and own memory entry,
+    the titles of its to-dos, its duty. Compared before each user message, whoever changed them and however
+    (another session's tool, a shell command, an editor, the daily run)."""
+    files = {}
+    for d in [memory.global_dir()] + ([memory.seat_dir(ctx['seat'])] if ctx['seat'] else []):
+        for f in memory.notes(d):
+            files[os.path.realpath(f)] = fingerprint(f)
+    return {'files': files, 'todo': [it['title'] for it in todo.mine(ctx['seat'])] if ctx['seat'] else [],
+            'duty': seats.duty(ctx['seat']) if ctx['seat'] else ''}
+
+
+def fingerprint(f):
+    try:
+        return hashlib.sha1(Path(f).read_bytes()).hexdigest()[:12]
+    except OSError:
+        return ''
+
+
+def view_changes(s, ctx):
+    """One line per kind of change since this session last looked; nothing on the first look."""
+    now, before = view(ctx), s.get('view')
+    s['view'] = now
     if before is None:
         return []
-    added, gone = sorted(set(now) - set(before)), sorted(set(before) - set(now))
-    if not added and not gone:
-        return []
-    return [t('memory.global-changed', added=', '.join(added) or '-', gone=', '.join(gone) or '-',
-              index=memory.global_dir() / 'MEMORY.md')]
+    out = []
+    glob = os.path.realpath(memory.global_dir())
+    for label, inside in (('global', lambda f: f.startswith(glob + '/')), ('mine', lambda f: not f.startswith(glob + '/'))):
+        old = {f: h for f, h in before.get('files', {}).items() if inside(f)}
+        new = {f: h for f, h in now['files'].items() if inside(f)}
+        added = sorted(Path(f).stem for f in new if f not in old)
+        changed = sorted(Path(f).stem for f in new if f in old and new[f] != old[f])
+        gone = sorted(Path(f).stem for f in old if f not in new)
+        if added or changed or gone:
+            out.append(t(f'view.{label}', added=', '.join(added) or '-', changed=', '.join(changed) or '-',
+                         gone=', '.join(gone) or '-', dir=memory.global_dir() if label == 'global' else memory.seat_dir(ctx['seat'])))
+    added = [x for x in now['todo'] if x not in before.get('todo', [])]
+    gone = [x for x in before.get('todo', []) if x not in now['todo']]
+    if added or gone:
+        out.append(t('view.todo', added='; '.join(added) or '-', gone='; '.join(gone) or '-', file=todo.file_of(ctx['seat'])))
+    if now['duty'] != before.get('duty', '') and now['duty']:
+        out.append(t('view.duty', duty=now['duty']))
+    for line in out:
+        activity.log(ctx['seat'], 'changed', line)
+    return out
+
+
+def saw_own_write(s, ctx, p):
+    """This session wrote `p` itself: it already knows, so the next comparison does not report it."""
+    v = s.get('view')
+    if v is None or not ctx['seat']:
+        return
+    key = os.path.realpath(p)
+    store_dir = memory.store_of(p)
+    if store_dir is not None and os.path.realpath(store_dir) in (os.path.realpath(memory.global_dir()),
+                                                                 os.path.realpath(memory.seat_dir(ctx['seat']))):
+        if Path(p).exists():
+            v['files'][key] = fingerprint(p)
+        else:
+            v['files'].pop(key, None)
+    if key == os.path.realpath(todo.file_of(ctx['seat'])):
+        v['todo'] = [it['title'] for it in todo.mine(ctx['seat'])]
 
 
 def errors_notice(s):
@@ -227,7 +279,7 @@ def on_session_start(e, s, ctx):
         govern.add('admit', t('seat.waiting', seat=who(ctx)), ctx['seat'], ctx['project'], ref=ctx['seat'],
                    dedupe=f"admit:{ctx['seat']}")
     norms.changes(s, ctx['project'], record_only=True)
-    global_changes(s)
+    s['view'] = view(ctx)
     compact = e.get('reason') == 'compact'
     if compact:
         s['compacted_at'] = time.time()
@@ -256,9 +308,7 @@ def on_user_turn(e, s, ctx):
     for f, text in norms.changes(s, ctx['project']):
         r['inject'].append(t('norms.changed', f=f) + f'\n<updated-norms path="{f}">\n{text}\n</updated-norms>')
         activity.log(ctx['seat'], 'norms', str(f))
-    for line in global_changes(s):
-        r['inject'].append(line)
-        activity.log(ctx['seat'], 'global-memory', line)
+    r['inject'] += view_changes(s, ctx)
     r['inject'] += session.take(s)
     if ctx['governance'] and ctx['tier'] >= 1:
         items = govern.open_items()
@@ -334,6 +384,9 @@ def writable(ctx):
         files += memory.notes(memory.seat_dir(ctx['seat'])) + [todo.file_of(ctx['seat'])]
     if ctx['governance']:
         files += [norms.global_file(), store.path('policy.json')] + memory.notes(memory.global_dir())
+        if ctx['tier'] >= 1:  # the governance window tends every window's memory and to-dos
+            for d in memory.all_stores()[1:]:
+                files += memory.notes(d) + [d.parent / 'todo.md']
         d = config.user_rules_dir()
         files += sorted(d.glob('*.py')) if d.exists() else []
     files += norms.project_files(ctx['project'])
@@ -370,6 +423,7 @@ def on_after_tool(e, s, ctx):
         paths += [p for p in changed_since(s.get('tool_started') or time.time(), ctx) if p not in paths]
     for p in paths:
         feedback += after_write(p, s, ctx, me, tl)
+        saw_own_write(s, ctx, p)
     if tl.get('kind') == 'shell':
         shell_effects(tl.get('command', ''), s, ctx)
     if e['harness'] == 'antigravity':  # PostToolUse cannot reach the model: hold for the next step
@@ -399,7 +453,6 @@ def after_write(p, s, ctx, me, tl):
                     if config.feature('norms'):
                         for f in norms.render(config.config().get('harnesses') or []):
                             activity.log('', 'render', f)
-        tell_owner(p, ctx)
     elif todo.is_todo_file(p):
         s['touched_todo'] = True
         if config.feature('todo'):
@@ -407,7 +460,6 @@ def after_write(p, s, ctx, me, tl):
             out += problems
             if not problems:
                 keep(ctx, p, f'todo: {Path(p).parent.name}')
-        tell_owner(p, ctx)
     else:
         k = norms.kind(p, ctx['project']) if config.feature('norms') else None
         if k:
@@ -430,13 +482,6 @@ def after_write(p, s, ctx, me, tl):
         if s['edits'][p] == 4 and ctx['seat']:
             govern.record_error('rework', ctx['seat'], ctx['project'], context=t('error.rework', f=p), key=f'rework:{Path(p).name}')
     return out
-
-
-def tell_owner(p, ctx):
-    """Governance changed a seat's own memory or to-dos: that seat hears about it at its next message."""
-    own = memory.owner(p)
-    if own and own not in ('global', ctx['seat']) and not own.startswith('seat-dir:'):
-        govern.tell(own, t('seatbox.changed', f=Path(p).name, by=who(ctx)), ref=str(p))
 
 
 def shell_effects(cmd, s, ctx):

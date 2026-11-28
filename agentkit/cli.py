@@ -190,8 +190,6 @@ def cmd_seat(a):
             scope = [seat[4:]]
         seats.admit(seat, a.duty or '', [x for x in (a.tags or '').split(',') if x], by='governance', scope_=scope)
         govern_close_admit(seat)
-        if seat != me:
-            govern.tell(seat, t('seatbox.admitted', duty=a.duty or seats.duty(seat) or t('seat.no-duty')))
     elif a.action == 'new':  # governance opens a window with its duty set before it starts
         seats.admit(seat, a.duty or '', [x for x in (a.tags or '').split(',') if x], by='governance', scope_=scope)
         name = seat.partition(':')[2]
@@ -209,8 +207,6 @@ def cmd_seat(a):
             todo.reassign(seat, g)
     elif a.action == 'duty':
         seats.admit(seat, a.duty or '', None, by='governance', scope_=scope)
-        if seat != me:
-            govern.tell(seat, t('seatbox.duty-changed', duty=a.duty or ''))
     print(t('cli.done'))
     return 0
 
@@ -251,9 +247,6 @@ def cmd_memory(a):
     if a.action == 'promote':
         for f in a.names:
             dst = memory.promote(f)
-            own = memory.seat_of_home(Path(f).expanduser().parent.parent)
-            if own:
-                govern.tell(own, t('seatbox.promoted', f=Path(f).name, dst=dst))
             print(dst)
             store.commit('memory: promote to global', 'governance', [f, dst, Path(f).expanduser().parent / 'MEMORY.md',
                                                                     memory.global_dir() / 'MEMORY.md'])
@@ -315,7 +308,6 @@ def cmd_todo(a):
     if a.action == 'assign':
         seat = resolve_seat(a.seat)
         todo.add(seat, a.text, a.done_when or 'waiting: user')
-        govern.tell(seat, t('seatbox.assigned', title=a.text))
         print(t('cli.done'))
         return 0
     if a.action == 'check':

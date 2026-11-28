@@ -91,7 +91,15 @@ def _unwrap(argv):
         if name == 'env':
             argv = argv[1:]
             while argv and (argv[0].startswith('-') or re.fullmatch(r'[A-Za-z_]\w*=.*', argv[0])):
-                argv = argv[2:] if argv[0] in ('-u', '-C', '-S', '--unset', '--chdir') else argv[1:]
+                a = argv[0]
+                split = a[2:] if a.startswith('-S') and len(a) > 2 else \
+                    a.split('=', 1)[1] if a.startswith('--split-string=') else None
+                if a in ('-S', '--split-string'):
+                    split, argv = (argv[1] if len(argv) > 1 else ''), argv[1:]
+                if split is not None:  # `env -S "cmd args"`: the string is the command line
+                    argv = words(split) + argv[1:]
+                    break
+                argv = argv[2:] if a in ('-u', '-C', '--unset', '--chdir') else argv[1:]
             continue
         if name == 'command':
             if len(argv) > 1 and argv[1] in ('-v', '-V'):

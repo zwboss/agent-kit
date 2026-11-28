@@ -91,9 +91,11 @@ claims name their result files), `"ops"` (production commands only from the wind
 **What a window is given, and when.** Windows are expected to stay open for a long time. At start: the full
 picture (duty, memory index, to-dos, messages; norms only where the harness does not load them itself).
 After each compaction: what the harness does not restore by itself (duty, memory index, a pointer to the
-to-dos). Before every message: only what changed (norms, global memory, this window's memory or to-dos
-changed by governance, new notices). If a start or compaction was missed (a hook failed, a harness has no
-such event), it is given at the next message.
+to-dos). Before every message: only what changed. Each session compares the shared files with what it was
+last shown (norms, every global and own memory entry, its to-dos and duty), so a change reaches it whoever
+made it and however (another window, a shell command, an editor, the daily run), and what it wrote itself is
+not reported back. If a start or compaction was missed (a hook failed, a harness has no such event), it is
+given at the next message.
 
 **Tiers are your choice.** Tier 0 (default): no governance window, every window looks after itself, and
 end-of-turn checks remind instead of sending the agent back. Tier 1: you name a governance window (say so

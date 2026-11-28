@@ -342,11 +342,11 @@ class Core(Home):
 
     def test_global_memory_is_rendered_and_changes_reach_running_sessions(self):
         self.start()
-        from agentkit import memory, norms
+        self.start('s2', self.other())
+        from agentkit import config, memory, norms
         claude_md = Path(self.tmp / 'home' / '.claude' / 'CLAUDE.md')
         claude_md.parent.mkdir(parents=True, exist_ok=True)
         claude_md.write_text('mine\n')
-        from agentkit import config
         config.set_config(harnesses=['claude'])
         norms.global_file().write_text('# Norms\n- one\n')
         norms.render(['claude'])
@@ -355,12 +355,45 @@ class Core(Home):
         n.write_text(NOTE.format(name='build-host', desc='Builds run on the CI box', type='fact', extra='source: user', body='CI.'))
         self.write(n)
         self.assertIn('Builds run on the CI box', claude_md.read_text())
+        out, _, _ = self.prompt('hello', 's2', self.other())
+        self.assertIn('Global memory changed: added build-host; changed -; removed -', out)
         out, _, _ = self.prompt('hello')
-        self.assertIn('Global memory changed: added build-host', out)
-        out, _, _ = self.prompt('again')
+        self.assertNotIn('Global memory changed', out)  # the session that wrote it knows already
+        out, _, _ = self.prompt('again', 's2', self.other())
         self.assertNotIn('Global memory changed', out)
         out, _, _ = self.start('s4')
         self.assertNotIn('Global memory (', out)  # Claude loads it from CLAUDE.md itself
+
+    def test_changes_from_anywhere_reach_the_window_before_the_next_message(self):
+        self.start()
+        self.govern_here()
+        other = self.other()
+        self.start('s2', other)
+        from agentkit import memory, seats, todo
+        seat2 = f'dir:{other.resolve()}'
+        mine = memory.seat_dir(seat2) / 'build-host.md'
+        mine.write_text(NOTE.format(name='build-host', desc='Builds run on the CI box', type='fact', extra='source: user', body='CI.'))
+        g = memory.global_dir() / 'deploy-target.md'
+        g.write_text(NOTE.format(name='deploy-target', desc='Where releases go', type='fact', extra='source: user', body='staging'))
+        out, _, _ = self.prompt('one', 's2', other)
+        self.assertIn('changed elsewhere: added build-host', out)
+        self.assertIn('Global memory changed: added deploy-target', out)
+        g.write_text(g.read_text().replace('staging', 'production'))  # edited in an editor: no hook saw it
+        todo.add(seat2, 'rerun the release job', 'due: 2030-01-01')
+        seats.admit(seat2, 'builds and releases', None)
+        out, _, _ = self.prompt('two', 's2', other)
+        self.assertIn('Global memory changed: added -; changed deploy-target', out)
+        self.assertIn('to-dos were changed elsewhere: added rerun the release job', out)
+        self.assertIn('duty is now: builds and releases', out)
+        out, _, _ = self.prompt('three', 's2', other)
+        self.assertNotIn('changed', out)
+        own = memory.seat_dir(seat2) / 'own-note.md'  # the window writes its own memory: nothing to tell it
+        own.write_text(NOTE.format(name='own-note', desc='mine', type='fact', extra='source: me', body='x'))
+        self.write(own, 's2', other)
+        out, _, _ = self.prompt('four', 's2', other)
+        self.assertNotIn('changed elsewhere', out)
+        from agentkit import activity
+        self.assertTrue(any(r['kind'] == 'changed' for r in activity.rows(seat2)))
 
     # ------------------------------------------------------------------ what a session is given, and when
 
@@ -678,7 +711,7 @@ class Core(Home):
         n.write_text(NOTE.format(name='build-host', desc='Builds run on the CI box', type='fact', extra='source: user', body='CI box.'))
         self.write(n)
         out, _, _ = self.prompt('hi', 's2', other)
-        self.assertIn('build-host.md', out)
+        self.assertIn('changed elsewhere: added build-host', out)
         # a question no fork can answer goes to the user's digest, not into the window
         qid = govern.ask(seat2, 'Is build-host still true?')
         out, _, _ = self.prompt('hello', 's2', other)
@@ -821,6 +854,10 @@ class Core(Home):
         self.assertFalse(read_only("sed -n 'w out' f"))
         self.assertTrue(read_only("sed -n '1,80p' f"))
         self.assertFalse(read_only('env rm -rf x'))
+        self.assertFalse(read_only('env -S "touch /tmp/x"'))
+        self.assertFalse(read_only('env --split-string="rm -f x"'))
+        self.assertFalse(read_only("env -S'touch x'"))
+        self.assertTrue(read_only('env -S "ls -la"'))
         self.assertFalse(read_only('command rm x'))
         self.assertTrue(read_only('command -v git'))
         self.assertFalse(read_only('git -c alias.x=!rm x'))

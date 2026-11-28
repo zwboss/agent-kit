@@ -100,9 +100,11 @@ Work for another window: `agent-kit propose --kind crossseat "<what, for whom>"`
 
 ## What governance does in the background
 
-Nothing from governance is typed into your window or interrupts the user. Notices (your memory or to-dos
-were changed, your duty was set) arrive in your context before the user's next message: take them in, and
-mention them only when they affect the work at hand. Questions from governance are answered by a
+Nothing from governance is typed into your window or interrupts the user. Before each user message,
+agent-kit compares the shared files with what this session was last shown and puts one line per change in
+your context: norms (in full), global memory, this window's memory and to-dos, its duty; whoever changed
+them and however. What this session wrote itself is never reported back. Take the lines in, and mention
+them only when they affect the work at hand; the files are the reference. Questions from governance are answered by a
 background copy of your session, not by you. The user sees all of it with `agent-kit activity`,
 `agent-kit watch` (a terminal of its own), `/agent-kit-pane` in Claude Code (a pane beside the chat), or one
 line at the end of a turn when config `show_background` is on.
