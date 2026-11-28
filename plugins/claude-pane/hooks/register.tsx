@@ -4,7 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { ActivityLine } from '../types'
 
 // What agent-kit did in the background for this window (messages it was given, changes others made to its
-// memory or to-dos, answers a fork of its session gave), refreshed every few seconds while the pane is open.
+// memory or to-dos), refreshed every few seconds while the pane is open.
 // The lines come from `agent-kit activity --session <id>`; nothing is read while the pane is closed.
 
 const PANE = 'agent-kit-activity'

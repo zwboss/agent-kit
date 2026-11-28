@@ -11,8 +11,8 @@ description: Run the daily review now (governance window) — norms, global memo
    (show their trial hits); question rules that never fire.
 4. Window memory: fix format; promote facts several windows share (`agent-kit memory promote <file>`); move
    anything that reads like a rule to the right layer. When you cannot tell whether a window's fact still
-   holds, ask it: `agent-kit ask <window> "<question>"`: a background copy of its session answers into
-   your inbox, the window itself is not disturbed. A window whose files you change sees it before its next message.
+   holds, read what it said: `agent-kit transcript <window>` (the window is not disturbed); ask the user if that
+   does not settle it. A window whose files you change hears of it before its next message.
 5. Look-back: read each window's user messages since the last review (the transcripts are listed); make
    sure each correction, standing instruction and confirmed approach has landed somewhere.
 6. Inbox items older than a week: close them or say why they wait. Verify commands waiting for approval:

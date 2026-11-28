@@ -7,7 +7,7 @@ Tiers are the user's choice, never inferred from how many directories were opene
   1 = the user named a governance seat (`agent-kit seat governance`): it lands norms and global memory and
       reviews; new seats are admitted automatically and reviewed later;
   2 = strict (policy "strict": true): new seats are read-only until admitted.
-Ephemeral sessions (workers, snapshots, forks; policy "ephemeral_env" / "ephemeral_paths") get the safety
+Ephemeral sessions (workers, snapshots; policy "ephemeral_env" / "ephemeral_paths") get the safety
 rules but no seat, no memory and no stop checks.
 """
 import fnmatch
@@ -91,8 +91,7 @@ def seat_name(session_id):
 
 
 def ephemeral(e):
-    """A session that is not a seat: a worker another tool started, a snapshot directory, a fork answering a
-    question. Recognised by an environment variable (policy "ephemeral_env") or its directory ("ephemeral_paths")."""
+    """A session that is not a seat: a worker another tool started, or a snapshot directory. Recognised by an environment variable (policy "ephemeral_env") or its directory ("ephemeral_paths")."""
     pol = config.policy()
     if any(os.environ.get(v) for v in pol.get('ephemeral_env') or ['AGENT_KIT_EPHEMERAL']):
         return True

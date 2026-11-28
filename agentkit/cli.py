@@ -429,15 +429,16 @@ def cmd_activity(a):
     return 0
 
 
-def cmd_message(a):
-    if a.cmd == 'reply':
-        err = govern.reply(caller_seat(), a.id, a.text)
-        print(err or t('cli.done'))
-        return 1 if err else 0
-    seat = resolve_seat(a.seat)
-    mid = govern.ask(seat, a.text) if a.cmd == 'ask' else govern.tell(seat, a.text)
-    print(mid)
+def cmd_tell(a):
+    print(govern.tell(resolve_seat(a.seat), a.text))
     return 0
+
+
+def cmd_transcript(a):
+    from . import transcripts
+    text = transcripts.render(resolve_seat(a.seat), tail=a.tail, paths_only=a.paths)
+    print(text or t('transcript.none'))
+    return 0 if text else 1
 
 
 def main(argv=None):
@@ -446,9 +447,6 @@ def main(argv=None):
         harness = argv[argv.index('--harness') + 1] if '--harness' in argv else 'claude'
         from . import hook
         return hook.main(harness)
-    if argv[:1] == ['fork-answer'] and len(argv) in (3, 4):  # internal: the background fork of `agent-kit ask`
-        from . import fork
-        return fork.answer(*argv[1:])
     ap = argparse.ArgumentParser(prog='agent-kit', description=t('cli.description'))
     sub = ap.add_subparsers(dest='cmd')
     p = sub.add_parser('init')
@@ -516,13 +514,13 @@ def main(argv=None):
     p = sub.add_parser('import-memory')
     p.add_argument('src')
     p.add_argument('--seat')
-    for name in ('ask', 'tell'):
-        p = sub.add_parser(name)
-        p.add_argument('seat')
-        p.add_argument('text')
-    p = sub.add_parser('reply')
-    p.add_argument('id')
+    p = sub.add_parser('tell')
+    p.add_argument('seat')
     p.add_argument('text')
+    p = sub.add_parser('transcript')
+    p.add_argument('seat')
+    p.add_argument('--tail', type=int, default=40)
+    p.add_argument('--paths', action='store_true')
     for name in ('activity', 'watch'):
         p = sub.add_parser(name)
         p.add_argument('--seat')
@@ -575,8 +573,10 @@ def main(argv=None):
         err = govern.grant(a.quote, caller_seat())
         print(err or t('cli.granted'))
         return 1 if err else 0
-    if a.cmd in ('ask', 'tell', 'reply'):
-        return cmd_message(a)
+    if a.cmd == 'tell':
+        return cmd_tell(a)
+    if a.cmd == 'transcript':
+        return cmd_transcript(a)
     return {'memory': cmd_memory, 'todo': cmd_todo, 'norms': cmd_norms, 'rules': cmd_rules,
             'import-memory': cmd_import_memory}[a.cmd](a)
 

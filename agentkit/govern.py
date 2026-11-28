@@ -24,7 +24,7 @@ LEAVES = {
     'escalate': ['memory', 'norm', 'reason'],
     'daily-review': ['done'], 'selfcheck': ['memory', 'fix', 'retire', 'todo', 'reason'],
     'crossseat': ['todo'], 'digest': ['relayed'], 'unapproved': ['reason', 'done'],
-    'confirm': ['done'], 'reply': ['done', 'memory', 'norm', 'reason'],
+    'confirm': ['done'],
 }
 PROTECTED_KEYS = ('strict', 'strict_scope', 'governance_seat', 'permissions', 'inherit_dir_sessions', 'confirm_new_rules',
                   'features', 'ephemeral_env', 'ephemeral_paths', 'read_commands_extra', 'scope_extra')
@@ -104,7 +104,7 @@ def close(iid, left, note='', who='governance'):
             land_error(it['ref'], left)
         done = dict(it)
     store.commit(f'inbox: close {iid} ({left})', who, [store.path(*INBOX), store.path(*ERRORS)])
-    if done.get('seat') and done['kind'] in ('proposal', 'crossseat', 'error', 'escalate', 'reply'):
+    if done.get('seat') and done['kind'] in ('proposal', 'crossseat', 'error', 'escalate'):
         from . import seats
         if not seats.is_governance(done['seat']):
             tell(done['seat'], t('seatbox.closed', id=iid, kind=done['kind'], left=left, note=note[:200]), ref=iid)
@@ -141,31 +141,18 @@ def seatbox(seat):
     return seat_home(seat) / 'inbox.json'
 
 
-def tell(seat, text, ref='', kind='notice'):
+def tell(seat, text, ref=''):
     """A line for a seat, shown in its context at its next message (never typed into its window)."""
     from . import activity
     with store.update_json(seatbox(seat)) as d:
         d.setdefault('next', 1)
         d.setdefault('items', [])
-        mid = f"{'Q' if kind == 'question' else 'N'}-{d['next']:04d}"
+        mid = f"N-{d['next']:04d}"
         d['next'] += 1
-        d['items'].append(dict(id=mid, kind=kind, text=text[:1500], ref=ref, created=store.now(), created_unix=time.time(),
-                               delivered=kind == 'question', answered=False))
-    activity.log(seat, 'question' if kind == 'question' else 'notice', text[:300])
+        d['items'].append(dict(id=mid, kind='notice', text=text[:1500], ref=ref, created=store.now(),
+                               created_unix=time.time(), delivered=False))
+    activity.log(seat, 'notice', text[:300])
     return mid
-
-
-def ask(seat, text):
-    """A question for a seat. A background fork of that seat's latest session answers it (the window itself
-    is not disturbed); where the harness cannot fork, the question goes to the user in the weekly digest."""
-    from . import fork
-    qid = tell(seat, text, kind='question')
-    if not fork.start(seat, qid, text):
-        with store.update_json(seatbox(seat)) as d:
-            for it in d.get('items', []):
-                if it['id'] == qid:
-                    it['for_user'] = True
-    return qid
 
 
 def deliver(seat, limit=2000):
@@ -183,34 +170,10 @@ def deliver(seat, limit=2000):
             it['delivered'] = True
             used += len(it['text'])
             out.append(dict(it))
-        waiting = [x for x in d.get('items', []) if not x.get('delivered') or (x['kind'] == 'question' and not x.get('answered'))]
+        waiting = [x for x in d.get('items', []) if not x.get('delivered')]
         d['items'] = waiting  # what was given is dropped; nothing waiting is ever cut
     return out
 
-
-def reply(seat, qid, text, by='fork'):
-    p = seatbox(seat)
-    with store.update_json(p) as d:
-        q = next((x for x in d.get('items', []) if x['id'] == qid), None)
-        if not q:
-            return t('inbox.no-item', id=qid)
-        q['answered'] = True
-    add('reply', t('seatbox.reply', id=qid, q=q['text'][:300], a=text[:800]), seat, ref=qid)
-    from . import activity
-    activity.log(seat, 'answer', f'{qid} ({by}): {text[:300]}')
-    return ''
-
-
-def questions_for_user():
-    """Questions no fork could answer: [(seat, item)]."""
-    from .memory import seat_of_home
-    out = []
-    root = store.path('seats')
-    for d in sorted(root.iterdir()) if root.exists() else []:
-        for it in store.read_json(d / 'inbox.json', {}).get('items', []):
-            if it.get('kind') == 'question' and it.get('for_user') and not it.get('answered'):
-                out.append((seat_of_home(d), it))
-    return out
 
 
 def push(seat, text):
@@ -446,7 +409,6 @@ def digest():
     landed = [x for x in items if x['status'] == 'closed' and x.get('left', '').split(':')[0] in ('rule', 'norm', 'memory')]
     from . import seats, todo
     waiting = [(todo.seat_of_file(f), it) for f in todo.all_files() for it in todo.parse(f) if it.get('waiting')]
-    asks = questions_for_user()
     lines = [t('digest.title', date=store.today()),
              t('digest.errors', n=len(errs), landed=sum(1 for x in errs if x['status'] == 'landed')),
              t('digest.landed', n=len(landed)) + ''.join(f"\n  - {x['id']} {x['kind']} → {x['left']}" for x in landed[:15]),
@@ -454,9 +416,7 @@ def digest():
              t('digest.blocks') + ''.join(f'\n  - {k}: {v}' for k, v in sorted(blocks.items(), key=lambda kv: -kv[1])[:15]),
              t('digest.open', n=len(open_items())),
              t('digest.waiting', n=len(waiting)) + ''.join(f"\n  - {seats.label(seat) if seat else '-'}: {it['title'][:100]}"
-                                                          for seat, it in waiting[:15]),
-             t('digest.questions', n=len(asks)) + ''.join(f"\n  - {seats.label(seat) if seat else '-'} {it['id']}: {it['text'][:160]}"
-                                                         for seat, it in asks[:15])]
+                                                          for seat, it in waiting[:15])]
     text = '\n'.join(lines)
     f = store.path('governance', 'digests', f'{store.today()}.md')
     store.write_text(f, text + '\n')

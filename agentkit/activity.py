@@ -1,5 +1,5 @@
 """What happened in the background for each seat: messages it was given, changes others made to its memory
-or to-dos, global memory and norm changes, questions answered by a fork of its session. Nothing here is shown
+or to-dos, global memory and norm changes. Nothing here is shown
 in the conversation; `agent-kit activity` lists it, `agent-kit watch` follows it in a terminal of its own,
 and with config "show_background" a turn that had background activity ends with a one-line summary.
 

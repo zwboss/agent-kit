@@ -356,7 +356,7 @@ class Core(Home):
         self.write(n)
         self.assertIn('Builds run on the CI box', claude_md.read_text())
         out, _, _ = self.prompt('hello', 's2', self.other())
-        self.assertIn('Global memory changed: added build-host; changed -; removed -', out)
+        self.assertIn('Global memory changed: added build-host: Builds run on the CI box; changed -; removed -', out)
         out, _, _ = self.prompt('hello')
         self.assertNotIn('Global memory changed', out)  # the session that wrote it knows already
         out, _, _ = self.prompt('again', 's2', self.other())
@@ -738,7 +738,6 @@ class Core(Home):
     def test_governance_and_seats_talk_quietly(self):
         self.start()
         self.govern_here()
-        self.policy(fork_answers=False)
         other = self.other()
         self.start('s2', other)
         from agentkit import activity, config, govern, memory
@@ -750,14 +749,9 @@ class Core(Home):
         n.write_text(NOTE.format(name='build-host', desc='Builds run on the CI box', type='fact', extra='source: user', body='CI box.'))
         self.write(n)
         out, _, _ = self.prompt('hi', 's2', other)
-        self.assertIn('changed elsewhere: added build-host', out)
-        # a question no fork can answer goes to the user's digest, not into the window
-        qid = govern.ask(seat2, 'Is build-host still true?')
-        out, _, _ = self.prompt('hello', 's2', other)
-        self.assertNotIn(qid, out)
-        self.assertIn(qid, govern.digest())
+        self.assertIn('changed elsewhere: added build-host: Builds run on the CI box', out)  # what it is about, too
         # the window's background is visible on request, and as one line when the user asks for it
-        self.assertTrue(any(r['kind'] == 'question' for r in activity.rows(seat2)))
+        self.assertTrue(any(r['kind'] == 'changed' for r in activity.rows(seat2)))
         config.set_config(show_background=True)
         self.prompt('work', 's2', other)
         govern.tell(seat2, 'your duty is unchanged')
@@ -773,50 +767,48 @@ class Core(Home):
         out, _, _ = self.prompt('more', 's2', other)
         self.assertIn(iid, out)
 
-    def test_a_fork_answers_for_the_window(self):
+    def test_governance_reads_what_a_window_said(self):
+        """Nothing is put to the window: governance reads its conversation, whichever harness keeps it."""
         self.start()
         self.govern_here()
-        other = self.other()
-        self.start('s2', other)
-        seat2 = f'dir:{other.resolve()}'
-        fake = self.tmp / 'bin'
-        fake.mkdir()
-        (fake / 'claude').write_text('#!/bin/sh\necho "yes, it is still the CI box (fork of $3, ephemeral=$AGENT_KIT_EPHEMERAL)"\n')
-        (fake / 'claude').chmod(0o755)
-        os.environ['PATH'] = f'{fake}:{os.environ["PATH"]}'
-        from agentkit import fork, govern
-        qid = govern.tell(seat2, 'Is build-host still true?', kind='question')
-        self.assertEqual(fork.answer(seat2, qid), 0)
-        reply = next(x for x in govern.open_items() if x['kind'] == 'reply')
-        self.assertIn('still the CI box', reply['text'])
-        self.assertIn('fork of s2', reply['text'])
-        self.assertIn('ephemeral=1', reply['text'])
-
-    def test_a_fork_of_a_codex_thread_answers_and_declines_every_approval(self):
-        from helpers import FIXTURES
-        self.start()
-        self.govern_here()
-        other = self.other()
-        self.run_hook('codex', dict(self.claude('SessionStart', 'thread-abc', other), source='startup'))
-        seat2 = f'dir:{other.resolve()}'
-        log = self.tmp / 'fake.log'
-        os.environ['AGENT_KIT_CODEX'] = str(FIXTURES / 'codex' / 'fake_app_server.py')
-        os.environ['FAKE_LOG'] = str(log)
-        try:
-            from agentkit import fork, govern
-            qid = govern.tell(seat2, 'Which release did the user pick?', kind='question')
-            self.assertEqual(fork.answer(seat2, qid, 'thread-abc'), 0)
-        finally:
-            os.environ.pop('AGENT_KIT_CODEX')
-            os.environ.pop('FAKE_LOG')
-        sent = [json.loads(x) for x in log.read_text().splitlines()]
-        fork_call = next(m for m in sent if m.get('method') == 'thread/fork')['params']
-        self.assertEqual((fork_call['threadId'], fork_call['sandbox'], fork_call['approvalPolicy']), ('thread-abc', 'read-only', 'never'))
-        self.assertEqual(next(m for m in sent if m.get('method') == 'turn/start')['params']['threadId'], 'forked-thread-abc')
-        self.assertEqual(next(m for m in sent if m.get('id') == 99)['result'], {'decision': 'decline'})
-        reply = next(x for x in govern.open_items() if x['kind'] == 'reply')
-        self.assertIn('Which release did the user pick?', reply['text'])
-        self.assertIn('answer about', reply['text'])
+        records = {
+            'claude': [{'type': 'user', 'message': {'role': 'user', 'content': 'deploy through staging from now on'}},
+                       {'type': 'user', 'message': {'role': 'user', 'content': [{'type': 'tool_result', 'content': 'x'}]}},
+                       {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Noted: staging first.'}]}}],
+            'codex': [{'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [
+                          {'type': 'input_text', 'text': '<environment_context><cwd>/x</cwd></environment_context>'}]}},
+                      {'type': 'response_item', 'payload': {'type': 'message', 'role': 'developer', 'content': [
+                          {'type': 'input_text', 'text': 'sandbox rules'}]}},
+                      {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [
+                          {'type': 'input_text', 'text': 'deploy through staging from now on'}]}},
+                      {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': [
+                          {'type': 'output_text', 'text': 'Noted: staging first.'}]}}],
+            'antigravity': [{'type': 'USER_INPUT', 'content': '<USER_REQUEST>\ndeploy through staging from now on\n</USER_REQUEST>'},
+                            {'type': 'SYSTEM_MESSAGE', 'content': 'checkpoint'},
+                            {'type': 'PLANNER_RESPONSE', 'content': 'Noted: staging first.'}],
+        }
+        for harness, rows in records.items():
+            other = self.other(harness)
+            tr = self.tmp / f'{harness}.jsonl'
+            tr.write_text('\n'.join(json.dumps(r) for r in rows) + '\n')
+            if harness == 'antigravity':
+                payload = {'hookEventName': 'SessionStart', 'conversationId': f'{harness}-1', 'cwd': str(other),
+                           'transcriptPath': str(tr)}
+            else:
+                payload = dict(self.claude('SessionStart', f'{harness}-1', other, source='startup'), transcript_path=str(tr))
+            self.run_hook(harness, payload)
+            code, out, err = self.cli('transcript', str(other))
+            self.assertEqual(code, 0, err)
+            self.assertIn('[user] deploy through staging from now on', out, harness)
+            self.assertIn('[assistant] Noted: staging first.', out, harness)
+            for noise in ('environment_context', 'sandbox rules', 'checkpoint', 'USER_REQUEST', 'tool_result'):
+                self.assertNotIn(noise, out, harness)
+            code, out, _ = self.cli('transcript', str(other), '--paths')
+            self.assertIn(str(tr), out)
+            self.assertNotIn('[user]', out)
+        # a window with no record says so
+        code, out, _ = self.cli('transcript', str(self.other('quiet')))
+        self.assertEqual(code, 1)
 
     def test_messages_marked_delivered_only_when_given(self):
         self.start()

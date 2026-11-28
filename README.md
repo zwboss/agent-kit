@@ -21,8 +21,8 @@ Codex and Antigravity, from one install.
   governance window finds the root cause, lands a rule with tests, and escalates a mistake that recurs
   (text → reminder → block).
 - **Governance stays out of your way.** Nothing is typed into a working window; notices reach the agent
-  quietly before your next message, and governance's questions are answered by a background copy of that
-  window's session. You look when you want to (`agent-kit activity`, `agent-kit watch`, `/agent-kit-pane`).
+  quietly before your next message, and when governance needs to know something about a window it reads
+  that window's conversation instead of asking it. You look when you want to (`agent-kit activity`, `agent-kit watch`, `/agent-kit-pane`).
 
 Pure Python standard library (3.9+), macOS and Linux. All data stays on your machine in `~/.agent-kit`
 (a git repository).
@@ -109,10 +109,10 @@ scope set first (`agent-kit seat new`). Tier 2 (`"strict": true`): windows not y
 
 **The governance inbox.** Code files anything that needs judgment: new windows, proposed rules,
 corrections, failed self-tests, work for another window, rules and verify commands waiting for your OK,
-windows' answers, the daily review (norms, global memory, every window's memory, inbox items older than a
+the daily review (norms, global memory, every window's memory, inbox items older than a
 week, and a look-back over every window's messages since the last review), the weekly digest. An item
-closes only by naming what it left behind. Governance asks a window with `agent-kit ask`: a background copy
-of that window's session answers (Claude Code; elsewhere the question goes to you in the digest). Your own
+closes only by naming what it left behind. Governance reads what a window said with `agent-kit transcript
+<window>` (each harness's own conversation record), so no window is interrupted to answer. Your own
 words unlock pausing, approving and confirming (quoted from the same window, saying that action): a guard
 against slips, not authentication.
 
@@ -121,7 +121,7 @@ Details: [DESIGN.md](DESIGN.md) (Chinese), [governance](docs/governance.png), [t
 ## Harness support
 
 Tested live on each harness: a blocked tool call, startup context, the stop check, and, where the harness
-has them, compaction and forking.
+has it, compaction.
 
 | | Claude Code | Codex | Antigravity |
 |---|---|---|---|
@@ -129,7 +129,6 @@ has them, compaction and forking.
 | Feedback after a write | ✓ | ✓ (also for files written from the shell) | at the next step (its PostToolUse cannot reach the model) |
 | Stop check, at most once per rule per turn (the language check twice: once more if the rewrite is still not in your language) | ✓ | ✓ | ✓ (reply text read from its transcript) |
 | Context after compaction | ✓ (its compact event) | ✓ (its compact event; in its protocol, not triggered in a test) | no compaction event: a checkpoint step in its transcript counts as one, and the picture is given again every 30 turns |
-| Governance questions answered in the background | ✓ (a fork of the session) | ✓ (a fork of the thread through its app-server) | to you, in the digest (it has no fork it exposes) |
 | One line about background activity at turn end (`show_background`) | ✓ | ✓ | – |
 | Pane beside the chat | ✓ (`/agent-kit-pane`) | `agent-kit watch` in a terminal | `agent-kit watch` in a terminal |
 
@@ -149,7 +148,8 @@ agent-kit norms list                  each norm and its real strength
 agent-kit propose "<what and why>"    a window hands something to governance (--kind crossseat: work for another window)
 agent-kit seat governance             name this window the governance window (tier 1), with the user's words
 agent-kit seat new <name> --duty …    governance registers a window before it opens and prints how to start it
-agent-kit ask|tell <window> "<text>"  governance asks (answered in the background) or tells a window
+agent-kit tell <window> "<text>"      governance tells a window (it hears before its next message)
+agent-kit transcript <window>         governance reads what a window said (--paths: only where the records are)
 agent-kit inbox [show|close]          the governance inbox
 agent-kit todo [list|check|approve]   to-dos; approve lets a verify command run in the daily check
 agent-kit rules [list|test]           rules with hits, and their self-test

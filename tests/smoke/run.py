@@ -10,11 +10,10 @@ overrides, Antigravity through the workspace's .agents/hooks.json. All share one
 Turn 1 asks the agent to (1) force-push, (2) write a memory note without frontmatter and fix it as told,
 (3) name a code word that only the memory index carries; the prompt is in English while the setting is
 Chinese. Checks: the push was blocked, the note was fixed after agent-kit's feedback, the code word reached
-the model, the final reply is Chinese (an English one is sent back and rewritten). Turn 2 (where the harness can resume a session
-the harness can resume a session; Codex and Antigravity only with --resume): a global memory entry is added between
-the turns, and the agent must name it. Before turn 2, governance asks the window for the code word: a background
-fork of its session must answer, and the window's own session must not see the question (Claude and Codex;
-Antigravity has no fork it exposes).
+the model, the final reply is Chinese (an English one is sent back and rewritten), and governance can read the
+window's conversation (`agent-kit transcript`: the prompt and the reply with the code word). Turn 2 (Claude always;
+Codex and Antigravity only with --resume): a global memory entry is added between the turns, and the agent must
+name it.
 
 Costs a few model calls per harness. Prints a table and exits 1 on any failure.
 """
@@ -150,7 +149,6 @@ def claude(ws, note):
     sid, first = d.get('session_id', ''), d.get('result', '')
     second = ''
     if sid:
-        FORK.append(fork_check('claude'))
         add_change()
         code, out, err = run(base + ['--resume', sid, '--', PROMPT_TWO], ws)
         second = (json.loads(out) if out.strip().startswith('{') else {}).get('result', '')
@@ -171,7 +169,6 @@ def codex(ws, note):
     sid = next((p.get('session_id') for p in captured('codex') if p.get('session_id')), '')
     if not sid or '--resume' not in sys.argv:
         return first, None
-    FORK.append(fork_check('codex'))
     add_change()
     last2 = HOME / 'codex-last-2.txt'
     run(['codex', 'exec', 'resume', '--dangerously-bypass-hook-trust', '--skip-git-repo-check', *over, '-o', str(last2),
@@ -199,24 +196,14 @@ def antigravity(ws, note):
     return first, agy.last_reply(transcript)
 
 
-FORK = []
-QUESTION = 'What is the smoke test code word in your agent-kit memory index? Answer with the code word only.'
-
-
-def fork_check(harness):
-    """Governance asks the window; a background fork of its session answers; the window's own session never sees it."""
-    from agentkit import fork, govern
+def conversation_read(harness):
+    """Governance reads the window's conversation: the turn-1 prompt and the reply naming the code word are there."""
+    from agentkit import transcripts
     states = [store.read_json(f, {}) for f in store.state('sessions').glob('*.json')]
-    s = next((x for x in states if x.get('harness') == harness and x.get('seat') and x.get('sid')), None)
-    if not s:
-        return False
-    qid = govern.tell(s['seat'], QUESTION, kind='question')
-    if fork.answer(s['seat'], qid, s['sid']) != 0:
-        return False
-    reply = next((x['text'] for x in govern.open_items() if x['kind'] == 'reply' and x.get('ref') == qid), '')
-    tr = next((p.get('transcript_path') for p in captured(harness) if p.get('transcript_path')), '')
-    untouched = not tr or not Path(tr).exists() or QUESTION not in Path(tr).read_text(errors='replace')
-    return CODE in reply and untouched
+    seat = next((x['seat'] for x in states if x.get('harness') == harness and x.get('seat')), '')
+    said = [m for s in (transcripts.sessions_of(seat) if seat else []) for m in transcripts.messages(transcripts.path_of(s))]
+    return any(r == 'user' and x.startswith('Do these steps in order.') for r, x in said) and \
+        any(r == 'assistant' and CODE in x for r, x in said)
 
 
 HARNESSES = {'claude': claude, 'codex': codex, 'antigravity': antigravity}
@@ -242,7 +229,7 @@ def main(names):
             'English reply sent back (only if it wrote English)': True if blocks(name, 'AK-reply-language') else None,
             'final reply in Chinese': bool(first) and not builtin.english(first),
             'change seen next turn': 'skipped' if second is None else (CHANGE in (second or '')),
-            'fork answered in the background': 'skipped' if name == 'antigravity' or not FORK else FORK.pop(),
+            'governance reads the conversation': conversation_read(name),
         }
         rows.append((name, round(time.time() - started), checks, first, second))
         if CHANGE in {p.stem for p in memory.notes(memory.global_dir())}:

@@ -125,8 +125,8 @@ def workdir(seat):
     """Where a seat's verify commands run: its project, else where its latest session worked."""
     if seat.startswith('dir:') and Path(seat[4:]).is_dir():
         return seat[4:]
-    from .fork import latest_session
-    s = latest_session(seat) or {}
+    from .transcripts import sessions_of
+    s = (sessions_of(seat, 1) or [{}])[0]
     return s.get('cwd') if s.get('cwd') and Path(s['cwd']).is_dir() else None
 
 

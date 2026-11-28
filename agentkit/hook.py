@@ -228,6 +228,16 @@ def fingerprint(f):
         return ''
 
 
+def about(f):
+    """An entry as the notice names it: its name and the one line it says it is about."""
+    try:
+        fm, _ = memory.parse(f)
+    except OSError:
+        fm = None
+    desc = ' '.join(str((fm or {}).get('description', '')).split())
+    return f'{Path(f).stem}: {desc[:120]}' if desc else Path(f).stem
+
+
 def view_changes(s, ctx):
     """One line per kind of change since this session last looked; nothing on the first look."""
     now, before = view(ctx), s.get('view')
@@ -239,11 +249,11 @@ def view_changes(s, ctx):
     for label, inside in (('global', lambda f: f.startswith(glob + '/')), ('mine', lambda f: not f.startswith(glob + '/'))):
         old = {f: h for f, h in before.get('files', {}).items() if inside(f)}
         new = {f: h for f, h in now['files'].items() if inside(f)}
-        added = sorted(Path(f).stem for f in new if f not in old)
-        changed = sorted(Path(f).stem for f in new if f in old and new[f] != old[f])
+        added = [about(f) for f in sorted(new) if f not in old]
+        changed = [about(f) for f in sorted(new) if f in old and new[f] != old[f]]
         gone = sorted(Path(f).stem for f in old if f not in new)
         if added or changed or gone:
-            out.append(t(f'view.{label}', added=', '.join(added) or '-', changed=', '.join(changed) or '-',
+            out.append(t(f'view.{label}', added='; '.join(added) or '-', changed='; '.join(changed) or '-',
                          gone=', '.join(gone) or '-', dir=memory.global_dir() if label == 'global' else memory.seat_dir(ctx['seat'])))
     added = [x for x in now['todo'] if x not in before.get('todo', [])]
     gone = [x for x in before.get('todo', []) if x not in now['todo']]
@@ -269,8 +279,6 @@ def saw_own_write(s, ctx, p):
         s.setdefault('norms_seen', {})[norms.key(p)] = norms.digest(p)
     if v is None or not ctx['seat']:
         return
-    if norms.kind(p, ctx['project']) in ('global', 'project'):
-        s.setdefault('norms_seen', {})[norms.key(p)] = norms.digest(p)
     store_dir = memory.store_of(p)
     if store_dir is not None and os.path.realpath(store_dir) in (os.path.realpath(memory.global_dir()),
                                                                  os.path.realpath(memory.seat_dir(ctx['seat']))):
@@ -629,7 +637,7 @@ HANDLERS = {'session_start': on_session_start, 'user_turn': on_user_turn, 'befor
 
 
 def run_ephemeral(e, s, ctx):
-    """A worker, snapshot or fork: the safety rules only."""
+    """A worker or a snapshot: the safety rules only."""
     if e['event'] == 'before_tool':
         blocks = rules.run(e, ctx)[0]
         for rule, msg in blocks:
@@ -651,6 +659,8 @@ def handle(harness, data):
         s = session.load(sid)
         s['sid'], s['harness'] = sid, harness
         s.setdefault('cwd', e.get('cwd', ''))
+        if e.get('transcript'):
+            s['transcript'] = e['transcript']  # where governance reads what this window said
         adapters.normalize(e)
         ctx = context(e, s)
         if paused(ctx['project'], sid):

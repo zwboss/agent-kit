@@ -104,8 +104,7 @@ Nothing from governance is typed into your window or interrupts the user. Before
 agent-kit compares the shared files with what this session was last shown and puts one line per change in
 your context: norms (in full), global memory, this window's memory and to-dos, its duty; whoever changed
 them and however. What this session wrote itself is never reported back. Take the lines in, and mention
-them only when they affect the work at hand; the files are the reference. Questions from governance are answered by a
-background copy of your session, not by you. The user sees all of it with `agent-kit activity`,
+them only when they affect the work at hand; the files are the reference. The user sees all of it with `agent-kit activity`,
 `agent-kit watch` (a terminal of its own), `/agent-kit-pane` in Claude Code (a pane beside the chat), or one
 line at the end of a turn when config `show_background` is on.
 
@@ -133,15 +132,15 @@ first; each closes by naming what it left behind (`--left memory:<file> | norm:<
 - **daily-review** (once a day, or `/agent-kit:review`): norms, global memory, every window's memory,
   inbox items older than a week, and a look-back over every window's user messages since the last review
   (with the transcripts): turn what should outlive the conversation into memory, norms or rules. Promote
-  facts several windows share (`agent-kit memory promote <file>`); ask a window when unsure
-  (`agent-kit ask <window> "…"`: a background copy of its session answers into the inbox).
+  facts several windows share (`agent-kit memory promote <file>`); when unsure whether a window's fact still
+  holds, read what it said (`agent-kit transcript <window>`), and ask the user if that does not settle it.
 - **error / escalate**: give each mistake its kind (`agent-kit error classify <id> <rule-or-key>`), find the
   root cause and land it at the right layer; a mistake that recurs moves up a layer (text → remind → block).
 - **proposal**: land it, or close it with the reason.
 - **admit / admit-review**: register a window's duty and scope (`agent-kit seat admit <window> --duty "…" [--scope <dirs>]`);
   open a new window with its duty set first: `agent-kit seat new <name> --duty "…"` prints the command to start it.
 - **unapproved**: ask the user to approve the listed verify commands. **confirm**: a new rule waits for the
-  user. **digest**: relay the weekly digest, including the questions no background copy could answer.
+  user. **digest**: relay the weekly digest.
 - Loosening the governance window's own constraints needs the user's words first: `agent-kit grant "<…>"`.
 
 ## Commands for the user
