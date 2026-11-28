@@ -854,20 +854,39 @@ class Core(Home):
         self.assertEqual(code, 0, err)                                 # a warning does not stop the agent
         self.assertIn('looks like a to-do', out)                       # it is said, as context
 
-    def test_pending_verify_commands_are_approved_before_any_daily_run(self):
+    def test_an_approval_is_bound_to_the_list_the_user_saw(self):
         self.start()
         self.govern_here()
         from agentkit import todo
         f = todo.file_of(self.me())
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text('- [ ] ship it\n  verify: test -f /tmp/shipped\n- [ ] decide\n  waiting: user\n')
-        self.assertEqual(todo.pending(), ['test -f /tmp/shipped'])
+        self.assertEqual(todo.pending(), ['test -f /tmp/shipped'])     # read now: no daily run needed first
+        code, out, _ = self.cli('todo', 'pending')
+        self.assertIn('- test -f /tmp/shipped', out)
+        shown = todo.list_id(['test -f /tmp/shipped'])
+        self.assertIn(shown, out)
         self.prompt('yes approve the pending checks')
         code, out, _ = self.cli('todo', 'approve', '--pending', '--quote', 'yes approve the pending checks')
+        self.assertEqual(code, 1)                                       # which list? the one the user saw
+        f.write_text(f.read_text() + '- [ ] another\n  verify: test -f /tmp/other\n')
+        code, out, _ = self.cli('todo', 'approve', '--pending', shown, '--quote', 'yes approve the pending checks')
+        self.assertEqual(code, 1)                                       # a command was added after the user saw it
+        self.assertIn('changed', out)
+        self.assertFalse(todo.approved('test -f /tmp/shipped'))
+        now = todo.list_id(todo.pending())
+        code, out, _ = self.cli('todo', 'approve', '--pending', now, '--quote', 'yes approve the pending checks')
         self.assertEqual(code, 0, out)
-        self.assertIn('1 approved', out)
+        self.assertIn('2 approved', out)
+        f.write_text(f.read_text() + '- [ ] a third\n  verify: test -f /tmp/third\n')
+        code, out, _ = self.cli('todo', 'approve', '--pending', todo.list_id(todo.pending()), '--quote',
+                                'yes approve the pending checks')
+        self.assertEqual(code, 1)                                       # the same words approve once
+        self.assertFalse(todo.approved('test -f /tmp/third'))
+        code, out, _ = self.cli('todo', 'revoke', 'test -f /tmp/other')
+        self.assertEqual(code, 0, out)
+        self.assertFalse(todo.approved('test -f /tmp/other'))
         self.assertTrue(todo.approved('test -f /tmp/shipped'))
-        self.assertEqual(todo.pending(), [])
 
     def test_a_norm_file_fixed_elsewhere_has_no_size_budget(self):
         self.start()

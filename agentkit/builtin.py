@@ -228,7 +228,7 @@ def agent_kit_sub(c):
 GOVERNANCE_CMDS = {('seat', 'admit'), ('seat', 'drop'), ('seat', 'duty'), ('seat', 'governance'), ('seat', 'approve'),
                    ('seat', 'new'), ('inbox', 'close'), ('grant',), ('norms', 'render'), ('error', 'classify'),
                    ('import-memory',), ('tell',), ('transcript',), ('memory', 'promote'), ('memory', 'confirm'),
-                   ('memory', 'reject'), ('todo', 'assign'), ('todo', 'approve'), ('init',), ('uninstall',)}
+                   ('memory', 'reject'), ('todo', 'assign'), ('todo', 'approve'), ('todo', 'revoke'), ('init',), ('uninstall',)}
 WORK_CMDS = {('propose',), ('error', 'report'), ('seat', 'propose-duty'), ('status',), ('doctor',),
              ('activity',), ('watch',)}
 

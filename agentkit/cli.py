@@ -1,5 +1,6 @@
 """agent-kit command line. Run `agent-kit help` for the list."""
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -62,6 +63,18 @@ def consent(action, quote, seat=None):
         return True
     sid = caller_session()
     return govern.user_said(quote, seat if seat is not None else caller_seat(), action=action, session=sid or None)
+
+
+def consent_once(action, quote):
+    """The user's words approve one action once: the same words cannot approve something else later."""
+    if human():
+        return True
+    key = hashlib.sha1(f'{caller_session()}|{action}|{quote.strip()}'.encode()).hexdigest()
+    with store.update_json(store.state('quotes-used.json')) as used:
+        if key in used:
+            return False
+        used[key] = store.now()
+    return True
 
 
 def governs(seat):
@@ -343,12 +356,31 @@ def cmd_todo(a):
             print(t('cli.need-user-quote', action=t('action.approve')))
             return 1
         cmds = [x for x in (a.seat, a.text) if x]
-        if a.pending:
-            cmds += [c for c in todo.pending() if c not in cmds]
+        if a.pending is not None:
+            now = todo.pending()
+            if a.pending != todo.list_id(now):  # the list the user saw, not whatever is pending by now
+                print(t('todo.list-changed') if a.pending else t('todo.need-list-id'))
+                return 1
+            cmds += [c for c in now if c not in cmds]
+        if not consent_once('approve', a.quote):
+            print(t('cli.quote-used'))
+            return 1
         for c in cmds:
             todo.approve(c)
             print(t('todo.approved', cmd=c[:120]))
         print(t('todo.approved-n', n=len(cmds)))
+        return 0
+    if a.action == 'pending':
+        now = todo.pending()
+        for c in now:
+            print(f'- {c}')
+        print(t('todo.list-id', id=todo.list_id(now), n=len(now)))
+        return 0
+    if a.action == 'revoke':  # taking an approval back needs no quote: it only removes a permission
+        if not human() and not governs(caller_seat()):
+            print(t('cli.need-governance'))
+            return 1
+        print(t('todo.revoked' if todo.revoke(a.seat) else 'todo.not-approved', cmd=a.seat[:120]))
         return 0
     if a.action == 'assign':
         seat = resolve_seat(a.seat)
@@ -510,12 +542,13 @@ def main(argv=None):
     p.add_argument('--json', action='store_true')
     p.add_argument('--quote', default='')
     p = sub.add_parser('todo')
-    p.add_argument('action', nargs='?', choices=['list', 'lint', 'check', 'approve', 'assign'], default='list')
+    p.add_argument('action', nargs='?', choices=['list', 'lint', 'check', 'pending', 'approve', 'revoke', 'assign'], default='list')
     p.add_argument('seat', nargs='?', default='')
     p.add_argument('text', nargs='?', default='')
     p.add_argument('--done-when', dest='done_when', default='')
     p.add_argument('--json', action='store_true')
-    p.add_argument('--pending', action='store_true')
+    p.add_argument('--pending', nargs='?', const='', default=None, metavar='LIST_ID',
+                   help='approve the list `agent-kit todo pending` showed (its id), nothing added since')
     p.add_argument('--quote', default='')
     p = sub.add_parser('norms')
     p.add_argument('action', nargs='?', choices=['list', 'check', 'render'], default='list')

@@ -111,6 +111,19 @@ def approve(cmd):
             c['approved_commands'].append(digest)
 
 
+def list_id(cmds):
+    """The id of a pending list as shown to the user: an approval names it, so a command added since is not in it."""
+    return hashlib.sha1('\n'.join(sorted(cmds)).encode()).hexdigest()[:8]
+
+
+def revoke(cmd):
+    digest = hashlib.sha1(cmd.strip().encode()).hexdigest()
+    with store.update_json(store.path('config.json')) as c:
+        had = digest in (c.get('approved_commands') or [])
+        c['approved_commands'] = [x for x in c.get('approved_commands') or [] if x != digest]
+    return had
+
+
 def pending():
     """Verify commands not approved yet, read from the to-do files and memory as they are now (no daily run
     needed before an approval)."""

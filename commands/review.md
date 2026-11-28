@@ -16,5 +16,6 @@ description: Run the daily review now (governance window) — norms, global memo
 5. Look-back: read each window's user messages since the last review (the transcripts are listed); make
    sure each correction, standing instruction and confirmed approach has landed somewhere.
 6. Inbox items older than a week: close them or say why they wait. Verify commands waiting for approval:
-   ask the user once for all of them, then `agent-kit todo approve --pending --quote "<their words>"`.
+   show the user the list `agent-kit todo pending` prints and ask once, then
+   `agent-kit todo approve --pending <list id> --quote "<their words>"` (a command added since is not in it).
 7. Close the item: `agent-kit inbox close <id> --left done --note "<what changed>"`.

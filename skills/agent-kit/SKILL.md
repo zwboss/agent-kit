@@ -95,7 +95,9 @@ changed rule runs as a trial until the user confirms that version: ask with opti
 Every item says how to tell it is done: `verify:` (+ `open-if:`), `due:`, or `waiting: user`. Delete done
 items. A promise in your reply ("after X I'll…") becomes a to-do in the same turn, or say "no to-do needed,
 because …". The daily run executes a `verify:` command only after the user approved it
-(`agent-kit todo approve "<command>" --quote "<their words>"`, or `--pending` for all listed ones).
+(`agent-kit todo approve "<command>" --quote "<their words>"`; for all of them, show the list `agent-kit todo pending`
+prints and approve exactly it: `--pending <list id>`. One quote approves once; `agent-kit todo revoke "<command>"`
+takes an approval back).
 Work for another window: `agent-kit propose --kind crossseat "<what, for whom>"`.
 
 ## What governance does in the background

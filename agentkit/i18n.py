@@ -139,7 +139,7 @@ M = {
                          'The parts of policy.json that constrain the governance seat itself (strict, governance_seat, permissions, inherit_dir_sessions, built-in rule switches) changed without the user\'s grant and were put back. To change them: after the user agrees, run agent-kit grant "<the user\'s words>".'),
     # daily / digest
     'daily.todo-changed': ('每日核对发现本工位这些待办有变化（核对、到期或很久没动），请核对并更新：', 'The daily check found changes in this seat\'s to-dos (verified, due or stale); please check and update:'),
-    'daily.unapproved': ('这些待办的核对命令不是只读的，需要用户同意后才自动执行（agent-kit todo approve "<命令>"）：', 'These verify commands are not read-only and run only after the user approves them (agent-kit todo approve "<command>"):'),
+    'daily.unapproved': ('这些待办的核对命令不是只读的，需要用户同意后才自动执行（agent-kit todo pending 列出清单给用户看，同意后 agent-kit todo approve --pending <编号>）：', 'These verify commands are not read-only and run only after the user approves them (agent-kit todo pending lists them for the user; once they agree, agent-kit todo approve --pending <id>):'),
     'daily.selfcheck': ('规则自检失败（规则可能已经不起作用），马上处理：', 'Rule self-test failed (a rule may no longer work); handle it now:'),
     'daily.summary': ('每日核对完成：待办变化 {todo} 件，记忆问题 {memory} 处，自检失败 {fails} 条。', 'Daily run done: {todo} to-do changes, {memory} memory findings, {fails} self-test failures.'),
     'digest.title': ('# 每周简报 {date}（请转告用户）', '# Weekly digest {date} (relay it to the user)'),
@@ -209,6 +209,12 @@ M = {
     'adopt.todos-undone': ("{seat} 有 {n} 条迁过来的待办没写怎样算做完（verify / due / waiting 至少一项），请补上：", "{seat}: {n} adopted to-do(s) say neither verify, due nor waiting; add one:"),
     'init.data-exists': ("数据目录 {home} 已存在（上次安装于 {at}，全局记忆 {mem} 条，{seats} 个窗口），沿用其中的内容。", "The data directory {home} exists already (installed {at}, {mem} global memory entries, {seats} windows): it is used as it is."),
     'doctor.size-exempt': ("不限（策略 norms_size_exempt）", "no budget (policy norms_size_exempt)"),
+    'todo.list-id': ("以上 {n} 条，清单编号 {id}。把这份清单原样给用户看，用户同意后运行 agent-kit todo approve --pending {id} --quote \"<用户原话>\"。", "{n} command(s) above, list id {id}. Show the user this list as it is; once they agree: agent-kit todo approve --pending {id} --quote \"<their words>\"."),
+    'todo.need-list-id': ("要带清单编号：先运行 agent-kit todo pending，把清单给用户看，再用 --pending <编号> 批准那一份。", "Name the list: run agent-kit todo pending, show the user the list, then approve that one with --pending <id>."),
+    'todo.list-changed': ("待批准的清单在给用户看之后变了（有新增或减少），这次一条也没批。重新运行 agent-kit todo pending，把新清单给用户看。", "The pending list changed after the user saw it (a command added or gone): nothing was approved. Run agent-kit todo pending again and show the user the new list."),
+    'cli.quote-used': ("这句用户原话已经用来批准过一次了；同一句话不能再批准别的。请用户对这次的事明确说一句。", "These words of the user approved something once already; they cannot approve anything else. Ask the user to say it for this one."),
+    'todo.revoked': ("已撤销批准：{cmd}", "Approval taken back: {cmd}"),
+    'todo.not-approved': ("这条命令本来就没有批准：{cmd}", "This command was not approved: {cmd}"),
     'init.uninstalled': ('已卸载插件和定时任务；数据还在 {home}（要删就自己删）。', 'Plugin and schedule removed; your data stays in {home} (delete it yourself if you want).'),
     # cli
     'cli.description': ('agent-kit：规则从纠错里长出来，记忆保持干净，待办每天核对。', 'agent-kit: rules that grow from corrections, clean memory, to-dos checked daily.'),
