@@ -26,7 +26,8 @@ LEAVES = {
     'crossseat': ['todo'], 'digest': ['relayed'], 'unapproved': ['reason', 'done'],
     'confirm': ['done'], 'reply': ['done', 'memory', 'norm', 'reason'],
 }
-PROTECTED_KEYS = ('strict', 'governance_seat', 'permissions', 'inherit_dir_sessions')
+PROTECTED_KEYS = ('strict', 'strict_scope', 'governance_seat', 'permissions', 'inherit_dir_sessions', 'confirm_new_rules',
+                  'features', 'ephemeral_env', 'ephemeral_paths', 'read_commands_extra', 'scope_extra')
 
 
 # ------------------------------------------------------------ inbox
@@ -182,8 +183,8 @@ def deliver(seat, limit=2000):
             it['delivered'] = True
             used += len(it['text'])
             out.append(dict(it))
-        d['items'] = [x for x in d.get('items', []) if not x.get('delivered') or
-                      (x['kind'] == 'question' and not x.get('answered'))][-50:]
+        waiting = [x for x in d.get('items', []) if not x.get('delivered') or (x['kind'] == 'question' and not x.get('answered'))]
+        d['items'] = waiting  # what was given is dropped; nothing waiting is ever cut
     return out
 
 
@@ -246,7 +247,7 @@ def record_error(source, seat, project, said='', context='', key=''):
             seat, project, ref=eid, dedupe=f'escalate:{key}')
     else:
         add('error', t('error.new', source=source, said=said[:300] or context[:300]), seat, project, ref=eid,
-            dedupe=f'error:{source}:{key}' if key else '')
+            dedupe=f'error:{source}:{key}:{seat}' if key else '')
     return eid
 
 
@@ -300,22 +301,30 @@ ACTION_WORDS = {
 MIN_QUOTE = 6
 
 
-def user_said(quote, seat=None, minutes=30, action=None):
+NEGATION = r'不要|别|不用|不需要|先不|暂不|不想|不能|\b(?:don\'?t|do not|not|never|no need)\b'
+
+
+def user_said(quote, seat=None, minutes=30, action=None, session=None):
     """True when `quote` is the user's own words: at least MIN_QUOTE characters, found in a user message or
-    question answer of `seat`'s sessions (any session when seat is None) from the last `minutes`, and,
-    with `action`, saying that action."""
+    question answer of `session` (when known) or of `seat`'s sessions from the last `minutes`, and, with
+    `action`, saying that action without negating it ("don't pause" is no consent to pause)."""
     quote = (quote or '').strip().strip('"\'“”')
     if len(quote) < MIN_QUOTE:
         return False
-    if action and not re.search(ACTION_WORDS[action], quote, re.I):
-        return False
+    if action:
+        m = re.search(ACTION_WORDS[action], quote, re.I)
+        if not m or re.search(NEGATION, quote[max(0, m.start() - 12):m.start()], re.I):
+            return False
     fresh = time.time() - minutes * 60
     d = store.state('sessions')
     for f in d.glob('*.json') if d.exists() else []:
         s = store.read_json(f, {})
+        if session is not None and s.get('sid') != session:
+            continue
         if seat is not None and s.get('seat') != seat:
             continue
-        said = [s.get('prompt', '')] if s.get('turn_start', 0) > fresh else []
+        said = [x['text'] for x in s.get('prompts', []) if x.get('t', 0) > fresh]
+        said += [s.get('prompt', '')] if s.get('turn_start', 0) > fresh else []
         said += [a['text'] for a in s.get('answers', []) if a.get('t', 0) > fresh]
         if any(quote in x for x in said):
             return True
@@ -379,9 +388,10 @@ def protected_part(pol):
     return out
 
 
-def guard_policy_write(path):
+def guard_policy_write(path, before=None):
     """After policy.json was written: protected parts may change only under a fresh user grant; otherwise
-    they are put back from the last committed version. Returns feedback lines."""
+    they are put back from what the file held before this write (else the last committed version). Returns
+    feedback lines; a file that does not parse is reported and left for the writer to fix."""
     p = Path(path)
     if p.resolve() != store.path('policy.json').resolve():
         return []
@@ -389,8 +399,11 @@ def guard_policy_write(path):
         new = json.loads(p.read_text())
     except ValueError as exc:
         return [t('policy.bad-json', err=str(exc))]
-    old_text = store.git('show', 'HEAD:policy.json').stdout
-    old = json.loads(old_text) if old_text.strip() else {}
+    old_text = before if before is not None else store.git('show', 'HEAD:policy.json').stdout
+    try:
+        old = json.loads(old_text) if old_text.strip() else {}
+    except ValueError:
+        old = {}
     if protected_part(new) == protected_part(old) or granted():
         return policy_problems(new)
     for k in PROTECTED_KEYS:

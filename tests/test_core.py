@@ -258,7 +258,7 @@ class Core(Home):
         _, err, code = self.write(bad)
         self.assertEqual(code, 2)
         self.assertIn('type opinion is not one of', err)
-        self.assertIn('say what would make this note wrong', err)
+        self.assertIn('what would make this note wrong', err)
         bad.unlink()
         good = d / 'deploy-target.md'
         good.write_text(NOTE.format(name='deploy-target', desc='Where releases go', type='decision',
@@ -363,6 +363,17 @@ class Core(Home):
         self.assertNotIn('Global memory changed', out)
         out, _, _ = self.start('s4')
         self.assertNotIn('Global memory (', out)  # Claude loads it from CLAUDE.md itself
+
+    def test_a_resumed_session_hears_what_changed_while_it_was_away(self):
+        self.start()
+        self.prompt('hi')
+        from agentkit import memory
+        g = memory.global_dir() / 'while-away.md'
+        g.write_text(NOTE.format(name='while-away', desc='Written while the session was closed', type='fact', extra='source: x', body='x'))
+        out, _, _ = self.start(source='resume')
+        self.assertIn('Written while the session was closed', out)  # the index is rebuilt: the entry was written outside any hook
+        out, _, _ = self.prompt('back again')
+        self.assertIn('Global memory changed: added while-away', out)
 
     def test_changes_from_anywhere_reach_the_window_before_the_next_message(self):
         self.start()
@@ -497,6 +508,9 @@ class Core(Home):
         self.prompt('再来一次')
         _, _, code = self.stop('已推送：`git push origin main`，CI 通过。')
         self.assertEqual(code, 0)
+        self.prompt('把这段说明用英文写一版给外部同事')
+        _, _, code = self.stop('Here is the English version: each window compares the shared files before every message.')
+        self.assertEqual(code, 0)  # the user asked for English in this message
         self.prompt('干活')
         for i in range(15):
             out, _, _ = self.bash('ls', post=True)
@@ -878,6 +892,123 @@ class Core(Home):
         from agentkit import memory
         self.assertFalse((self.home() / 'evil.md').exists())
         self.assertTrue(any(p.name.endswith('evil.md') for p in memory.notes(memory.global_dir())))
+
+    # ------------------------------------------------------------------ second review
+
+    def test_a_second_session_in_the_governance_project_is_a_work_window(self):
+        self.start('gov')
+        self.prompt('make this window the governance window please', 'gov')
+        code, out, err = self.cli('seat', 'governance', '--quote', 'make this window the governance window',
+                                  env={'CLAUDE_CODE_SESSION_ID': 'gov'})
+        self.assertEqual(code, 0, out + err)
+        self.start('other-session')  # same project, another window
+        _, err, code = self.write(self.home() / 'norms.md', 'other-session', post=False)
+        self.assertEqual(code, 2)
+        self.assertIn('AK-governance-files', err)
+        _, _, code = self.write(self.home() / 'norms.md', 'gov', post=False)
+        self.assertEqual(code, 0)
+
+    def test_redirecting_agent_kit_output_is_still_a_write(self):
+        self.start()
+        _, err, code = self.bash(f'agent-kit status > {self.home()}/state/paused.json')
+        self.assertEqual(code, 2)
+        self.govern_here()
+        other = self.other()
+        self.start('s2', other)
+        _, err, code = self.bash(f'agent-kit status > {self.home()}/policy.json', 's2', other)
+        self.assertEqual(code, 2)
+        _, err, code = self.write(self.home() / 'seats' / 'someone-new' / 'todo.md', 's2', other, post=False)
+        self.assertEqual(code, 2)  # another window's folder, created or not
+
+    def test_reading_and_copying_from_protected_places_is_allowed(self):
+        self.start()
+        self.govern_here()
+        other = self.other()
+        self.start('s2', other)
+        for cmd in ('git config --get core.hooksPath', 'git push --force --dry-run',
+                    f'cp {self.home()}/norms.md ./reference.md', 'grep -n "case" app.py'):
+            _, err, code = self.bash(cmd, 's2', other)
+            self.assertEqual(code, 0, cmd + err)
+        self.policy(packs=['research'])
+        _, err, code = self.bash('cp data/raw/example.csv data/derived/example.csv', 's2', other)
+        self.assertEqual(code, 0, err)
+
+    def test_a_broken_entry_does_not_take_its_neighbours_down(self):
+        self.start()
+        self.rule_file('hello-reminder', 'Say hello.', when={'event': 'shell', 'pattern': 'hello-world'}, action='block',
+                       fields={'reversible': 'yes', 'evidence': 'x', 'detect': 'x'}, examples={'block': ['echo hello-world']})
+        self.rule_file('bad-when', 'broken', when='not a map', action='block')
+        _, err, code = self.bash('echo hello-world')
+        self.assertEqual(code, 2)
+        self.assertIn('Say hello', err)
+
+    def test_a_rule_that_fails_its_examples_runs_as_a_trial(self):
+        self.start()
+        p = self.rule_file('wrong-examples', 'Never run deploy.', when={'event': 'shell', 'pattern': 'deploy-now'}, action='block',
+                           fields={'reversible': 'no', 'evidence': 'x', 'detect': 'x'}, examples={'block': ['something else']})
+        _, err, code = self.write(p)
+        self.assertIn('wrong-examples', err)
+        _, _, code = self.bash('deploy-now')
+        self.assertEqual(code, 0)  # its own examples fail: recorded as a trial, blocks nothing
+
+    def test_quotes_come_from_this_session_and_never_negate(self):
+        self.start('a')
+        self.start('b')
+        self.prompt('please pause it for this project', 'a')
+        code, out, _ = self.cli('off', '--quote', 'please pause it', env={'CLAUDE_CODE_SESSION_ID': 'b'})
+        self.assertEqual(code, 1)  # the same project, another window: not its user's words
+        self.prompt('do not pause it, keep the rules on', 'b')
+        code, out, _ = self.cli('off', '--quote', 'do not pause it', env={'CLAUDE_CODE_SESSION_ID': 'b'})
+        self.assertEqual(code, 1)
+        self.prompt('ok', 'a')  # a later message does not erase the earlier one
+        code, out, _ = self.cli('off', '--quote', 'please pause it', env={'CLAUDE_CODE_SESSION_ID': 'a'})
+        self.assertEqual(code, 0, out)
+
+    def test_a_policy_that_does_not_parse_is_not_committed_and_the_last_one_holds(self):
+        self.start()
+        self.govern_here()
+        from agentkit import config, store
+        p = store.path('policy.json')
+        p.write_text(json.dumps({'packs': [], 'strict': True}))
+        store.commit('policy', 'test', [p])
+        p.write_text('{"packs": [], "strict": true,')
+        _, err, code = self.write(p)
+        self.assertEqual(code, 2)
+        self.assertIn('"strict": true', store.git('show', 'HEAD:policy.json').stdout)
+        config._cache.clear()
+        self.assertTrue(config.policy().get('strict'))  # the last version that parsed stays in force
+
+    def test_notices_beyond_the_budget_wait_for_the_next_time(self):
+        self.start()
+        from agentkit import govern
+        self.policy(budgets={'session_total': 100})
+        govern.tell(self.me(), 'NOTICE-MARKER important')
+        out, _, _ = self.start('s2')
+        if 'NOTICE-MARKER' not in out:
+            self.assertTrue(govern.deliver(self.me()))  # not given, so still waiting
+
+    def test_one_inbox_item_per_window_for_the_same_kind_of_mistake(self):
+        self.start()
+        from agentkit import govern
+        govern.record_error('rework', 'dir:/a', '', key='rework:main.py')
+        govern.record_error('rework', 'dir:/b', '', key='rework:main.py')
+        self.assertEqual(len([x for x in govern.open_items() if x['kind'] == 'error']), 2)
+
+    def test_listing_is_not_landing(self):
+        self.start()
+        self.govern_here()
+        self.prompt('from now on always run the tests before committing')
+        self.bash('agent-kit memory list', post=True)
+        self.bash('agent-kit todo list', post=True)
+        _, _, code = self.stop('ok')
+        self.assertEqual(code, 2)
+
+    def test_project_norms_each_harness_does_not_load_itself(self):
+        (self.project / 'CLAUDE.md').write_text('# project\n- PROJECT-MARKER\n')
+        out, _, _ = self.run_hook('codex', dict(self.claude('SessionStart', 'cx'), source='startup'))
+        self.assertIn('PROJECT-MARKER', out)
+        out, _, _ = self.start('cl')
+        self.assertNotIn('PROJECT-MARKER', out)  # Claude loads CLAUDE.md itself
 
     # ------------------------------------------------------------------ parsers
 

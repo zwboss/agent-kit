@@ -10,6 +10,7 @@ Everything else starts from a default and grows from what the user asks for and 
 found on the machine are all installed; the language follows the system locale. `--dry-run` and `--plan`
 write nothing.
 """
+import hashlib
 import json
 import os
 import platform
@@ -46,9 +47,10 @@ def existing(harnesses=None):
             text = ''
         if text:
             out['norms'].append(str(f))
-    for d in claude_memory_dirs():
-        if any(d.glob('*.md')):
-            out['memory'].append(str(d))
+    if harnesses is None or 'claude' in harnesses:
+        for d in claude_memory_dirs():
+            if any(d.glob('*.md')):
+                out['memory'].append(str(d))
     return out
 
 
@@ -122,7 +124,7 @@ def install_shells(harnesses, dry=False):
     if 'antigravity' in harnesses:
         target = Path.home() / '.gemini' / 'config' / 'plugins' / 'agent-kit'
         ok, msg = True, t('init.agy-linked', target=target)
-        if target.is_symlink() and Path(os.readlink(target)).resolve() != store.REPO.resolve() and not ours(target):
+        if target.is_symlink() and (target.parent / os.readlink(target)).resolve() != store.REPO.resolve() and not ours(target):
             ok, msg = False, t('init.not-ours', target=target)
         elif target.exists() and not target.is_symlink():
             ok, msg = False, t('init.not-ours', target=target)
@@ -141,6 +143,8 @@ def ours(link):
         dest = Path(os.readlink(link))
     except OSError:
         return False
+    if not dest.is_absolute():
+        dest = Path(link).parent / dest
     root = dest.parent.parent if dest.name == 'agent-kit' and dest.parent.name == 'bin' else dest
     return (root / 'agentkit' / '__init__.py').exists() or not dest.exists() and 'agent-kit' in str(dest)
 
@@ -199,7 +203,9 @@ def schedule(hhmm, dry=False):
     if shutil.which('systemctl') and subprocess.run(['systemctl', '--user', 'is-system-running'], capture_output=True).returncode in (0, 1):
         d = Path.home() / '.config' / 'systemd' / 'user'
         store.write_text(d / 'agent-kit-daily.service', f'[Unit]\nDescription=agent-kit daily\n\n[Service]\nType=oneshot\n'
-                                                        f'Environment="AGENT_KIT_HOME={store.home()}"\nExecStart="{exe}" daily\n')
+                                                        f'Environment="AGENT_KIT_HOME={store.home()}"\n'
+                                                        f'Environment="PATH={Path.home()}/.local/bin:/usr/local/bin:/usr/bin:/bin"\n'
+                                                        f'ExecStart="{exe}" daily\n')
         store.write_text(d / 'agent-kit-daily.timer', f'[Unit]\nDescription=agent-kit daily\n\n[Timer]\nOnCalendar=*-*-* {h:02d}:{m:02d}:00\n'
                                                       'Persistent=true\n\n[Install]\nWantedBy=timers.target\n')
         subprocess.run(['systemctl', '--user', 'daemon-reload'], capture_output=True)
@@ -210,7 +216,8 @@ def schedule(hhmm, dry=False):
         return True, t('init.scheduled', how='systemd --user agent-kit-daily.timer', at=hhmm)
     if not shutil.which('crontab'):
         return False, t('init.schedule-failed', how='cron', err='crontab not found')
-    line = f'{m} {h} * * * AGENT_KIT_HOME={shlex.quote(str(store.home()))} {shlex.quote(exe)} daily  # agent-kit'
+    line = (f'{m} {h} * * * PATH={shlex.quote(str(Path.home()) + "/.local/bin")}:/usr/local/bin:/usr/bin:/bin '
+            f'AGENT_KIT_HOME={shlex.quote(str(store.home()))} {shlex.quote(exe)} daily  # agent-kit')
     cur = subprocess.run(['crontab', '-l'], capture_output=True, text=True).stdout
     new = '\n'.join(x for x in cur.splitlines() if '# agent-kit' not in x) + '\n' + line + '\n'
     r = subprocess.run(['crontab', '-'], input=new.lstrip('\n'), text=True, capture_output=True)
@@ -291,20 +298,31 @@ def snapshot_dir():
 def import_notes(src, target, source_note):
     """Copy the notes of one folder into a store. Returns (count, rule-like files)."""
     n, rules_like = 0, []
+    done = set(config.config().get('imported') or [])
     for p in sorted(Path(src).glob('*.md')):
         if p.name == 'MEMORY.md':
             continue
+        digest = hashlib.sha1(p.read_bytes()).hexdigest()
+        if digest in done:
+            continue  # taken over before
+        done.add(digest)
         fm, body = memory.parse(p)
         fm = fm or {}
         name = free_name(target, safe_name(fm.get('name'), p.stem))
         typ = TYPE_MAP.get(fm.get('type', ''), 'fact')
         extra = {k: fm[k] for k in memory.STALE_KEYS if fm.get(k)} or {'source': f'{source_note} {p.name}'}
-        out = memory.write_note(target, name, str(fm.get('description', ''))[:300] or name, typ, body, **extra)
+        cap = config.budget('memory_description') or 80
+        desc = str(fm.get('description', '')) or name
+        out = memory.write_note(target, name, desc if len(desc) <= cap else desc[:cap - 1] + '…', typ, body, **extra)
         if fm.get('type') == 'feedback':
             rules_like.append(str(out))
         n += 1
     memory.index(target)
+    config.set_config(imported=sorted(done))
     return n, rules_like
+
+
+MADE = []  # what this init wrote: the only paths it commits
 
 
 def consolidate(harnesses):
@@ -323,6 +341,7 @@ def consolidate(harnesses):
         for p in Path(d).glob('*.md'):
             store.write_text(snap / 'memory' / Path(d).parent.name / p.name, p.read_text(errors='replace'))
     store.commit('import: snapshot of existing norms and memory before agent-kit took them over', 'init', [snap])
+    MADE.append(snap)
     gnorm = norms.global_file()
     parts = [gnorm.read_text().rstrip()] if gnorm.exists() else []
     for f in ex['norms']:
@@ -331,6 +350,9 @@ def consolidate(harnesses):
         parts.append(f'\n## {t("init.imported-from", f=src)}\n\n{norms.BLOCK.sub("", text).strip()}\n')
         m = norms.BLOCK.search(text)
         store.write_text(src, m.group(0) + '\n' if m else '')  # rendered back right after
+        taken = config.config().get('taken_over') or {}
+        taken.setdefault(str(src), str(snap / 'norms' / src.parent.name / src.name))  # the first take-over is the original
+        config.set_config(taken_over=taken)
         report.append(t('init.norms-moved', f=src))
     store.write_text(gnorm, '\n'.join(parts).strip() + '\n')
     shared = config.expand(claude_settings().get('autoMemoryDirectory') or '/nonexistent')
@@ -346,9 +368,10 @@ def consolidate(harnesses):
                 continue
             target = memory.seat_dir(f'dir:{root}')
         n, rl = import_notes(d, target, f'imported on {store.today()} from {d}')
+        MADE.append(target)
         rules_like += rl
         report.append(t('init.memory-imported', n=n, src=d, dst=target))
-    store.commit('import: existing norms and memory taken over', 'init', 'all')
+    store.commit('import: existing norms and memory taken over', 'init', MADE + [norms.global_file(), memory.global_dir()])
     if rules_like or unclaimed:
         govern.add('proposal', t('init.review-import', n=len(rules_like)) + ''.join(f'\n- {x}' for x in rules_like[:20]) +
                    (('\n' + t('init.unclaimed') + ''.join(f'\n- {x}' for x in unclaimed)) if unclaimed else ''),
@@ -361,7 +384,10 @@ def claude_memory_off():
     kept in config.json so uninstall puts them back."""
     f = Path.home().joinpath(*CLAUDE_SETTINGS)
     with store.locked(f):
-        cur = store.read_json(f, {})
+        try:
+            cur = json.loads(f.read_text()) if f.exists() else {}
+        except ValueError:
+            return t('init.claude-settings-broken', f=f)  # left as it is: the user's file, being edited or broken
         before = {k: cur.get(k, '<unset>') for k in ('autoMemoryEnabled', 'autoDreamEnabled')}
         if cur.get('autoMemoryEnabled') is False and cur.get('autoDreamEnabled') is False:
             return ''
@@ -412,12 +438,14 @@ def apply(harnesses=None, manage=True, daily='09:00', dry=False, shells=True):
     memory.global_dir().mkdir(parents=True, exist_ok=True)
     if manage:
         out += consolidate(hs) if (existing(hs)['norms'] or existing(hs)['memory']) else []
-        if 'claude' in hs:
-            line = claude_memory_off()
-            if line:
-                out.append(line)
+    shells_ok = {}
     for name, ok, msg in install_shells(hs) if shells else []:
         out.append(f"{'OK ' if ok else '!! '}{name}: {msg}")
+        shells_ok[name] = ok
+    if manage and 'claude' in hs and shells_ok.get('claude', True):
+        line = claude_memory_off()  # only once agent-kit is in place to replace it
+        if line:
+            out.append(line)
     if config.feature('norms'):
         out += [t('init.rendered', f=f) for f in norms.render(hs)]
     exe, on_path, linked = link_cli()
@@ -425,7 +453,8 @@ def apply(harnesses=None, manage=True, daily='09:00', dry=False, shells=True):
     ok, msg = schedule(daily)
     out.append(('' if ok else '!! ') + msg)
     config.set_config(daily=daily or 'none', installed=store.now(), repo=str(store.REPO))
-    store.commit('init', 'init', 'all')
+    store.commit('init', 'init', MADE + [store.path(x) for x in ('.gitignore', 'config.json', 'policy.json', 'norms.md')]
+                 + [memory.global_dir()])
     return out
 
 
@@ -445,9 +474,18 @@ def uninstall(dry=False, shells=True):
     cli = Path.home() / '.local' / 'bin' / 'agent-kit'
     if cli.is_symlink() and ours(cli):
         cli.unlink()
+    taken = config.config().get('taken_over') or {}
     for f in norms.native_targets().values():
-        if f.exists() and norms.BLOCK.search(f.read_text()):
-            store.write_text(f, norms.BLOCK.sub('', f.read_text()).lstrip('\n'))
+        if not f.exists():
+            continue
+        rest = norms.BLOCK.sub('', f.read_text()).strip('\n')
+        snap = Path(taken.get(str(f), '') or '/nonexistent')
+        if snap.exists():  # the user's own text that was taken over goes back, with what they added since
+            original = snap.read_text()
+            store.write_text(f, original.rstrip('\n') + ('\n\n' + rest if rest.strip() else '') + '\n')
+            out.append(t('init.norms-restored', f=f))
+        elif norms.BLOCK.search(f.read_text()):
+            store.write_text(f, rest + ('\n' if rest else ''))
     line = claude_memory_restore()
     if line:
         out.append(line)

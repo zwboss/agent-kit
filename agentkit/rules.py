@@ -187,10 +187,10 @@ def shell_writes_to(cmd, patterns, cwd=''):
     for c in shell.commands(cmd):
         if shell.simple_read_only(c, tuple(config.policy().get('read_commands_extra') or [])):
             continue
-        named = shell.mentioned_paths(c, cwd)
+        named = shell.touched_paths(c, cwd)
         for g in patterns:
             frag = fixed_part(g)
-            if any(path_matches(p, g) for p in named) or (len(frag) >= 3 and frag in c.raw):
+            if any(path_matches(p, g) for p in named) or (c.opaque and len(frag) >= 3 and frag in c.raw):
                 return True
     return False
 
@@ -263,8 +263,9 @@ def pack_rules():
 
 
 def content_digest(spec):
-    """What a confirmation is bound to: the trigger, the action and the message of a rule."""
-    keep = {k: spec.get(k) for k in ('on', 'match', 'unless', 'paths', 'conditions', 'action', 'message')}
+    """What a confirmation is bound to: the trigger, the action, the message and whom the rule applies to."""
+    keep = {k: spec.get(k) for k in ('on', 'match', 'unless', 'paths', 'conditions', 'action', 'message', 'seats',
+                                     'except_seats', 'tags', 'except_tags', 'permission', 'min_tier')}
     return hashlib.sha1(json.dumps(keep, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
@@ -274,14 +275,21 @@ def global_rule_list():
     from . import govern, memory
     out = []
     confirm = config.policy().get('confirm_new_rules')
+    health = store.read_json(store.state('rule-health.json'), {})
     for spec in memory.global_rules():
+        if spec.get('broken'):
+            out.append(broken_rule(spec['id'], 'global', spec['broken']))
+            continue
         try:
             r = from_entry(spec, 'global')
         except Exception as exc:
             out.append(broken_rule(spec.get('id', '?'), 'global', exc))
             continue
-        if confirm and r.action in ('block', 'remind') and not govern.confirmed(r.id, content_digest(spec)):
+        digest = content_digest(spec)
+        if confirm and r.action in ('block', 'remind') and not govern.confirmed(r.id, digest):
             r.action, r.unconfirmed = 'trial', True
+        if health.get(r.id) == digest and r.action in ('block', 'remind'):
+            r.action, r.failing = 'trial', True  # fails its own examples: recorded, changes nothing, until fixed
         out.append(r)
     return out
 
@@ -343,9 +351,9 @@ def run(e, ctx, rules=None):
     """Apply the rules for this event. Returns (blocks, reminders, trials) as lists of (rule, message)."""
     blocks, reminders, trials = [], [], []
     for r in rules if rules is not None else all_rules():
-        if e.get('event') not in r.on or r.action == 'off' or not r.applies(ctx):
-            continue
         try:
+            if e.get('event') not in r.on or r.action == 'off' or not r.applies(ctx):
+                continue
             msg = call(r, e, ctx)
         except Exception as exc:  # fail open, and say so
             from .i18n import t

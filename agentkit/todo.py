@@ -121,6 +121,25 @@ def seat_of_file(f):
     return seat_of_home(Path(f).parent)
 
 
+def workdir(seat):
+    """Where a seat's verify commands run: its project, else where its latest session worked."""
+    if seat.startswith('dir:') and Path(seat[4:]).is_dir():
+        return seat[4:]
+    from .fork import latest_session
+    s = latest_session(seat) or {}
+    return s.get('cwd') if s.get('cwd') and Path(s['cwd']).is_dir() else None
+
+
+def run_verify(cmd, seat):
+    """(exit code, trimmed stdout) of an approved verify command, run in the seat's directory."""
+    try:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60, cwd=workdir(seat) if seat else None,
+                           stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout.strip() or p.stderr.strip()[-200:]
+    except subprocess.TimeoutExpired:
+        return -1, '(timeout)'
+
+
 def check_all():
     """Daily: run verify commands, flag due dates and stale items. Returns result rows."""
     seen_file = store.state('todo-seen.json')
@@ -135,14 +154,11 @@ def check_all():
             base = dict(file=str(f), seat=seat, title=it['title'][:120])
             if it.get('verify'):
                 if not approved(it['verify']):
-                    rows.append(dict(base, state='unapproved', output=it['verify'][:200]))
+                    rows.append(dict(base, state='unapproved', output=it['verify'][:200], cmd=it['verify']))
                     continue
-                try:
-                    p = subprocess.run(it['verify'], shell=True, capture_output=True, text=True, timeout=60)
-                    out = p.stdout.strip()
-                except subprocess.TimeoutExpired:
-                    out = '(timeout)'
-                rows.append(dict(base, state='open' if out == it.get('open_if', '') else 'changed', output=out[-200:]))
+                code, out = run_verify(it['verify'], seat)
+                state = 'error' if code != 0 else 'open' if out == it.get('open_if', '') else 'changed'
+                rows.append(dict(base, state=state, output=out[-200:]))
             elif it.get('due'):
                 rows.append(dict(base, state='due' if it['due'] <= store.today() else 'open', output=it['due']))
             elif not it.get('waiting') and time.time() - first > stale_days * 86400:

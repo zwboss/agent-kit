@@ -33,6 +33,7 @@ from . import activity, adapters, builtin, config, govern, memory, norms, rules,
 from .i18n import t
 
 NO_COMPACT_EVENT = ('antigravity',)
+QUESTION_TOOLS = ('AskUserQuestion', 'request_user_input', 'ask_question', 'ask_user')
 
 
 def paused(project_root, sid):
@@ -49,7 +50,7 @@ def context(e, s):
     seat = seats.identify(e, s)
     eph = bool(s.get('ephemeral'))
     tier = seats.tier()
-    gov = not eph and (seats.is_governance(seat) or tier == 0)
+    gov = not eph and (seats.is_governance(seat, e.get('session', '')) or tier == 0)
     return {'seat': seat, 'tier': tier, 'tags': seats.tags(seat) if seat else [], 'governance': gov,
             'registered': eph or seats.registered(seat, e.get('session', '')), 'project': s.get('project', ''),
             'state': s, 'harness': e['harness'], 'ephemeral': eph, 'cwd': e.get('cwd', ''), 'commit': []}
@@ -77,23 +78,30 @@ def base_parts(e, s, ctx, full):
         if full:
             parts.append(t('session.precedence'))
     if full:
-        parts += seat_messages(ctx, 2000)
+        parts.append(MESSAGES)  # taken out of the box in give_base, with the room that is left
     if config.feature('memory'):
         parts.append(memory_line(ctx, e['harness']))
     if config.feature('todo'):
         parts += todo_lines(ctx, full)
     if ctx['governance'] and ctx['tier'] >= 1:
         parts += inbox_lines() if full else inbox_pointer()
+        s['inbox_told'] = inbox_key()
     if full:
         parts += mine_pending(ctx)
         parts += duty_question(ctx)
     return parts
 
 
+MESSAGES = object()
+
+
 def give_base(e, s, ctx, full, budget=None):
     budget = budget or config.budget('session_total') or 10000
     out, used = [], 0
     for part in base_parts(e, s, ctx, full):
+        if part is MESSAGES:
+            room = min(2000, budget - used)
+            part = '\n'.join(seat_messages(ctx, room)) if room > 200 else ''
         if not part:
             continue
         if used + len(part) > budget:
@@ -112,7 +120,7 @@ def seat_line(ctx, status):
     if status == 'pending' or not ctx['registered']:
         return t('seat.pending-line', seat=seats.label(me), gov=seats.label(seats.governance()) if seats.governance() else '-')
     others = '; '.join(f"{seats.label(k)}: {v.get('duty') or t('seat.no-duty')}" for k, v in sorted(reg['seats'].items()) if k != me)
-    role = t('seat.role-governance') if seats.is_governance(me) else t('seat.role-work')
+    role = t('seat.role-governance') if ctx['governance'] else t('seat.role-work')
     return t('seat.line', seat=seats.label(me), role=role, duty=seats.duty(me) or t('seat.no-duty'),
              others=others or '-', gov=seats.label(seats.governance()))
 
@@ -160,6 +168,11 @@ def inbox_lines():
             ''.join(f"\n- {x['id']} [{x['kind']}] {x['text'][:90]}" for x in (blocking + [y for y in items if not y.get('blocking')])[:8])]
 
 
+def inbox_key():
+    items = govern.open_items()
+    return f"{len(items)}|{','.join(x['id'] for x in items[-3:])}"
+
+
 def inbox_pointer():
     items = govern.open_items()
     return [t('inbox.pointer', n=len(items))] if items else []
@@ -197,8 +210,15 @@ def view(ctx):
     for d in [memory.global_dir()] + ([memory.seat_dir(ctx['seat'])] if ctx['seat'] else []):
         for f in memory.notes(d):
             files[os.path.realpath(f)] = fingerprint(f)
-    return {'files': files, 'todo': [it['title'] for it in todo.mine(ctx['seat'])] if ctx['seat'] else [],
-            'duty': seats.duty(ctx['seat']) if ctx['seat'] else ''}
+    return {'files': files, 'todo': todo_view(ctx['seat']), 'duty': seats.duty(ctx['seat']) if ctx['seat'] else ''}
+
+
+def todo_view(seat):
+    """Each to-do as one line: title and its fields (a changed due date is a change)."""
+    if not seat:
+        return []
+    return [it['title'] + ''.join(f' | {k}: {it[k]}' for k in ('verify', 'open_if', 'due', 'waiting') if it.get(k))
+            for it in todo.mine(seat)]
 
 
 def fingerprint(f):
@@ -227,8 +247,13 @@ def view_changes(s, ctx):
                          gone=', '.join(gone) or '-', dir=memory.global_dir() if label == 'global' else memory.seat_dir(ctx['seat'])))
     added = [x for x in now['todo'] if x not in before.get('todo', [])]
     gone = [x for x in before.get('todo', []) if x not in now['todo']]
-    if added or gone:
-        out.append(t('view.todo', added='; '.join(added) or '-', gone='; '.join(gone) or '-', file=todo.file_of(ctx['seat'])))
+    titles = {x.split(' | ')[0] for x in added} & {x.split(' | ')[0] for x in gone}
+    changed = sorted(titles)  # same title, other fields: changed, not removed and added
+    added = [x.split(' | ')[0] for x in added if x.split(' | ')[0] not in titles]
+    gone = [x.split(' | ')[0] for x in gone if x.split(' | ')[0] not in titles]
+    if added or gone or changed:
+        out.append(t('view.todo', added='; '.join(added) or '-', changed='; '.join(changed) or '-', gone='; '.join(gone) or '-',
+                     file=todo.file_of(ctx['seat'])))
     if now['duty'] != before.get('duty', '') and now['duty']:
         out.append(t('view.duty', duty=now['duty']))
     for line in out:
@@ -239,9 +264,13 @@ def view_changes(s, ctx):
 def saw_own_write(s, ctx, p):
     """This session wrote `p` itself: it already knows, so the next comparison does not report it."""
     v = s.get('view')
+    key = os.path.realpath(p)
+    if norms.kind(p, ctx['project']) in ('global', 'project'):
+        s.setdefault('norms_seen', {})[norms.key(p)] = norms.digest(p)
     if v is None or not ctx['seat']:
         return
-    key = os.path.realpath(p)
+    if norms.kind(p, ctx['project']) in ('global', 'project'):
+        s.setdefault('norms_seen', {})[norms.key(p)] = norms.digest(p)
     store_dir = memory.store_of(p)
     if store_dir is not None and os.path.realpath(store_dir) in (os.path.realpath(memory.global_dir()),
                                                                  os.path.realpath(memory.seat_dir(ctx['seat']))):
@@ -250,7 +279,7 @@ def saw_own_write(s, ctx, p):
         else:
             v['files'].pop(key, None)
     if key == os.path.realpath(todo.file_of(ctx['seat'])):
-        v['todo'] = [it['title'] for it in todo.mine(ctx['seat'])]
+        v['todo'] = todo_view(ctx['seat'])
 
 
 def errors_notice(s):
@@ -271,7 +300,7 @@ def on_session_start(e, s, ctx):
     status = seats.on_session_start(ctx['seat'], e['session'])
     s['seat_status'] = status
     ctx.update(tier=seats.tier(), registered=seats.registered(ctx['seat'], e['session']))
-    ctx['governance'] = seats.is_governance(ctx['seat']) or ctx['tier'] == 0
+    ctx['governance'] = seats.is_governance(ctx['seat'], e['session']) or ctx['tier'] == 0
     if status == 'admitted' and ctx['tier'] >= 1:
         govern.add('admit-review', t('seat.admitted-auto', seat=who(ctx)), ctx['seat'], ctx['project'],
                    ref=ctx['seat'], dedupe=f"admit:{ctx['seat']}")
@@ -279,7 +308,12 @@ def on_session_start(e, s, ctx):
         govern.add('admit', t('seat.waiting', seat=who(ctx)), ctx['seat'], ctx['project'], ref=ctx['seat'],
                    dedupe=f"admit:{ctx['seat']}")
     norms.changes(s, ctx['project'], record_only=True)
-    s['view'] = view(ctx)
+    if config.feature('norms'):
+        old = norms.stale(config.config().get('harnesses') or [])
+        if old:
+            norms.render(old)  # norms.md was edited outside any hook: the harness loads the current text
+    if e.get('reason') not in ('resume', 'compact') or 'view' not in s:
+        s['view'] = view(ctx)  # a resumed or compacted session keeps its snapshot: the next message reports what changed meanwhile
     compact = e.get('reason') == 'compact'
     if compact:
         s['compacted_at'] = time.time()
@@ -299,22 +333,28 @@ def needs_base(e, s):
 
 
 def on_user_turn(e, s, ctx):
+    if not s.get('seat_status') and ctx['seat']:  # no session start came: register the window now
+        s['seat_status'] = seats.on_session_start(ctx['seat'], e.get('session', ''))
     session.new_turn(s, e.get('prompt', ''))
     s['turns_since_base'] = s.get('turns_since_base', 0) + 1
     r = {'inject': []}
     said = e.get('prompt', '')
     record_prompt(e, s, ctx, said)
     if needs_base(e, s):
+        compacted = bool(s.get('base_at')) and s.get('compacted_at', 0) > s['base_at']
         r['inject'].append(give_base(e, s, ctx, full=not s.get('base_at')))
+        if compacted:
+            r['inject'].append(t('session.after-compact', seat=who(ctx)))
+            if config.language() == 'zh':
+                r['inject'].append(t('reply.reminder'))
     for f, text in norms.changes(s, ctx['project']):
         r['inject'].append(t('norms.changed', f=f) + f'\n<updated-norms path="{f}">\n{text}\n</updated-norms>')
         activity.log(ctx['seat'], 'norms', str(f))
     r['inject'] += view_changes(s, ctx)
     r['inject'] += session.take(s)
     if ctx['governance'] and ctx['tier'] >= 1:
-        items = govern.open_items()
-        key = f"{len(items)}|{','.join(x['id'] for x in items[-3:])}"
-        if items and s.get('inbox_told') != key:
+        key = inbox_key()
+        if key != '0|' and s.get('inbox_told') != key:
             s['inbox_told'] = key
             r['inject'] += inbox_lines()
     r['inject'] += daily_lines(ctx, s)
@@ -351,6 +391,10 @@ def record_prompt(e, s, ctx, said):
 
 def on_before_tool(e, s, ctx):
     s['tool_started'] = time.time()
+    tl = e.get('tool') or {}
+    pol = store.path('policy.json')
+    if pol.exists() and (any(store.rel(p) == 'policy.json' for p in tl.get('paths', [])) or 'policy.json' in tl.get('command', '')):
+        s['policy_before'] = pol.read_text(errors='replace')
     blocks, reminders, trials = rules.run(e, ctx)
     for rule, msg in blocks:
         rules.log_block(e, ctx, rule, 'block', msg)
@@ -398,16 +442,22 @@ def changed_since(since, ctx):
     """This session's files modified since `since`: writes made by shell commands (printf > file, sed -i, mv)
     never show up as a file-write tool."""
     out = []
+    own = (str(memory.seat_home(ctx['seat'])) + '/') if ctx['seat'] else None
+    named = ctx.get('command', '')
     for f in writable(ctx):
         try:
-            if f.stat().st_mtime >= since - 1:
-                out.append(str(f))
+            if f.stat().st_mtime < since - 1:
+                continue
         except OSError:
             continue
-    for d in memory.stores(ctx['seat'] if ctx['seat'] else None):  # notes removed by the command
+        mine = own and str(f).startswith(own)
+        if mine or f.name in named or str(f.parent) in named or f.parent.name in named:
+            out.append(str(f))  # another window's file changed at the same moment is that window's business
+    dirs = memory.all_stores() if ctx['governance'] and ctx['tier'] >= 1 else memory.stores(ctx['seat'] or None)
+    for d in dirs:  # notes removed by the command
         if not d.exists():
             continue
-        tracked = store.git('ls-files', '--', store.rel(d) or '.').stdout.split()
+        tracked = store.git('ls-files', '--', store.rel(d) or '.').stdout.splitlines()
         out += [str(store.home() / x) for x in tracked if x.endswith('.md') and not (store.home() / x).exists()
                 and Path(x).name != 'MEMORY.md']
     return out
@@ -417,15 +467,17 @@ def on_after_tool(e, s, ctx):
     tl = e.get('tool') or {}
     feedback = []
     me = who(ctx)
-    if tl.get('name') == 'AskUserQuestion':
+    if tl.get('name') in QUESTION_TOOLS:
         session.remember_answers(s, tl.get('response'))
     paths = list(tl.get('paths', [])) if tl.get('kind') == 'write' else []
     if tl.get('kind') == 'shell' and not rules.read_only(tl.get('command', '')):
+        ctx['command'] = tl.get('command', '').replace('~', str(Path.home())).replace('$AGENT_KIT_HOME', str(store.home()))
         paths += [p for p in changed_since(s.get('tool_started') or time.time(), ctx) if p not in paths]
     for p in paths:
         feedback += after_write(p, s, ctx, me, tl)
         saw_own_write(s, ctx, p)
     if tl.get('kind') == 'shell':
+        ctx['response'] = tl.get('response')
         shell_effects(tl.get('command', ''), s, ctx)
     s['tools'] = s.get('tools', 0) + 1
     every = config.budget('language_reminder_every')
@@ -476,9 +528,10 @@ def after_write(p, s, ctx, me, tl):
                 keep(ctx, p, 'norms')
         elif store.rel(p) == 'policy.json':
             s['touched_durable'] = True
-            problems = govern.guard_policy_write(p)
+            problems = govern.guard_policy_write(p, s.get('policy_before'))
             out += problems
-            keep(ctx, p, 'policy')
+            if not any(x.startswith(t('policy.bad-json', err='')[:12]) for x in problems):
+                keep(ctx, p, 'policy')
         elif (store.rel(p) or '').startswith('rules/'):
             s['touched_durable'] = True
             keep(ctx, p, f'rules: {Path(p).name}')
@@ -495,9 +548,13 @@ def shell_effects(cmd, s, ctx):
     if shell.pushes(cmd):
         s['pushed'], s['ci_checked'] = True, False
     if re.search(r'\bgh run (?:watch|view|list)\b|\bgh pr checks\b|\bci-status\b', cmd):
-        s['ci_checked'] = True
+        said = json.dumps(ctx.get('response'), ensure_ascii=False) if ctx.get('response') is not None else ''
+        if not said or (re.search(r'\bsuccess|\bpass(?:ed)?\b|✓', said, re.I) and not re.search(r'\bfail|\berror\b', said, re.I)):
+            s['ci_checked'] = True  # without the command's answer (Antigravity) a check counts as done
     for c, here in shell.walk(cmd, ctx.get('cwd', '')):
         sub = [a for a in c.argv[1:] if not a.startswith('-')][:2] if c.name == 'agent-kit' else []
+        if sub and shell.simple_read_only(c):
+            continue  # listing or checking writes nothing
         if sub[:1] == ['todo']:
             s['touched_todo'] = True
         if sub[:1] in (['propose'], ['memory'], ['norms'], ['rules'], ['seat'], ['error']):
@@ -562,7 +619,12 @@ def on_pre_invocation(e, s, ctx):
         e['event'] = 'user_turn'
         return on_user_turn(e, s, ctx)
     e['event'] = 'step'
-    return {'inject': session.take(s)}
+    extra = []
+    if s.get('base_at') and s.get('compacted_at', 0) > s['base_at']:  # compacted in the middle of a turn
+        extra = [give_base(e, s, ctx, full=False), t('session.after-compact', seat=who(ctx))]
+        if config.language() == 'zh':
+            extra.append(t('reply.reminder'))
+    return {'inject': extra + session.take(s)}
 
 
 HANDLERS = {'session_start': on_session_start, 'user_turn': on_user_turn, 'before_tool': on_before_tool,

@@ -30,16 +30,18 @@ def store_findings(d, label):
     lines += [f'{label}: {x}' for x in errors]
     lines += [f'{label}: {x}' for x in warnings if 'reads like a rule' in x or '像一条规则' in x]
     lines += [f'{label}: ' + t('memory.expired', f=p.name, date=date) for p, date in memory.expired(d)]
+    seat = memory.seat_of_home(Path(d).parent) if not memory.is_global(d) else ''
     for p, cmd in memory.verify_commands(d):
         if not todo.approved(cmd):
+            UNAPPROVED.append(dict(title=f'{label}/{p.name}', output=cmd[:200], cmd=cmd, state='unapproved', seat=seat))
             continue
-        try:
-            r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)
-            if r.returncode != 0:
-                lines.append(f'{label}: ' + t('memory.verify-failed', f=p.name, out=(r.stdout + r.stderr).strip()[-150:]))
-        except subprocess.TimeoutExpired:
-            lines.append(f'{label}: ' + t('memory.verify-failed', f=p.name, out='timeout'))
+        code, out = todo.run_verify(cmd, seat)
+        if code != 0:
+            lines.append(f'{label}: ' + t('memory.verify-failed', f=p.name, out=out[-150:]))
     return lines
+
+
+UNAPPROVED = []
 
 
 def rule_hits(days=90):
@@ -93,9 +95,12 @@ def review():
 
 def lookback(per_seat=12):
     """User messages of each seat since the last daily run (the watermark), flagged ones first, with the
-    transcript they came from."""
-    last = store.read_json(store.state('daily.json'), {}).get('checked') or \
+    transcript they came from. The review shows `per_seat` of each; all of them go to
+    governance/lookback/<date>.md, which the review names."""
+    st = store.read_json(store.state('daily.json'), {})
+    last = st.get('read_from') or st.get('checked') or \
         time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() - 86400))
+    LOOKBACK['until'] = store.now()
     by_seat = {}
     pl = store.state('prompts.jsonl')
     if pl.exists():
@@ -106,13 +111,21 @@ def lookback(per_seat=12):
                 continue
             if p.get('t', '') >= last and p.get('seat'):
                 by_seat.setdefault(p['seat'], []).append(p)
-    rows = []
+    rows, full = [], []
     for seat, ps in sorted(by_seat.items()):
         ps.sort(key=lambda p: (not p.get('flags'), p.get('t', '')))
         files = sorted({p['transcript'] for p in ps if p.get('transcript')})
         rows.append(t('review.lookback-seat', seat=seats.label(seat), n=len(ps), files=', '.join(files[:3]) or '-'))
         rows += [f"  [{','.join(p['flags']) or '-'}] {p['prompt'][:160]}" for p in ps[:per_seat]]
+        full.append(f"## {seats.label(seat)}\n" + ''.join(f"\n- {p['t']} [{','.join(p['flags']) or '-'}] {p['prompt']}" for p in ps))
+    if full:
+        f = store.path('governance', 'lookback', f'{store.today()}-{time.strftime("%H%M%S")}.md')
+        store.write_text(f, f'# look-back {last} .. {LOOKBACK["until"]}\n\n' + '\n\n'.join(full) + '\n')
+        rows.insert(0, t('review.lookback-file', f=f))
     return rows
+
+
+LOOKBACK = {}
 
 
 def knowledge_dirs():
@@ -141,27 +154,30 @@ def prune_prompts(days=7):
     if not pl.exists():
         return
     cutoff = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() - days * 86400))
-    keep = []
-    for line in pl.read_text().splitlines():
-        try:
-            if json.loads(line).get('t', '') >= cutoff:
-                keep.append(line)
-        except ValueError:
-            continue
-    store.write_text(pl, '\n'.join(keep) + ('\n' if keep else ''))
+    with store.locked(pl):  # the lock store.append_line takes: no message arriving meanwhile is lost
+        keep = []
+        for line in pl.read_text().splitlines():
+            try:
+                if json.loads(line).get('t', '') >= cutoff:
+                    keep.append(line)
+            except ValueError:
+                continue
+        store.write_text(pl, '\n'.join(keep) + ('\n' if keep else ''))
 
 
 def run(weekly_day=0):
     store.ensure_repo()
+    UNAPPROVED.clear()
     rows = todo.check_all() if config.feature('todo') else []
+    r = review()
+    rows += UNAPPROVED  # verify commands in memory wait for the same approval
     unapproved = [x for x in rows if x['state'] == 'unapproved']
     if unapproved:
         govern.add('unapproved', t('daily.unapproved') + ''.join(f"\n- {x['title']}: {x['output']}" for x in unapproved),
                    dedupe='unapproved')
-    r = review()
     fails = rules.self_test()
     last = store.read_json(store.state('daily.json'), {})
-    result = {'checked': store.now(), 'run': time.time(), 'todo': rows, 'selftest': fails, 'review': r, 'digest_unix': last.get('digest_unix', 0)}
+    result = {'checked': store.now(), 'read_from': LOOKBACK.get('until'), 'run': time.time(), 'todo': rows, 'selftest': fails, 'review': r, 'digest_unix': last.get('digest_unix', 0)}
     store.write_json(store.state('daily.json'), result)  # saved first: nothing below can lose today's results
     govern.add('daily-review', review_text(r), dedupe='daily-review')
     if fails:

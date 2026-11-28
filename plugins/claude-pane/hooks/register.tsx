@@ -12,11 +12,27 @@ const lines = atom({ plugin: 'agent-kit-pane', key: 'lines' } as const, [] as Ac
 const isOpen = atom({ plugin: 'agent-kit-pane', key: 'isOpen' } as const, false, { shape: 'open-1' })
 let timer: { cancel: () => void } | undefined
 
+// The checkout's own CLI when the plugin is read from it, else the command init links into ~/.local/bin, else PATH.
+async function cli($: EngineInterface): Promise<string[]> {
+  const home = (await $.env.get('HOME')) ?? ''
+  return [`${$.plugin.root}/../../bin/agent-kit`, `${home}/.local/bin/agent-kit`, 'agent-kit']
+}
+
 async function refresh($: EngineInterface) {
-  const cli = `${$.plugin.root}/../../bin/agent-kit`
   const id = await $.session.id()
-  const ran = await $.process.run([cli, 'activity', '--session', id, '--limit', '60'], { timeoutMs: 10000 })
-  const text = ran.exitCode === 0 ? ran.stdout : `agent-kit activity failed: ${ran.stderr.slice(-200)}`
+  let text = ''
+  for (const exe of await cli($)) {
+    try {
+      const ran = await $.process.run([exe, 'activity', '--session', id, '--limit', '60'], { timeoutMs: 10000 })
+      if (ran.exitCode === 0) {
+        text = ran.stdout
+        break
+      }
+      text = `agent-kit activity failed: ${ran.stderr.slice(-200)}`
+    } catch (err) {
+      text = `agent-kit not found (${exe}): run agent-kit init`
+    }
+  }
   await update($, lines, () => text.split('\n').filter((x: string) => x.trim()))
 }
 

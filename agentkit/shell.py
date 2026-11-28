@@ -77,6 +77,27 @@ def _strip_comments(text):
     return ''.join(out)
 
 
+def substitutes(text):
+    """Command or process substitution outside single quotes (inside double quotes it still runs)."""
+    quote, i = '', 0
+    while i < len(text):
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ''
+        elif ch == '\\':
+            i += 2
+            continue
+        elif ch == "'" and not quote:
+            quote = "'"
+        elif ch == '"':
+            quote = '' if quote == '"' else '"'
+        elif ch == '`' or (ch in '$<>' and text[i + 1:i + 2] == '('):
+            return True
+        i += 1
+    return False
+
+
 KEYWORDS = {'if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{', '}', 'fi', 'done', 'esac'}
 
 
@@ -87,6 +108,8 @@ def _unwrap(argv):
             argv = argv[1:]
         if not argv or argv[0] == 'for':
             return []
+        if argv[0] == 'case':
+            return ['case']  # a case statement is not parsed: treated as anything
         name = os.path.basename(argv[0])
         if name == 'env':
             argv = argv[1:]
@@ -138,7 +161,7 @@ def commands(cmd, depth=0):
     """[Cmd] for a command line; `bash -c '<script>'` and `eval` add the commands they run."""
     text, bodies = _heredocs(cmd or '')
     text = _strip_comments(text)
-    opaque = bool(re.search(r'`|\$\(|<\(|>\(|\bcase\b', text))
+    opaque = substitutes(text)
     lex = shlex.shlex(text, posix=True, punctuation_chars=''.join(OPS) + '\n')
     lex.whitespace = ' \t\r'
     lex.whitespace_split = True
@@ -252,28 +275,46 @@ def git_read_only(argv):
         return False
     if sub == 'stash' and args[:1] not in (['list'], ['show']):
         return False
+    if sub == 'reflog' and args[:1] and args[0] in ('expire', 'delete', 'drop', 'write'):
+        return False
     return True
 
 
 def sed_read_only(argv):
-    if any(a.startswith('-i') or a.startswith('--in-place') or a in ('-s', '--separate') and False for a in argv[1:]):
-        return False
-    scripts, i, rest = [], 1, []
+    """sed only prints: no in-place edit, no script file, and every script is printing or substituting
+    without the w/e flags (combined flags like -ni and attached scripts like -e's/a/b/e' included)."""
+    scripts, rest, i = [], [], 1
     while i < len(argv):
         a = argv[i]
-        if a in ('-e', '--expression'):
-            scripts.append(argv[i + 1] if i + 1 < len(argv) else '')
-            i += 2
+        if a.startswith('--'):
+            if a.startswith(('--in-place', '--file')):
+                return False
+            if a.startswith('--expression='):
+                scripts.append(a.split('=', 1)[1])
+            elif a == '--expression':
+                scripts.append(argv[i + 1] if i + 1 < len(argv) else '')
+                i += 1
+            i += 1
             continue
-        if a in ('-f', '--file'):
-            return False
-        if a.startswith('-'):
+        if a.startswith('-') and len(a) > 1:
+            flags = a[1:]
+            for k, ch in enumerate(flags):
+                if ch in 'if':
+                    return False
+                if ch == 'e':
+                    script = flags[k + 1:]
+                    if not script:
+                        script, i = (argv[i + 1] if i + 1 < len(argv) else ''), i + 1
+                    scripts.append(script)
+                    break
             i += 1
             continue
         rest.append(a)
         i += 1
     if not scripts and rest:
         scripts = [rest[0]]
+    if not scripts:
+        return False
     return all(SED_SCRIPT.match(part) for s in scripts for part in re.split(r';|\n', s) if part.strip())
 
 
@@ -297,11 +338,12 @@ def simple_read_only(c, extra=()):
     if name == 'rg':
         return not any(a.startswith('--pre') for a in w)
     if name == 'sort':
-        return not any(a == '-o' or a.startswith(('-o', '--output')) for a in w[1:])
+        return not any(a.startswith('--output') or (re.fullmatch(r'-[a-zA-Z]+.*', a) and 'o' in a[1:].split('=')[0]
+                                                    and not a.startswith('--')) for a in w[1:])
     if name == 'uniq':
         return len([a for a in w[1:] if not a.startswith('-')]) < 2
     if name == 'tree':
-        return '-o' not in w
+        return not any(re.fullmatch(r'-[a-zA-Z]+', a) and 'o' in a[1:] for a in w[1:])
     if name == 'date':
         return not any(a in ('-s', '--set') or a.startswith('--set') for a in w)
     if name == 'hostname':
@@ -310,6 +352,8 @@ def simple_read_only(c, extra=()):
         return not any(a in ('-C', '--compile') for a in w)
     if name == 'command':
         return True  # only `command -v|-V` reaches here
+    if name == 'case':
+        return False
     if name == 'agent-kit':
         sub = w[1:3]
         return (sub[:1] in (['status'], ['doctor'], ['rules'], ['help'], ['--help'], ['version'], ['activity'], ['watch'])
@@ -348,6 +392,8 @@ def force_pushes(cmd):
         if git_subcommand(c) != 'push':
             continue
         args = git_parts(c.argv)[2]
+        if any(a in ('--dry-run', '-n') for a in args):
+            continue
         for a in args:
             if a in ('--force', '-f') or (re.fullmatch(r'-[a-zA-Z]+', a) and 'f' in a):
                 return True
@@ -407,6 +453,24 @@ def walk(cmd, cwd=''):
 
 WRITERS_LAST = {'cp', 'mv', 'install', 'ln', 'rsync', 'scp'}
 WRITERS_ALL = {'touch', 'mkdir', 'rm', 'rmdir', 'truncate', 'chmod', 'chown', 'tee', 'unlink', 'shred'}
+KNOWN_ARGS = WRITERS_LAST | WRITERS_ALL | {'dd'}  # commands whose written paths their arguments tell
+
+
+def touched_paths(c, cwd=''):
+    """The paths a simple command may change: for the commands whose arguments are known (cp, mv, rm, tee, sed -i...)
+    their targets (and a move's sources, which disappear), for anything else every path it names."""
+    redirected = [absolute(t, cwd) for op, t in c.redirects if '>' in op and t not in ('/dev/null', '/dev/stderr', '/dev/stdout')
+                  and not (op.endswith('&') and t.isdigit())]
+    if c.opaque:
+        return mentioned_paths(c, cwd) + redirected
+    if c.name in WRITERS_LAST | WRITERS_ALL | {'dd', 'sed', 'perl'}:
+        out = write_targets(c, cwd)
+        if c.name == 'mv':
+            out += [absolute(a, cwd) for a in c.argv[1:] if not a.startswith('-')]
+        if c.name in ('sed', 'perl') and not out:
+            out = mentioned_paths(c, cwd)
+        return out + redirected
+    return mentioned_paths(c, cwd) + redirected
 
 
 def write_targets(c, cwd=''):

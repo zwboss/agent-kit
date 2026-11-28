@@ -4,6 +4,19 @@ import json
 
 from . import claude, patch_paths, shell_text, tool
 
+
+def patch_lines(patch):
+    """The lines a patch adds and the lines it removes (what Claude's Edit calls new and old text)."""
+    added, removed = [], []
+    for line in patch.splitlines():
+        if line.startswith('***') or line.startswith('@@'):
+            continue
+        if line.startswith('+'):
+            added.append(line[1:])
+        elif line.startswith('-'):
+            removed.append(line[1:])
+    return '\n'.join(added), '\n'.join(removed)
+
 SHELL = ('Bash', 'shell', 'local_shell', 'exec_command', 'unified_exec', 'container.exec')
 
 
@@ -14,7 +27,10 @@ def to_tool(name, inp):
         return tool(name, 'shell', command=shell_text(inp.get('command', inp.get('cmd', ''))))
     patch = inp.get('input') or inp.get('patch') or (shell_text(inp.get('command')) if 'command' in inp else '')
     if name == 'apply_patch' or '*** Begin Patch' in str(patch):
-        return tool(name, 'write', paths=patch_paths(str(patch)), text=str(patch))
+        added, removed = patch_lines(str(patch))
+        t = tool(name, 'write', paths=patch_paths(str(patch)), text=added)
+        t['old'] = removed
+        return t
     return claude.to_tool(name, inp)
 
 

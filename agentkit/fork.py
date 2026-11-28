@@ -37,16 +37,22 @@ def start(seat, qid, question):
     if not s or s.get('harness') not in FORKABLE or not shutil.which('claude'):
         return False
     exe = str(store.REPO / 'bin' / 'agent-kit')
-    log = open(store.state('fork.log'), 'a')
-    subprocess.Popen([exe, 'fork-answer', seat, qid], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                     start_new_session=True, env=dict(os.environ, AGENT_KIT_EPHEMERAL='1'))
+    with open(store.state('fork.log'), 'a') as log:
+        subprocess.Popen([exe, 'fork-answer', seat, qid, s['sid']], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         start_new_session=True, env=dict(os.environ, AGENT_KIT_EPHEMERAL='1'))
     return True
 
 
-def answer(seat, qid):
-    """Run the fork and record its answer (called in the background by `agent-kit fork-answer`)."""
+def session_of(sid):
+    from . import session
+    s = session.load(sid)
+    return s if s.get('sid') == sid else None
+
+
+def answer(seat, qid, sid=''):
+    """Run the fork of session `sid` (chosen when the question was asked) and record its answer."""
     from . import govern
-    s = latest_session(seat)
+    s = session_of(sid) if sid else latest_session(seat)
     q = next((x for x in store.read_json(govern.seatbox(seat), {}).get('items', []) if x['id'] == qid), None)
     if not s or not q:
         return 1

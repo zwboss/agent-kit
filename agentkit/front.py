@@ -35,10 +35,14 @@ def scalar(v):
 
 def strip_comment(line):
     """Drop a ` # comment` that is outside quotes and brackets."""
-    quote, depth = '', 0
+    quote, depth, escaped = '', 0, False
     for i, ch in enumerate(line):
         if quote:
-            if ch == '\\':
+            if escaped:
+                escaped = False
+                continue
+            if ch == '\\' and quote == '"':
+                escaped = True
                 continue
             if ch == quote:
                 quote = ''
@@ -54,12 +58,25 @@ def strip_comment(line):
 
 
 def _lines(text):
-    out = []
-    for raw in text.splitlines():
-        raw = strip_comment(raw.replace('\t', '    ').rstrip())
+    """(indent, text) per line; a `key: |` or `key: >` block becomes one JSON string value."""
+    out, raws, i = [], text.splitlines(), 0
+    while i < len(raws):
+        raw = strip_comment(raws[i].replace('\t', '    ').rstrip())
+        i += 1
         if not raw.strip():
             continue
-        out.append((len(raw) - len(raw.lstrip(' ')), raw.strip()))
+        indent = len(raw) - len(raw.lstrip(' '))
+        m = re.match(r'(\s*(?:- )?[A-Za-z_][\w-]*:)\s*([|>])[-+]?$', raw)
+        if m:
+            block = []
+            while i < len(raws) and (not raws[i].strip() or len(raws[i]) - len(raws[i].lstrip(' ')) > indent):
+                block.append(raws[i])
+                i += 1
+            pad = min((len(x) - len(x.lstrip(' ')) for x in block if x.strip()), default=0)
+            body = [x[pad:] for x in block]
+            value = '\n'.join(body).strip('\n') if m.group(2) == '|' else ' '.join(x.strip() for x in body if x.strip())
+            raw = m.group(1) + ' ' + json.dumps(value, ensure_ascii=False)
+        out.append((indent, raw.strip()))
     return out
 
 

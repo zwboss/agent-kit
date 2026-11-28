@@ -23,25 +23,49 @@ def resolve_seat(text):
     return f'name:{text}'
 
 
+SESSION_ENV = ('CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'AGENT_KIT_SESSION')
+AGENT_ENV = ('CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_CI', 'CODEX_SANDBOX',
+             'ANTIGRAVITY_AGENT', 'AGENT_KIT_EPHEMERAL')
+
+
+def caller_session():
+    return next((os.environ[v] for v in SESSION_ENV if os.environ.get(v)), '')
+
+
 def caller_seat():
-    """The seat of the session running this command: its launcher's name, else its project directory."""
-    sid = os.environ.get('CLAUDE_CODE_SESSION_ID') or os.environ.get('CLAUDE_SESSION_ID') or os.environ.get('CODEX_SESSION_ID') or ''
+    """The seat of the session running this command: the one its hooks fixed, else its launcher's name, else
+    its project directory."""
+    from . import session
+    sid = caller_session()
+    if sid:
+        fixed = session.load(sid).get('seat')
+        if fixed:
+            return fixed
     name = seats.seat_name(sid)
     return f'name:{name}' if name else f'dir:{seats.project_root(os.getcwd())}'
 
 
 def human():
-    return sys.stdin.isatty() and sys.stdout.isatty()
+    """The user at a terminal: a terminal on both ends, no agent harness around it, and an explicit yes."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()) or any(os.environ.get(v) for v in AGENT_ENV):
+        return False
+    try:
+        return input(t('cli.confirm-human') + ' ').strip().lower() in ('y', 'yes', '是', '确认')
+    except EOFError:
+        return False
 
 
 def consent(action, quote, seat=None):
-    """The user runs this in a terminal, or the agent quotes the user's own words (from this seat's session,
-    last 30 minutes) that say this action. A guard against slips, not authentication."""
-    return human() or govern.user_said(quote, seat if seat is not None else caller_seat(), action=action)
+    """The user runs this in a terminal, or the agent quotes the user's own words (from this session when it
+    is known, else this seat; last 30 minutes) that say this action. A guard against slips, not authentication."""
+    if human():
+        return True
+    sid = caller_session()
+    return govern.user_said(quote, seat if seat is not None else caller_seat(), action=action, session=sid or None)
 
 
 def governs(seat):
-    return seats.tier() == 0 or seats.is_governance(seat)
+    return seats.tier() == 0 or seats.is_governance(seat, caller_session() or None)
 
 
 def cmd_init(a):
@@ -54,7 +78,10 @@ def cmd_init(a):
     if not install.valid_time(daily):
         print(t('init.bad-time', at=daily))
         return 2
-    if not a.yes and human():
+    if not a.yes and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(t('init.need-yes'))
+        return 2
+    if not a.yes:
         p = install.plan(hs)
         print(t('init.found', h=', '.join(p['harnesses']) or '-', home=p['data_dir']))
         for q in p['questions']:
@@ -76,7 +103,7 @@ def cmd_init(a):
                 print(t('init.again'))
     out = install.apply(hs, True if manage is None else manage, daily or '09:00', a.dry_run)
     print('\n'.join(out))
-    return 0
+    return 1 if any(x.startswith('!!') for x in out) else 0
 
 
 def cmd_off(a, on=False):
@@ -171,13 +198,13 @@ def cmd_seat(a):
     if a.action == 'governance':  # the user names the governance seat: tier 1 from now on
         seat = resolve_seat(a.seat) if a.seat else me
         if not human():
-            if seats.governance() and not seats.is_governance(me):
+            if seats.governance() and not seats.is_governance(me, caller_session() or None):
                 print(t('cli.need-governance'))
                 return 1
-            if not govern.user_said(a.quote, me, action='governance'):
+            if not govern.user_said(a.quote, me, action='governance', session=caller_session() or None):
                 print(t('cli.need-user-quote', action=t('action.governance')))
                 return 1
-        seats.set_governance(seat)
+        seats.set_governance(seat, session_id=caller_session() if seat == me else '')
         print(t('seat.governance-set', seat=seats.label(seat)))
         return 0
     if not human() and not governs(me):
@@ -188,17 +215,18 @@ def cmd_seat(a):
     if a.action == 'admit':
         if scope is None and seat.startswith('dir:'):
             scope = [seat[4:]]
-        seats.admit(seat, a.duty or '', [x for x in (a.tags or '').split(',') if x], by='governance', scope_=scope)
+        seats.admit(seat, a.duty or '', [x for x in (a.tags or '').split(',') if x], by='governance', scope_=scope,
+                    session_id=pending_session(seat))
         govern_close_admit(seat)
     elif a.action == 'new':  # governance opens a window with its duty set before it starts
         seats.admit(seat, a.duty or '', [x for x in (a.tags or '').split(',') if x], by='governance', scope_=scope)
         name = seat.partition(':')[2]
         print(t('seat.start-command', cmd=f'AGENT_KIT_SEAT={json.dumps(name, ensure_ascii=False)} {a.harness or "claude"}'))
     elif a.action == 'approve':  # the user admits a waiting seat directly while governance is away
-        if not human() and not govern.user_said(a.quote, me, action='approve'):
+        if not consent('approve', a.quote, me):
             print(t('cli.need-user-quote', action=t('action.approve')))
             return 1
-        seats.admit(seat, a.duty or '', [], by='user', scope_=scope)
+        seats.admit(seat, a.duty or '', [], by='user', scope_=scope, session_id=pending_session(seat))
         govern_close_admit(seat)
     elif a.action == 'drop':
         seats.drop(seat)
@@ -209,6 +237,11 @@ def cmd_seat(a):
         seats.admit(seat, a.duty or '', None, by='governance', scope_=scope)
     print(t('cli.done'))
     return 0
+
+
+def pending_session(seat):
+    """The session that asked to be admitted (strict tier without inherit_dir_sessions admits that session)."""
+    return (seats.registry().get('pending', {}).get(seat) or {}).get('session', '')
 
 
 def govern_close_admit(seat):
@@ -248,7 +281,8 @@ def cmd_memory(a):
         for f in a.names:
             dst = memory.promote(f)
             print(dst)
-            store.commit('memory: promote to global', 'governance', [f, dst, Path(f).expanduser().parent / 'MEMORY.md',
+            store.commit('memory: promote to global', 'governance', [f, dst, Path(f).expanduser().with_suffix(''), dst.with_suffix(''),
+                                                                    Path(f).expanduser().parent / 'MEMORY.md',
                                                                     memory.global_dir() / 'MEMORY.md'])
         return 0
     if a.action in ('confirm', 'reject'):
@@ -300,7 +334,8 @@ def cmd_todo(a):
             return 1
         cmds = [x for x in (a.seat, a.text) if x]
         if a.pending:
-            cmds += [x['output'] for x in store.read_json(store.state('daily.json'), {}).get('todo', []) if x['state'] == 'unapproved']
+            cmds += [x.get('cmd') or x['output'] for x in store.read_json(store.state('daily.json'), {}).get('todo', [])
+                     if x['state'] == 'unapproved']
         for c in cmds:
             todo.approve(c)
             print(t('todo.approved', cmd=c[:120]))
@@ -411,9 +446,9 @@ def main(argv=None):
         harness = argv[argv.index('--harness') + 1] if '--harness' in argv else 'claude'
         from . import hook
         return hook.main(harness)
-    if argv[:1] == ['fork-answer'] and len(argv) == 3:  # internal: the background fork of `agent-kit ask`
+    if argv[:1] == ['fork-answer'] and len(argv) in (3, 4):  # internal: the background fork of `agent-kit ask`
         from . import fork
-        return fork.answer(argv[1], argv[2])
+        return fork.answer(*argv[1:])
     ap = argparse.ArgumentParser(prog='agent-kit', description=t('cli.description'))
     sub = ap.add_subparsers(dest='cmd')
     p = sub.add_parser('init')

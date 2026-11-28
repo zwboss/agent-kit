@@ -152,8 +152,8 @@ def index(d):
     rows, later = [], 0
     for p in notes(d):
         fm, _ = parse(p)
-        if not fm or not fm.get('name'):
-            continue
+        if not fm or not fm.get('name') or SECRET.search(p.read_text(errors='replace')):
+            continue  # an entry that looks like it holds a secret stays out of the index (and the native files)
         if triggered(fm):
             later += 1
             continue
@@ -201,7 +201,7 @@ def lint(d):
         size = len(p.read_text(errors='replace'))
         if max_note and size > max_note:
             errors.append(t('memory.too-big', f=p.name, n=size, cap=max_note))
-        if SECRET.search(body):
+        if SECRET.search(p.read_text(errors='replace')):
             errors.append(t('memory.secret', f=p.name))
         if triggered(fm) or typ == 'rule':
             if not glob:
@@ -263,7 +263,7 @@ def after_write(path):
     errors, warnings = lint(d)
     name = Path(path).name
     files = {q.name for q in notes(d)}
-    mine = [x for x in errors if name in x]
+    mine = [x for x in errors if x.startswith((name + ':', name + '：', name + ' ')) or f' {name}:' in x]
     store_wide = [x for x in errors if not any(f in x for f in files)]  # too many entries, an index out of date...
     problems = mine + store_wide + [w for w in warnings if w.startswith(name)]
     p = Path(path)
@@ -273,7 +273,21 @@ def after_write(path):
             from . import rules
             fails = rules.self_test(only={p.stem})
             problems += [t('memory.rule-example-fails', f=name, expect=e, ex=ex) for _, e, ex in fails]
-    return problems + superseded(p), not mine
+            mark_health(p, bool(fails))
+            mine += fails
+    return problems + superseded(p), not mine and not store_wide
+
+
+def mark_health(p, failing):
+    """Remember a global rule that fails its own examples (that version runs as a trial until fixed)."""
+    from . import rules
+    fm, body = parse(p)
+    digest = rules.content_digest(spec_of(fm, body, p))
+    with store.update_json(store.state('rule-health.json')) as h:
+        if failing:
+            h[p.stem] = digest
+        else:
+            h.pop(p.stem, None)
 
 
 def words_of(text):
@@ -324,7 +338,7 @@ def index_text(seat, budget_chars, with_global=True):
         if d is None:
             continue
         idx = d / 'MEMORY.md'
-        if not idx.exists() and notes(d):
+        if stale(d):
             index(d)
         if idx.exists() and idx.read_text().strip():
             parts.append(t(f'memory.index-{label}', dir=d) + '\n' + idx.read_text().strip())
@@ -334,6 +348,19 @@ def index_text(seat, budget_chars, with_global=True):
     return text
 
 
+def stale(d):
+    """The index is missing or older than an entry (an entry written or removed outside any hook)."""
+    idx = Path(d) / 'MEMORY.md'
+    ns = notes(d)
+    if not idx.exists():
+        return bool(ns)
+    try:
+        t = idx.stat().st_mtime
+        return Path(d).stat().st_mtime > t or any(p.stat().st_mtime > t for p in ns)
+    except OSError:
+        return True
+
+
 def names(d):
     return sorted(p.stem for p in notes(d))
 
@@ -341,7 +368,7 @@ def names(d):
 def mentions(d):
     d = Path(d)
     cache = store.state('recall', hashlib.sha1(str(d).encode()).hexdigest()[:12] + '.json')
-    stamp = max((p.stat().st_mtime for p in notes(d)), default=0)
+    stamp = [[p.name, p.stat().st_mtime] for p in notes(d)]
     c = store.read_json(cache, {})
     if c.get('stamp') == stamp:
         return c.get('map', {})
@@ -403,18 +430,23 @@ def global_rules():
     """Global entries with a trigger, as rule specs for the engine."""
     out = []
     for p in notes(global_dir()):
-        raw, body = parse_raw(p)
-        if raw is None:
-            continue
-        fm = front.flat(raw)
-        if not triggered(fm):
-            continue
-        out.append(spec_of(fm, body, p))
+        try:
+            raw, body = parse_raw(p)
+            if raw is None:
+                continue
+            fm = front.flat(raw)
+            if not triggered(fm):
+                continue
+            out.append(spec_of(fm, body, p))
+        except Exception as exc:  # one entry that cannot be read never takes the others down
+            out.append({'id': p.stem, 'broken': str(exc), 'file': str(p)})
     return out
 
 
 def spec_of(fm, body, p):
     when = fm.get('when') or {}
+    if not isinstance(when, dict):
+        raise ValueError(f'when must be a map, not {type(when).__name__}')
     spec = {'id': fm.get('name') or Path(p).stem, 'on': when.get('event', 'shell'), 'match': when.get('pattern') or when.get('match', ''),
             'unless': when.get('unless', ''), 'paths': when.get('paths') or [], 'conditions': when.get('conditions') or [],
             'action': fm.get('action', 'remind'), 'message': body.strip(), 'fields': fm.get('fields') or {},
@@ -443,12 +475,18 @@ def promote(path):
     """Move a seat's entry into global memory. Returns the new path."""
     src = Path(path).expanduser()
     dst = global_dir() / src.name
-    if dst.exists():
+    folder, folder_dst = src.with_suffix(''), dst.with_suffix('')
+    if dst.exists() or (folder.is_dir() and folder_dst.exists()):
         raise FileExistsError(str(dst))
     dst.parent.mkdir(parents=True, exist_ok=True)
     src.replace(dst)
+    if folder.is_dir():
+        folder.replace(folder_dst)  # the entry's attachments go with it
     index(src.parent)
     index(dst.parent)
+    from . import config, norms
+    if config.feature('norms'):
+        norms.render(config.config().get('harnesses') or [])
     return dst
 
 

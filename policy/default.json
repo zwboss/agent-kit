@@ -40,9 +40,8 @@
   "correction": "不对|不合理|错了|不是这样|重来|搞错|别这样|不要这样|为什么又|又忘了|说过多少次|\\bthat'?s (?:wrong|not right|not what i)\\b|\\byou got it wrong\\b|\\bredo (?:it|this)\\b|\\bwhy did you\\b|\\bi told you\\b|\\bnot what i asked\\b",
   "retraction": "我(?:之前|刚才|上面)?说错了|我(?:之前|刚才)搞错了|更正一下|我刚才的(?:说法|结论)不对|\\bI was wrong\\b|\\bI made a mistake\\b|\\bmy mistake\\b|\\bI misspoke\\b|\\bcorrection:",
   "revert": "\\bgit\\s+(?:revert|reset\\s+--hard)\\b",
-  "approval": "对，就这样|就按这个|就这么做|这样很好|做得好|没错，|\\\\bexactly\\\\b|\\\\bperfect\\\\b|\\\\bthat'?s (?:right|it|what i wanted)\\\\b|\\\\bkeep doing\\\\b"
+  "approval": "对，就这样|就按这个|就这么做|这样很好|做得好|没错，|\\bexactly\\b|\\bperfect\\b|\\bthat'?s (?:right|it|what i wanted)\\b|\\bkeep doing\\b"
  },
- "rules": [],
  "features": {
   "memory": true,
   "todo": true,

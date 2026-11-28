@@ -117,6 +117,21 @@ def render(harnesses=None):
     return done
 
 
+def stale(harnesses):
+    """Native copies whose block differs from what norms.md and global memory would render now."""
+    block = block_text()
+    out = []
+    for name in harnesses or []:
+        target = native_targets().get(name)
+        try:
+            m = BLOCK.search(target.read_text()) if target and target.exists() else None
+        except OSError:
+            continue
+        if m and m.group(0) != block:
+            out.append(name)
+    return out
+
+
 def rendered(harness):
     target = native_targets().get(harness)
     try:
@@ -136,16 +151,24 @@ def watched(project_root):
     return [global_file()] + project_files(project_root)
 
 
+def key(p):
+    return os.path.realpath(p)
+
+
 def changes(s, project_root, record_only=False):
-    """Norm files changed since this session last saw them: [(path, text)]."""
+    """Norm files changed (or created) since this session last saw them: [(path, text)]. A file this
+    session wrote itself is already recorded (hook.saw_own_write)."""
     seen = s.setdefault('norms_seen', {})
+    started = s.get('norms_started', False)
     out = []
     for f in watched(project_root):
         d = digest(f)
-        if d and seen.get(str(f)) != d:
-            if not record_only and str(f) in seen:
+        k = key(f)
+        if d and seen.get(k) != d:
+            if not record_only and (k in seen or started):
                 out.append((f, Path(f).read_text()))
-            seen[str(f)] = d
+            seen[k] = d
+    s['norms_started'] = True
     return out
 
 
@@ -155,11 +178,22 @@ def session_text(harness, project_root):
     g = global_file()
     if g.exists() and g.read_text().strip() and not rendered(harness):
         parts.append(t('norms.global-inject') + '\n' + g.read_text().strip())
-    if harness == 'claude' and project_root:
-        agents, claude_md = Path(project_root) / 'AGENTS.md', Path(project_root) / 'CLAUDE.md'
-        if agents.exists() and not claude_md.exists():
-            parts.append(t('norms.project-inject', f=agents) + '\n' + agents.read_text().strip())
+    if project_root:
+        files = project_files(project_root)
+        loaded = [f for f in files if f.name in NATIVE_PROJECT.get(harness, ())]
+        seen = {f.read_text().strip() for f in loaded}
+        for f in files:
+            if f in loaded:
+                continue
+            text = f.read_text().strip()
+            if not text or text in seen or re.fullmatch(r'@\S+\.md', text):
+                continue  # the same text, or only a pointer to a file the harness loads
+            seen.add(text)
+            parts.append(t('norms.project-inject', f=f) + '\n' + text)
     return parts
+
+
+NATIVE_PROJECT = {'claude': ('CLAUDE.md',), 'codex': ('AGENTS.md',), 'antigravity': ('GEMINI.md', 'AGENTS.md')}
 
 
 # ------------------------------------------------------------------ norms are the top layer: what enforces each one
@@ -207,7 +241,7 @@ def orphans(project_root=None, rule_list=None):
 def coverage(project_root=None, rule_list=None):
     """Each norm item with the strength it actually has: block | remind | trial | external | text."""
     from . import rules as rules_mod
-    rs = [r for r in (rule_list if rule_list is not None else rules_mod.all_rules()) if r.norm]
+    rs = [r for r in (rule_list if rule_list is not None else rules_mod.all_rules()) if r.norm and r.action != 'off']
     rows = []
     for f in [global_file()] + project_files(project_root):
         for n, text, external in items(f):

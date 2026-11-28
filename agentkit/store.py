@@ -57,6 +57,8 @@ def locked(name, timeout=15):
 
 def write_text(p, text):
     p = Path(p)
+    if p.is_symlink():
+        p = Path(os.path.realpath(p))  # write the file a link points at; the link itself stays
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f'.{p.name}.{os.getpid()}.tmp')
     tmp.write_text(text)
@@ -141,10 +143,15 @@ def commit(message, who='agent-kit', paths=()):
         names = ['.']
     else:
         names = sorted({r for r in (rel(p) for p in paths) if r and not r.startswith('state')})
+        tracked = set(git('ls-files', '--', *names).stdout.splitlines()) if names else set()
+        names = [n for n in names if (home() / n).exists() or n in tracked or any(x.startswith(n + '/') for x in tracked)]
     if not names:
         return
     with locked('git-index'):
-        git('add', '-A', '--', *names)
+        added = git('add', '-A', '--', *names)
+        if added.returncode != 0:
+            append_line(state('hook-errors.log'), f'{now()} git add failed: {added.stderr.strip()[:300]}')
+            return
         if git('diff', '--cached', '--quiet', '--', *names).returncode == 0:
             return
         for _ in range(5):

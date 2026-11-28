@@ -107,10 +107,10 @@ class Install(Home):
         self.assertTrue(any('imported 2 notes' in x for x in report))
         norms.render(['claude'])
         self.assertIn('Reply in Chinese.', Path(self.tmp / 'home' / '.claude' / 'CLAUDE.md').read_text())
-        # a second take-over the same day keeps the first snapshot and does not overwrite same-named notes
+        # a second take-over the same day keeps the first snapshot and imports nothing twice
         install.consolidate(['claude'])
         self.assertEqual(len(list(store.path('import').iterdir())), 2)
-        self.assertTrue((d / 'deploy-2.md').exists())
+        self.assertFalse((d / 'deploy-2.md').exists())
 
     def test_memory_of_an_unknown_project_stays_in_the_snapshot(self):
         from agentkit import govern, install, memory, store

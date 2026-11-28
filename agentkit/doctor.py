@@ -67,7 +67,8 @@ def lines(cwd=None):
     for s in recent_sessions():
         base = time.strftime('%m-%d %H:%M', time.localtime(s['base_at'])) if s.get('base_at') else '-'
         late = s.get('compacted_at', 0) > s.get('base_at', 0)
-        out.append(f"  {'!!' if late or not s.get('base_at') else 'OK'} {s.get('harness', '?'):11} "
+        mark = '--' if s.get('ephemeral') else '!!' if late or not s.get('base_at') else 'OK'
+        out.append(f"  {mark} {s.get('harness', '?'):11} "
                    f"{seats.label(s['seat']) if s.get('seat') else ('ephemeral' if s.get('ephemeral') else '-'):28} "
                    + t('doctor.session-row', base=base, turns=s.get('turns_since_base', 0)))
     items = govern.open_items()

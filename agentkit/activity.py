@@ -73,8 +73,12 @@ def watch(seat=None, interval=1.0):
     """Follow the activity file like `tail -f` (Ctrl-C to stop)."""
     f = store.state(*FILE)
     pos = f.stat().st_size if f.exists() else 0
+    ino = f.stat().st_ino if f.exists() else None
     try:
         while True:
+            now = f.stat() if f.exists() else None
+            if now and (now.st_ino != ino or now.st_size < pos):
+                pos, ino = 0, now.st_ino  # replaced by the daily trim: read the new file from its start
             if f.exists() and f.stat().st_size > pos:
                 with open(f, errors='replace') as fh:
                     fh.seek(pos)

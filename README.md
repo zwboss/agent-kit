@@ -50,7 +50,9 @@ Then:
 - `agent-kit doctor` shows each harness's hooks and how long they take, every rule and how it takes effect,
   what each recent session was given, and how much of each size budget is used.
 
-`init --plan` and `init --dry-run` write nothing. You can also ask your agent to set it up: the bundled
+`init --plan` and `init --dry-run` write nothing; outside a terminal `init` needs `--yes` with explicit answers, and
+it exits non-zero when a step failed. Taking over twice imports nothing twice; `agent-kit uninstall` puts the
+norm files it took over back as they were (with anything you added since). You can also ask your agent to set it up: the bundled
 skill runs `agent-kit init --plan`, asks you the questions with the harness's own question tool, and
 applies the answers.
 
@@ -100,7 +102,8 @@ given at the next message.
 **Tiers are your choice.** Tier 0 (default): no governance window, every window looks after itself, and
 end-of-turn checks remind instead of sending the agent back. Tier 1: you name a governance window (say so
 in that window; it runs `agent-kit seat governance`). It lands norms and global memory and runs the daily
-review; a new window confirms its duty with you once, and governance can open windows with their duty and
+review (when the governance window is a project directory rather than a named window, only the session you
+named governs; another window opened in that project is a work window); a new window confirms its duty with you once, and governance can open windows with their duty and
 scope set first (`agent-kit seat new`). Tier 2 (`"strict": true`): windows not yet admitted are read-only
 (asking and messaging still work), and you can name windows that alone hold a permission.
 
@@ -124,7 +127,8 @@ has them, compaction and forking.
 |---|---|---|---|
 | Block a tool call | ✓ | ✓ | ✓ |
 | Feedback after a write | ✓ | ✓ (also for files written from the shell) | at the next step (its PostToolUse cannot reach the model) |
-| Stop check, at most once per rule per turn | ✓ | ✓ | ✓ (reply text read from its transcript) |
+| Stop check, at most once per rule per turn (the language check twice: once more if the rewrite is still not in your language) | ✓ | ✓ | ✓ (reply text read from its transcript) |
+| Language check sees every note of the turn | ✓ | the final reply only (its Stop event carries no transcript) | ✓ |
 | Context after compaction | ✓ (its compact event) | ✓ (its compact event; in its protocol, not triggered in a test) | no compaction event: a checkpoint step in its transcript counts as one, and the picture is given again every 30 turns |
 | Governance questions answered in the background | ✓ (a fork of the session) | to you, in the digest | to you, in the digest |
 | One line about background activity at turn end (`show_background`) | ✓ | ✓ | – |
@@ -160,6 +164,7 @@ agent-kit uninstall                   remove the plugin and the schedule, restor
 ```sh
 python3 -m unittest discover -s tests
 claude plugin test plugins/claude-pane
+python3 tests/smoke/run.py          # live, on Claude Code, Codex and Antigravity (a few model calls each)
 ```
 
 ## License

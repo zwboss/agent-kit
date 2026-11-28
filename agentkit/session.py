@@ -36,6 +36,9 @@ def new_turn(s, prompt):
         s[k] = v if not isinstance(v, (list, dict)) else type(v)()
     s['turn_start'] = time.time()
     s['prompt'] = prompt or ''
+    if prompt:  # the user's words of the last half hour, for quotes (`agent-kit off --quote ...`)
+        s['prompts'] = [x for x in s.get('prompts', []) if x['t'] > time.time() - 1800][-19:] + \
+            [{'t': time.time(), 'text': prompt[:2000]}]
 
 
 def remember_answers(s, response):

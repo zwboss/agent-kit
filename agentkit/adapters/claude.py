@@ -34,8 +34,12 @@ def last_assistant_text(transcript):
             d = json.loads(line)
         except ValueError:
             continue
-        if d.get('type') == 'assistant':
-            t = text_of(d.get('message', {}).get('content'))
+        msg = d.get('message') or {}
+        if d.get('type') == 'user' and (isinstance(msg.get('content'), str) or any(
+                isinstance(x, dict) and x.get('type') == 'text' for x in msg.get('content') or [])):
+            text = ''  # a new user message: earlier replies are not this turn's
+        elif d.get('type') == 'assistant' and not d.get('isApiErrorMessage') and msg.get('model') != '<synthetic>':
+            t = text_of(msg.get('content'))
             if t.strip():
                 text = t
     return text

@@ -14,7 +14,7 @@ import re
 from . import tail_lines, text_of, tool
 
 PATH_KEYS = ('TargetFile', 'AbsolutePath', 'FilePath', 'Path', 'File', 'file_path', 'path', 'target_file')
-TEXT_KEYS = ('CodeContent', 'ReplacementContent', 'Content', 'content', 'new_string')
+TEXT_KEYS = ('CodeContent', 'ReplacementContent', 'Replacement', 'Content', 'content', 'new_string')
 
 
 def to_tool(call):
@@ -28,6 +28,11 @@ def to_tool(call):
         if isinstance(args.get(k), list):
             paths += [str(c.get('TargetFile')) for c in args[k] if isinstance(c, dict) and c.get('TargetFile')]
     text = '\n'.join(str(args[k]) for k in TEXT_KEYS if isinstance(args.get(k), str))
+    for k in ('ReplacementChunks', 'Edits', 'Chunks'):  # several replacements in one call
+        for c in args.get(k) or []:
+            if isinstance(c, dict):
+                text += ''.join('\n' + str(c[x]) for x in ('ReplacementContent', 'Replacement', 'new_string', 'NewContent')
+                                if isinstance(c.get(x), str))
     if re.search(r'write|replace|edit|create|delete|move|rename', name):
         return tool(name, 'write', paths=paths, text=text)
     if re.search(r'view|read|list|grep|find|search', name):
@@ -42,6 +47,9 @@ def last_reply(transcript):
         try:
             d = json.loads(line)
         except ValueError:
+            continue
+        if str(d.get('type') or '').upper() == 'USER_INPUT':
+            text = ''  # a new user input: earlier replies are not this turn's
             continue
         role = d.get('role') or d.get('type') or (d.get('message') or {}).get('role') or ''
         if str(role).lower() in ('assistant', 'model', 'planner_response', 'agent'):
@@ -95,6 +103,8 @@ def parse(data):
         e.update(event='step')
     elif name in ('PreToolUse', 'PostToolUse'):
         e.update(event='before_tool' if name == 'PreToolUse' else 'after_tool', tool=to_tool(data.get('toolCall')))
+        if name == 'PostToolUse':
+            e['tool']['response'] = data.get('toolResponse') or data.get('toolResult') or data.get('result')
     elif name == 'Stop':
         e.update(event='turn_stop', reply=last_reply(e['transcript']), turn_texts=turn_texts(e['transcript']),
                  stop_active=bool(data.get('continuationActive')),

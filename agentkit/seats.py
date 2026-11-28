@@ -60,6 +60,18 @@ def project_root(cwd):
     return str(Path(cwd).expanduser().resolve())
 
 
+def worktree_root(cwd):
+    """The working tree a directory is in (a linked worktree's own root), or ''."""
+    if not cwd:
+        return ''
+    try:
+        p = subprocess.run(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], capture_output=True, text=True, timeout=3,
+                           stdin=subprocess.DEVNULL)
+        return str(Path(p.stdout.strip()).resolve()) if p.returncode == 0 and p.stdout.strip() else ''
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
 def seat_name(session_id):
     """A launcher names a session either by writing its session id to <name>.id (policy
     "seat_session_files", a glob) or by exporting a variable (policy "seat_name_env")."""
@@ -118,9 +130,15 @@ def governance():
     return policy_governance() or registry()['governance']
 
 
-def is_governance(seat):
+def is_governance(seat, session_id=None):
+    """The governance seat. A named seat is one window by its name; a project directory may hold several
+    sessions, so there only the session(s) the user named govern (`session_id` None: cannot tell, e.g. a
+    command run outside any harness)."""
     g = governance()
-    return bool(g) and seat == g
+    if not g or seat != g or not seat.startswith('dir:') or session_id is None:
+        return bool(g) and seat == g
+    sessions = registry().get('governance_sessions') or []
+    return not sessions or session_id in sessions
 
 
 def strict():
@@ -140,7 +158,7 @@ def strict_applies(seat):
 
 
 def registered(seat, session_id=''):
-    if seat == governance() or seat in named_in_policy():
+    if is_governance(seat, session_id or None) or seat in named_in_policy():
         return True
     if strict() and not strict_applies(seat):
         return True
@@ -206,10 +224,12 @@ def drop(seat):
     store.commit(f'seats: drop {label(seat)}', 'governance', [store.path(REGISTRY)])
 
 
-def set_governance(seat, by='user'):
-    """The user names the governance seat (tier 1 from now on)."""
+def set_governance(seat, by='user', session_id=''):
+    """The user names the governance seat (tier 1 from now on). For a project directory, the session that
+    asked is recorded: another window opened in the same project is a work window."""
     with store.update_json(store.path(REGISTRY)) as r:
         r['governance'] = seat
+        r['governance_sessions'] = [session_id] if seat.startswith('dir:') and session_id else []
         r.setdefault('seats', {}).setdefault(seat, {'duty': '', 'tags': [], 'since': store.today(), 'by': by})
         r.setdefault('pending', {}).pop(seat, None)
     store.commit(f'seats: governance is {label(seat)}', by, [store.path(REGISTRY)])

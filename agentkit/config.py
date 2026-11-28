@@ -53,7 +53,7 @@ def policy():
     if _cache.get('key') == key:
         return _cache['value']
     merged = json.loads(DEFAULT_POLICY.read_text())
-    user = store.read_json(user_file, {})
+    user = user_policy(user_file)
     for name in user.get('packs', merged.get('packs', [])):
         settings = PACKS / name / 'settings.json'
         if settings.exists():
@@ -61,6 +61,19 @@ def policy():
     merged = _merge(merged, user)
     _cache.update(key=key, value=merged)
     return merged
+
+
+def user_policy(f):
+    """policy.json; while it does not parse (a write in progress, a typo), the last committed version, so
+    strict mode or the governance seat never switch off by accident."""
+    try:
+        return json.loads(f.read_text()) if f.exists() else {}
+    except ValueError:
+        pass
+    try:
+        return json.loads(store.git('show', 'HEAD:policy.json').stdout or '{}')
+    except ValueError:
+        return {}
 
 
 def feature(name):

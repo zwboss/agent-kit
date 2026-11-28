@@ -3,10 +3,10 @@
 # nothing in the current directory or the environment (a project's own `agentkit/`, PYTHONPATH) can stand in
 # for the plugin's code.
 src=$0
-if [ -L "$src" ]; then
+while [ -L "$src" ]; do
   link=$(readlink "$src")
   case $link in /*) src=$link ;; *) src=$(dirname "$src")/$link ;; esac
-fi
+done
 root=$(cd -P "$(dirname "$src")/.." && pwd -P)
 py=${AGENT_KIT_PYTHON:-$(command -v python3 || echo /usr/bin/python3)}
 exec "$py" -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0] = "agent-kit"; import agentkit.__main__' "$root" "$@"

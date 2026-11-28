@@ -117,12 +117,13 @@ line of duty, ask the user once with options, then `agent-kit seat propose-duty 
 - **0** (the default): no governance window. Every window looks after itself; end-of-turn checks remind
   instead of sending you back.
 - **1**: the user named a governance window (`agent-kit seat governance --quote "<their words>"` in that
-  window). It lands norms and global memory and runs the daily review; other windows propose.
+  window). It lands norms and global memory and runs the daily review; other windows propose. A governance
+  window known by its project directory is that one session: another window in the project is a work window.
 - **2**: policy `strict`: windows not yet admitted are read-only (asking, messaging and searching still work).
 
 The user's own words unlock a few things (pausing, approving, confirming, naming governance): quote them
-from this window, at least six characters, saying that action. This guards against slips; it is not
-authentication.
+from this session (messages or answers to the question tool of the last half hour), at least six characters,
+saying that action and not its opposite. This guards against slips; it is not authentication.
 
 ## The governance window
 
