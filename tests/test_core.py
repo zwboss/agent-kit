@@ -803,6 +803,32 @@ class Core(Home):
         self.assertIn('fork of s2', reply['text'])
         self.assertIn('ephemeral=1', reply['text'])
 
+    def test_a_fork_of_a_codex_thread_answers_and_declines_every_approval(self):
+        from helpers import FIXTURES
+        self.start()
+        self.govern_here()
+        other = self.other()
+        self.run_hook('codex', dict(self.claude('SessionStart', 'thread-abc', other), source='startup'))
+        seat2 = f'dir:{other.resolve()}'
+        log = self.tmp / 'fake.log'
+        os.environ['AGENT_KIT_CODEX'] = str(FIXTURES / 'codex' / 'fake_app_server.py')
+        os.environ['FAKE_LOG'] = str(log)
+        try:
+            from agentkit import fork, govern
+            qid = govern.tell(seat2, 'Which release did the user pick?', kind='question')
+            self.assertEqual(fork.answer(seat2, qid, 'thread-abc'), 0)
+        finally:
+            os.environ.pop('AGENT_KIT_CODEX')
+            os.environ.pop('FAKE_LOG')
+        sent = [json.loads(x) for x in log.read_text().splitlines()]
+        fork_call = next(m for m in sent if m.get('method') == 'thread/fork')['params']
+        self.assertEqual((fork_call['threadId'], fork_call['sandbox'], fork_call['approvalPolicy']), ('thread-abc', 'read-only', 'never'))
+        self.assertEqual(next(m for m in sent if m.get('method') == 'turn/start')['params']['threadId'], 'forked-thread-abc')
+        self.assertEqual(next(m for m in sent if m.get('id') == 99)['result'], {'decision': 'decline'})
+        reply = next(x for x in govern.open_items() if x['kind'] == 'reply')
+        self.assertIn('Which release did the user pick?', reply['text'])
+        self.assertIn('answer about', reply['text'])
+
     def test_messages_marked_delivered_only_when_given(self):
         self.start()
         from agentkit import govern

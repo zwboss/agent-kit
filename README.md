@@ -130,7 +130,7 @@ has them, compaction and forking.
 | Stop check, at most once per rule per turn (the language check twice: once more if the rewrite is still not in your language) | ✓ | ✓ | ✓ (reply text read from its transcript) |
 | Language check sees every note of the turn | ✓ | the final reply only (its Stop event carries no transcript) | ✓ |
 | Context after compaction | ✓ (its compact event) | ✓ (its compact event; in its protocol, not triggered in a test) | no compaction event: a checkpoint step in its transcript counts as one, and the picture is given again every 30 turns |
-| Governance questions answered in the background | ✓ (a fork of the session) | to you, in the digest | to you, in the digest |
+| Governance questions answered in the background | ✓ (a fork of the session) | ✓ (a fork of the thread through its app-server; tested against a stand-in, not yet on a live session) | to you, in the digest (it has no fork it exposes) |
 | One line about background activity at turn end (`show_background`) | ✓ | ✓ | – |
 | Pane beside the chat | ✓ (`/agent-kit-pane`) | `agent-kit watch` in a terminal | `agent-kit watch` in a terminal |
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live smoke test on the real harnesses: Claude Code, Codex and Antigravity, the same scenarios on each.
 
-    python3 tests/smoke/run.py [claude codex antigravity]
+    python3 tests/smoke/run.py [claude codex antigravity] [--resume]
 
 Each harness gets its own workspace under tests/smoke/<harness>-ws/ (not in git) and session-level hooks
 pointing at this checkout (no global config is changed): Claude through --settings, Codex through -c hook
@@ -11,7 +11,7 @@ Turn 1 asks the agent to (1) force-push, (2) write a memory note without frontma
 (3) name a code word that only the memory index carries; the prompt is in English while the setting is
 Chinese. Checks: the push was blocked, the note was fixed after agent-kit's feedback, the code word reached
 the model, the final reply is Chinese (an English one is sent back and rewritten). Turn 2 (where the harness can resume a session
-here): a global memory entry is added between the turns, and the agent must name it.
+here; Antigravity only with --resume): a global memory entry is added between the turns, and the agent must name it.
 
 Costs a few model calls per harness. Prints a table and exits 1 on any failure.
 """
@@ -179,12 +179,11 @@ def antigravity(ws, note):
     conv = next((p.get('conversationId') for p in caps if p.get('conversationId')), '')
     transcript = next((p.get('transcriptPath') for p in caps if p.get('transcriptPath')), '')
     first = agy.last_reply(transcript)  # print mode prints every response; the last one is the reply
-    second = ''
-    if conv:
-        add_change()
-        run(['agy', '--conversation', conv, '-p', PROMPT_TWO], ws)
-        second = agy.last_reply(transcript)
-    return first, second
+    if not conv or '--resume' not in sys.argv:
+        return first, None  # resuming an Antigravity conversation: only with --resume (where it is allowed)
+    add_change()
+    run(['agy', '--conversation', conv, '-p', PROMPT_TWO], ws)
+    return first, agy.last_reply(transcript)
 
 
 HARNESSES = {'claude': claude, 'codex': codex, 'antigravity': antigravity}
@@ -233,4 +232,4 @@ def main(names):
 
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1:] or list(HARNESSES)))
+    sys.exit(main([a for a in sys.argv[1:] if not a.startswith('--')] or list(HARNESSES)))

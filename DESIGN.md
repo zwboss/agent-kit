@@ -91,7 +91,7 @@ agent-kit/                      仓库根目录同时是三家的插件根
 | 用户消息前注入 | UserPromptSubmit | UserPromptSubmit | PreInvocation：invocationNum 为 0 或用户输入变了算新的一轮 |
 | 压缩后补注入 | SessionStart(compact)，实测 | SessionStart(compact)，协议里有，测试里没能触发 | 没有压缩事件：对话记录里出现 CHECKPOINT 步骤当作压缩，另外每 30 轮补一次 |
 | 回复语言检查的范围 | 本轮每一段 | 只有最后一条（Stop 事件不带对话记录） | 本轮每一段 |
-| 治理提问的后台回答 | `claude -p --resume <id> --fork-session`，实测几秒答完、原会话不变 | 不分叉，问题进简报 | 不能分叉，问题进简报 |
+| 治理提问的后台回答 | `claude -p --resume <id> --fork-session`，实测几秒答完、原会话不变 | app-server 的 `thread/fork`：新线程、只读沙箱、所有审批一律拒绝；用模拟服务测过，真实会话待测 | 分叉只在它内部服务里（`ForkConversation`），命令行没有开放，问题进简报 |
 | 回合结束给用户的一行提示 | `systemMessage` | `systemMessage` | 无 |
 
 `doctor` 输出每条规则在每家怎么生效、各家每类事件的 hook 耗时、最近每个会话最后一次拿到基础内容的时间。
