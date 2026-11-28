@@ -574,8 +574,14 @@ def shell_effects(cmd, s, ctx):
                 s['touched_todo'] = True
             if config.extra_match(w, 'durable_paths_extra'):
                 s['touched_durable'] = True
-    if pats.get('revert') and re.search(pats['revert'], cmd) and ctx['seat']:
-        govern.record_error('revert', ctx['seat'], ctx['project'], context=cmd[:300])
+    if pats.get('revert') and ctx['seat'] and not (ctx.get('tier', 0) >= 1 and ctx.get('governance')):  # governance undoing its own plan
+        for c in shell.commands(cmd):
+            if c.name != 'git':
+                continue  # quoted text, a commit message, another tool's arguments are not a revert
+            _, sub_, rest = shell.git_parts(c.argv)
+            if re.match(pats['revert'], ' '.join(['git', sub_ or ''] + list(rest))):  # from the subcommand on
+                govern.record_error('revert', ctx['seat'], ctx['project'], context=cmd[:300])
+                break
 
 
 def on_turn_stop(e, s, ctx):

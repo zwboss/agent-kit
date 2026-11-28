@@ -59,6 +59,11 @@
  "scope_temp": [
   "/tmp/",
   "/private/tmp/",
-  "$TMPDIR"
+  "/private/var/tmp/",
+  "/var/tmp/",
+  "$TMPDIR",
+  "~/.claude/jobs/",
+  "~/.claude/plans/",
+  "~/.claude/projects/"
  ]
 }

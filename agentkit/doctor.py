@@ -77,7 +77,9 @@ def lines(cwd=None):
             at = heard.get(seat, 0)
             stamp = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(at)) if at else ''
             ok = bool(at) and stamp >= since
-            out.append(f"  {'OK' if ok else '..'} {seats.label(seat):28} {stamp or '-'}")
+            scope = seats.scope(seat)
+            out.append(f"  {'OK' if ok else '..'} {seats.label(seat):28} {stamp or '-':19} "
+                       + (t('doctor.scope', dirs=', '.join(scope)) if scope else t('doctor.no-scope')))
     out.append('')
     out.append(t('doctor.sessions'))
     for s in recent_sessions():

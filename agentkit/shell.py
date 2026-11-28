@@ -22,6 +22,7 @@ SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 class Cmd:
     def __init__(self, argv, redirects, sep, raw, opaque=False):
         self.argv, self.redirects, self.sep, self.raw, self.opaque = argv, redirects, sep, raw, opaque
+        self.remote = ''  # the host, for a command an ssh line runs there
 
     @property
     def name(self):
@@ -96,6 +97,38 @@ def substitutes(text):
             return True
         i += 1
     return False
+
+
+def substitution_bodies(text):
+    """The command lines inside $(...), <(...), >(...) and backticks, outside single quotes."""
+    out, quote, i = [], '', 0
+    while i < len(text):
+        ch = text[i]
+        if quote == "'":
+            quote = '' if ch == "'" else quote
+        elif ch == '\\':
+            i += 2
+            continue
+        elif ch == "'" and quote != '"':
+            quote = "'"
+        elif ch == '"':
+            quote = '' if quote == '"' else '"'
+        elif ch == '`':
+            j = text.find('`', i + 1)
+            if j > i:
+                out.append(text[i + 1:j])
+                i = j + 1
+                continue
+        elif ch in '$<>' and text[i + 1:i + 2] == '(' and text[i + 2:i + 3] != '(':
+            depth, j = 1, i + 2
+            while j < len(text) and depth:
+                depth += {'(': 1, ')': -1}.get(text[j], 0)
+                j += 1
+            out.append(text[i + 2:j - 1])
+            i = j
+            continue
+        i += 1
+    return out
 
 
 KEYWORDS = {'if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{', '}', 'fi', 'done', 'esac'}
@@ -198,6 +231,8 @@ def commands(cmd, depth=0):
         i += 1
     flush(';')
     if depth < 3:
+        for body in substitution_bodies(text) if opaque else []:
+            out += commands(body, depth + 1)  # what a substitution runs is checked as a command of its own
         for c in list(out):
             if c.name in SHELLS:
                 j = next((k for k, a in enumerate(c.argv) if k and re.fullmatch(r'-\w*c\w*', a)), None)
@@ -208,11 +243,21 @@ def commands(cmd, depth=0):
             elif c.name == 'ssh':
                 remote = ssh_command(c.argv)
                 if remote:
-                    out += commands(remote, depth + 1)
+                    there = commands(remote, depth + 1)
+                    for r in there:
+                        r.remote = r.remote or ssh_host(c.argv)
+                    out += there
     return out
 
 
 SSH_VALUE = set('bcDEeFIiJLlmOopQRSWwB')
+
+
+def ssh_host(argv):
+    i = 1
+    while i < len(argv) and argv[i].startswith('-'):
+        i += 2 if len(argv[i]) == 2 and argv[i][1] in SSH_VALUE else 1
+    return argv[i] if i < len(argv) else ''
 
 
 def ssh_command(argv):
@@ -418,10 +463,13 @@ def words(cmd):
 
 
 def mentioned_paths(c, cwd=''):
-    """Paths a simple command names (words with a slash or a dot-name, and redirection targets), made absolute
-    against `cwd`. Heredoc text counts too: a script fed to python or a shell may write anything it names."""
+    """Paths a simple command names (its arguments with a slash or a dot-name, and redirection targets; not the
+    program itself), made absolute against `cwd`. Heredoc text counts too: a script fed to python or a shell may
+    write anything it names."""
     found = []
-    tokens = list(c.argv) + [t for _, t in c.redirects] + re.findall(r'[~\w./-]*/[\w.@+-]+(?:/[\w.@+-]*)*', c.raw)
+    raw = re.sub(r'\w+://\S+', ' ', c.raw.replace(c.argv[0], ' ', 1) if c.argv else c.raw)  # not the program, not a URL
+    tokens = [a for a in c.argv[1:] if '://' not in a] + [t for _, t in c.redirects] + \
+        re.findall(r'[~\w./-]*/[\w.@+-]+(?:/[\w.@+-]*)*', raw)
     for w in tokens:
         for part in re.split(r'[=:,]', w) if not w.startswith('/') else [w]:
             if '/' in part or re.fullmatch(r'\.?[\w-]+\.(?:md|json|py|toml|ya?ml|txt|sh)', part):
@@ -444,10 +492,17 @@ def absolute(p, cwd=''):
 def walk(cmd, cwd=''):
     """[(simple command, the directory it runs in)], following `cd` through the command line."""
     out, here = [], cwd or os.getcwd()
+    last, env = '', {}
     for c in commands(cmd):
+        if not c.argv and re.fullmatch(r'(?:\w+=\S*\s*)+', c.raw.strip()):
+            env.update(w.split('=', 1) for w in c.raw.split())  # PY=...python; then $PY runs that program
+        m = re.fullmatch(r'\$\{?(\w+)\}?', c.argv[0]) if c.argv else None
+        if m and m.group(1) in env:
+            c.argv = [env[m.group(1)]] + c.argv[1:]
         out.append((c, here))
         if c.name in ('cd', 'pushd') and c.sep in (';', '&&', '\n') and len(c.argv) > 1 and not c.argv[1].startswith('-'):
-            here = absolute(c.argv[1], here)
+            here = absolute(last if c.argv[1] == '$_' and last else c.argv[1], here)  # $_: the last word before
+        last = c.argv[-1] if c.argv else last
     return out
 
 
@@ -461,10 +516,24 @@ def touched_paths(c, cwd=''):
     their targets (and a move's sources, which disappear), for anything else every path it names."""
     redirected = [absolute(t, cwd) for op, t in c.redirects if '>' in op and t not in ('/dev/null', '/dev/stderr', '/dev/stdout')
                   and not (op.endswith('&') and t.isdigit())]
-    if python_reads_only(c):
-        return redirected
+    if python_reads_only(c) or all(re.fullmatch(r'\w+=.*', a) for a in c.argv) or c.name in ('export', 'local', 'declare',
+                                                                                            'readonly', 'unset'):
+        return redirected  # reading code, a variable assignment: nothing written but by redirection
+    if c.name == 'git':
+        return write_targets(c, cwd) + redirected  # its repository; a commit message is text
+    named = python_targets(c, cwd)
+    if named is not None:
+        return named + redirected
+    if c.name in READ_COMMANDS and c.name != 'sort':
+        return redirected  # cat, echo, grep... write only where redirected; heredoc text is data, a substitution is its own command
     if c.opaque:
         return mentioned_paths(c, cwd) + redirected
+    if c.name == 'sort':
+        return [absolute(c.argv[i + 1], cwd) for i, a in enumerate(c.argv[:-1]) if a == '-o'] + redirected
+    if c.name in ('sed', 'awk', 'gawk') and not any(a.startswith(('-i', '--in-place')) for a in c.argv):
+        program = ' '.join(c.argv[1:])
+        if not re.search(r'(?:^|[;{\s])w\s+\S|print[f]?\b[^;}]*>\s*\S|system\s*\(|\|\s*"', program):
+            return redirected  # a filter: no w command, no print > file, no system()
     if c.name in WRITERS_LAST | WRITERS_ALL | {'dd', 'sed', 'perl'}:
         out = write_targets(c, cwd)
         if c.name == 'mv':
@@ -498,16 +567,43 @@ def is_command(text):
     return True
 
 
+def python_code(c):
+    """The code a python command runs from its command line: `-c CODE`, or a heredoc fed to `python -`; else None."""
+    if not re.fullmatch(r'python[\d.]*', c.name):
+        return None
+    if '-c' in c.argv:
+        return ' '.join(c.argv[c.argv.index('-c') + 1:])
+    if any(op.startswith('<<') for op, _ in c.redirects) and (len(c.argv) == 1 or c.argv[1] == '-'
+                                                             or c.argv[1].startswith('-') and len(c.argv) == 2):
+        return c.raw  # a heredoc fed to the interpreter: its body is in the raw text
+    return None
+
+
 def python_reads_only(c):
-    """`python -c CODE` whose code opens nothing for writing and calls nothing that writes."""
-    if not re.fullmatch(r'python[\d.]*', c.name) or '-c' not in c.argv or '<<' in c.raw:
-        return False
-    return not PY_WRITES.search(' '.join(c.argv[c.argv.index('-c') + 1:]))
+    """Python code that opens nothing for writing and calls nothing that writes."""
+    code = python_code(c)
+    return code is not None and not PY_WRITES.search(code)
 
 
-PY_WRITES = re.compile(r"open\([^)]*,\s*(?:mode\s*=\s*)?['\"][rbt]*[wax+]|\.write|write_(?:text|bytes)|unlink|remove|rename|replace\(|rmtree|"
-                       r'mkdir|makedirs|touch|dump\(|copy|move|chmod|chown|symlink|link_to|subprocess|system\(|popen|exec|'
-                       r'truncate|set_config|update_json|__import__|importlib', re.I)
+PY_TARGET = re.compile(r"(?:Path|open|expanduser|unlink|remove|rmtree|makedirs|mkdir|to_\w+|savefig|savez?)"
+                       r"\(\s*[rbf]?['\"]([^'\"\n]+)['\"]")  # calls whose first argument is where they write
+
+
+def python_targets(c, cwd):
+    """Where writing python code writes: the paths its writing calls name literally, else the directory it runs
+    in (a path built in a variable is not followed; the guarded-path checks still read the raw text). None: not
+    python code given on the command line."""
+    code = python_code(c)
+    if code is None:
+        return None
+    found = [m for m in PY_TARGET.findall(code) if '/' in m or re.search(r'\.\w{1,5}$', m)]
+    return [absolute(m, cwd) for m in found] or [absolute('.', cwd)]
+
+
+PY_WRITES = re.compile(r"open\([^)]*,\s*(?:mode\s*=\s*)?['\"][rbt]*[wax+]|\.write\(|write_(?:text|bytes)|\bunlink\(|os\.remove|"
+                       r'\brename\(|os\.replace|rmtree|mkdir|makedirs|\btouch\(|json\.dump\(|pickle\.dump\(|shutil\.|'
+                       r'chmod|chown|symlink|link_to|subprocess|os\.system|popen|\bexec\s*\(|truncate|set_config|update_json|'
+                       r'__import__|importlib|to_(?:csv|parquet|pickle|json|excel|feather|hdf|sql)\(|savefig|savez?\(|\.save\(', re.I)
 
 
 def write_targets(c, cwd=''):
@@ -520,7 +616,9 @@ def write_targets(c, cwd=''):
     if name in WRITERS_ALL:
         return [absolute(a, cwd) for a in args if not (name in ('chmod', 'chown') and a is args[0])]
     if name in ('sed', 'perl') and any(a.startswith('-i') or a.startswith('--in-place') for a in c.argv):
-        return [absolute(a, cwd) for a in args[1:]]
+        args = [a for a in args if a]  # BSD sed -i '' takes an empty backup suffix
+        scripted = any(a in ('-e', '-f') or a.startswith('--expression') for a in c.argv)
+        return [absolute(a, cwd) for a in (args if scripted else args[1:])]
     if name == 'dd':
         return [absolute(a[3:], cwd) for a in c.argv if a.startswith('of=')]
     if name == 'git':

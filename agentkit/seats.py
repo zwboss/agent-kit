@@ -26,15 +26,16 @@ def registry():
     r.setdefault('governance', '')
     r.setdefault('seats', {})
     r.setdefault('pending', {})
-    # A registry the user already keeps elsewhere ({name: {duty, research|tags}}) is read in as named
+    # A registry the user already keeps elsewhere ({name: {duty, research|tags, scope}}) is read in as named
     # seats, so an existing tool can stay the place where seats are registered (policy "seat_registry_import").
+    # For the windows it names it is the truth: a duty or scope changed there applies at once.
     src = config.policy().get('seat_registry_import') or ''
     if src:
         for name, v in store.read_json(config.expand(src), {}).items():
             if isinstance(v, dict):
                 tags = list(v.get('tags') or []) + (['research'] if v.get('research') else [])
-                r['seats'].setdefault(f'name:{name}', {'duty': v.get('duty', ''), 'tags': tags, 'since': v.get('since', ''),
-                                                       'by': 'import'})
+                seat = r['seats'].setdefault(f'name:{name}', {'since': v.get('since', ''), 'by': 'import'})
+                seat.update(duty=v.get('duty', ''), tags=tags, scope=[str(config.expand(x)) for x in v.get('scope') or []])
     return r
 
 

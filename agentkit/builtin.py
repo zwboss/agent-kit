@@ -290,6 +290,29 @@ def scope_allowed(ctx):
     return out
 
 
+BUILDERS = {'cmake': ('-B', '--build'), 'ninja': ('-C',), 'make': ('-C',), 'gmake': ('-C',), 'cargo': ('--manifest-path',),
+            'go': (), 'npm': ('--prefix',), 'pnpm': ('--dir', '-C'), 'yarn': ('--cwd',), 'uv': ('--directory',), 'pip': (),
+            'pip3': ()}
+
+
+def scope_targets(c, here):
+    """Where a command writes, as the scope check sees it. agent-kit and agy-ask write only their own state, ssh
+    only through a redirection here;
+    codex-task writes where a work run is pointed (a read-only run, a review or a Gemini run writes nothing)."""
+    if c.name in ('agent-kit', 'agy-ask', 'ssh') or c.name in (config.policy().get('remote_commands') or []):
+        return redirect_targets(c, here)  # ssh and the like run their words over there; here only a redirection writes
+    if c.name in BUILDERS:  # a build writes its build directory: -B / -C, else where it runs
+        a = c.argv[1:]
+        dirs = [a[i + 1] for i, x in enumerate(a[:-1]) if x in BUILDERS[c.name]]
+        return [shell.absolute(d, here) for d in dirs or ['.']] + redirect_targets(c, here)
+    if c.name == 'codex-task':
+        a = c.argv[1:]
+        if a[:1] == ['start'] and not ({'--readonly', 'review', 'gemini'} & set(a)) and '--cwd' in a[:-1]:
+            return [shell.absolute(a[a.index('--cwd') + 1], here)] + redirect_targets(c, here)
+        return redirect_targets(c, here)
+    return shell.touched_paths(c, here)
+
+
 def seat_scope(e, ctx):
     from . import seats
     if ctx.get('tier', 0) < 1 or ctx.get('governance') or not ctx.get('seat'):
@@ -307,10 +330,9 @@ def seat_scope(e, ctx):
     elif tl.get('kind') == 'shell':
         outside = []
         for c, here in shell.walk(tl.get('command', ''), e.get('cwd', '')):
-            if shell.simple_read_only(c, extra_reads()):
-                continue
-            targets = redirect_targets(c, here) if c.name == 'agent-kit' else shell.touched_paths(c, here)
-            outside += [p for p in targets if p and not under(p, allowed)]
+            if c.remote or shell.simple_read_only(c, extra_reads()):
+                continue  # a path on another machine is not in this machine's scope
+            outside += [p for p in scope_targets(c, here) if p and not under(p, allowed)]
     else:
         return None
     if outside:

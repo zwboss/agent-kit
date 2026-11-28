@@ -984,6 +984,63 @@ class Core(Home):
         _, _, code = self.stop('ok')
         self.assertEqual(code, 0)
 
+    def test_an_imported_registry_gives_each_window_its_scope(self):
+        import os
+        reg = self.tmp / 'windows.json'
+        lab, ops = self.other('lab'), self.other('ops')
+        reg.write_text(json.dumps({'lab': {'duty': 'research', 'scope': [str(lab)]}, 'ops': {'duty': 'machine work'}}))
+        # the test's folders live in the system temp directory, which every scope may write: name the allowed ones
+        self.policy(seat_registry_import=str(reg), strict=True, strict_scope='named', governance_seat='gov',
+                    scope_temp=['~/.claude/jobs/', '~/.claude/plans/', '~/.claude/projects/'])
+        defaults = json.loads((Path(__file__).resolve().parents[1] / 'policy' / 'default.json').read_text())['scope_temp']
+        self.assertTrue({'~/.claude/jobs/', '~/.claude/plans/', '~/.claude/projects/'} <= set(defaults))
+        from agentkit import seats
+        self.assertEqual(seats.scope('name:lab'), [str(lab)])
+        reg.write_text(json.dumps({'lab': {'duty': 'research and notes', 'scope': [str(lab), str(ops)]}, 'ops': {'duty': 'x'}}))
+        self.assertEqual(seats.scope('name:lab'), [str(lab), str(ops)])  # the registry is the truth, changes and all
+        self.assertEqual(seats.duty('name:lab'), 'research and notes')
+        reg.write_text(json.dumps({'lab': {'duty': 'research', 'scope': [str(lab)]}, 'ops': {'duty': 'x'}}))
+        self.start('s2', lab, seat_env='lab')
+        _, err, code = self.write(self.project / 'x.py', 's2', lab, post=False)
+        self.assertEqual(code, 2)
+        self.assertIn('ask governance to widen', err)                    # it says who can widen it
+        jobs = self.tmp / 'home' / '.claude' / 'jobs' / 'j1' / 'tmp'
+        for cmd, want in (
+                ("ssh build-box 'rm -rf /home/someone/build && touch /home/someone/x'", 0),  # a path over there
+                (f'echo x > {jobs}/notes.txt', 0),                         # the harness's own working folder
+                (f'agent-kit propose "move {self.project}/x.py"', 0),      # agent-kit writes only its own state
+                (f'agy-ask --name a --prompt-file q.md {self.project}', 0),
+                (f'codex-task start --task t --new --readonly --cwd {self.project} --prompt-file q.md', 0),
+                (f'codex-task start --task t --new --engine gemini --cwd {self.project} --prompt-file q.md', 0),
+                (f'codex-task start --task t --new --cwd {self.project} --prompt-file q.md', 2),  # a work run there writes there
+                (f'git -C {self.project} commit -m "fix"', 2),
+                (f'git -C {lab} commit -m "see https://example.com/{self.project}"', 0),   # a message is text
+                (f"cd {lab} && python3 - <<'EOF'\nimport pandas as pd\nx = a/b.W\nprint(x)\nEOF", 0),  # reading code
+                (f"cd {lab} && python3 - <<'EOF'\nopen('{self.project}/x.txt', 'w').write('x')\nEOF", 2),
+                (f"cd {lab} && PY=/usr/bin/python3; $PY - <<'EOF'\nimport json\nprint(json.load(open('{self.project}/a.json')))\nEOF", 0),
+                (f'cat > {lab}/brief.md <<\'EOF\'\nsee {self.project}/a.py and /other/b\nEOF', 0),  # heredoc text is data
+                (f'diff <(git show HEAD:a.py) {self.project}/a.py', 0),
+                (f'echo $(rm -rf {self.project}/build)', 2),                 # what a substitution runs is checked
+                (f'cd {lab} && cmake -G Ninja -DCMAKE_CXX_COMPILER=/usr/bin/c++ {self.project}', 0),  # a build writes here
+                (f"sed -i '' 's/a/b/' {self.project}/a.py", 2),
+                (f'export X={self.project}/y', 0),
+                (f'touch {lab}/ok.txt', 0)):
+            _, err, code = self.bash(cmd, 's2', lab)
+            self.assertEqual(code, want, (cmd, err))
+        code, out, _ = self.cli('doctor')
+        self.assertIn(f'scope: {lab}', out)
+        self.assertIn('scope: any', out)
+
+    def test_a_revert_is_a_command_that_reverts(self):
+        self.start()
+        from agentkit import govern
+        for cmd in ('git commit -m "a git revert of the old guard is not needed"', 'agent-kit inbox close E-1 memory "git revert was planned"',
+                    "echo 'git reset --hard'"):
+            self.bash(cmd, post=True)
+        self.assertFalse([x for x in govern.open_items() if x['kind'] == 'error' and 'revert' in x['text']])
+        self.bash('git revert --no-edit HEAD', post=True)
+        self.assertTrue([x for x in govern.open_items() if x['kind'] == 'error'])
+
     def test_import_names_stay_inside(self):
         self.start()
         src = self.tmp / 'notes'
