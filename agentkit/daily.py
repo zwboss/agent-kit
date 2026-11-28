@@ -183,6 +183,14 @@ def run(weekly_day=0):
     if fails:
         govern.add('selfcheck', t('daily.selfcheck') + ''.join(f'\n- {i} (want {e}): {ex}' for i, e, ex in fails[:20]),
                    dedupe='selfcheck')
+    from . import adopt
+    checked = adopt.checks()
+    failed = [(c, code, tail) for c, code, tail in checked if code != 0]
+    result['checks'] = [dict(cmd=c, code=code) for c, code, _ in checked]
+    store.write_json(store.state('daily.json'), result)
+    if failed:
+        govern.add('selfcheck', t('daily.checks') + ''.join(f'\n- {c} (exit {code}): {tail[-300:]}' for c, code, tail in failed),
+                   dedupe='checks')
     if time.localtime().tm_wday == weekly_day or time.time() - last.get('digest_unix', 0) > 8 * 86400:
         govern.digest()
         result['digest_unix'] = time.time()

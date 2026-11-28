@@ -71,10 +71,20 @@ def governs(seat):
 def cmd_init(a):
     from . import install
     hs = [x for x in a.harness.split(',') if x.strip()] if a.harness is not None else None
+    if a.profile:
+        if not Path(a.profile).expanduser().is_dir():
+            print(t('init.no-profile', d=a.profile))
+            return 2
+        if a.plan or a.dry_run:
+            config.PREVIEW['dir'] = str(Path(a.profile).expanduser())  # shown as if copied in; nothing is written
+        else:
+            install.load_profile(a.profile)
     if a.plan:
         print(json.dumps(install.plan(hs), ensure_ascii=False, indent=1))
         return 0
-    manage, daily = a.manage, a.daily
+    preset = config.config().get('init') or {}
+    manage = a.manage if a.manage is not None else preset.get('manage')
+    daily = a.daily if a.daily is not None else preset.get('daily')
     if not install.valid_time(daily):
         print(t('init.bad-time', at=daily))
         return 2
@@ -457,6 +467,7 @@ def main(argv=None):
     p.add_argument('--no-manage', dest='manage', action='store_false')
     p.add_argument('--daily')
     p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--profile', help='a directory with policy.json, config.json and rules/ to install with')
     sub.add_parser('uninstall')
     sub.add_parser('doctor')
     sub.add_parser('status')

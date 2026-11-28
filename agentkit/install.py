@@ -1,14 +1,23 @@
-"""`agent-kit init`: set up the data directory, install the three plugin shells, write the seed norm, schedule
-the daily run, and (with the user's yes) take over existing norms and memory after a snapshot.
+"""`agent-kit init`: set up the data directory, install the shell of the harness it runs in (a plain terminal:
+the harnesses found, or --harness), write the seed norm, schedule the daily run, and (with the user's yes) take
+over existing norms and memory after a snapshot; with a policy "adopt" section (adopt.py) also the machine's own
+hooks, to-do files, scheduled jobs and self-checks. `--plan` shows all of it first; acceptance commands that
+fail undo the install at once.
+
+Claude Code's hooks go into ~/.claude/settings.json, in the same atomic write that takes adopted hooks out:
+running sessions read that file again (measured), so every window switches at once, with no gap and never
+two sets side by side. The bytes from before the first change are kept; uninstall puts them back exactly when
+nobody changed the file since, and otherwise undoes only what agent-kit did. The Claude plugin carries the
+skill, the commands and the pane.
 
 At most two questions:
   1. manage   — let agent-kit look after norms and memory? Yes takes over what exists (snapshot first, undo
                 any time) and switches off Claude Code's own auto memory (one memory, not two side by side);
                 no leaves memory to the harnesses and keeps agent-kit to rules, to-dos and norms.
   2. daily    — the time of the daily check (installs a scheduled job), or no schedule.
-Everything else starts from a default and grows from what the user asks for and corrects later. Harnesses
-found on the machine are all installed; the language follows the system locale. `--dry-run` and `--plan`
-write nothing.
+Everything else starts from a default and grows from what the user asks for and corrects later. A profile's
+config.json may answer both ("init": {"manage": true, "daily": "07:50"}); the language follows the system
+locale. `--dry-run` and `--plan` write nothing.
 """
 import hashlib
 import json
@@ -20,11 +29,44 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from . import config, memory, norms, store
+from . import adopt, config, memory, norms, store
 from .i18n import t
 
 LAUNCHD_LABEL = 'dev.agent-kit.daily'
 CLAUDE_SETTINGS = ('.claude', 'settings.json')
+CALLER_ENV = (('claude', ('CLAUDECODE', 'CLAUDE_CODE_SESSION_ID')), ('codex', ('CODEX_THREAD_ID', 'CODEX_SESSION_ID')),
+              ('antigravity', ('ANTIGRAVITY_AGENT',)))
+HOOK_EVENTS = (('SessionStart', None, 20), ('UserPromptSubmit', None, 15), ('PreToolUse', '*', 15),
+               ('PostToolUse', 'Write|Edit|MultiEdit|NotebookEdit|Bash|AskUserQuestion', 30), ('Stop', None, 15))
+PLUGIN_KEYS = ('agent-kit@agent-kit', 'agent-kit-pane@agent-kit')
+
+
+def caller():
+    """The harness this command runs in, or None in a plain terminal."""
+    return next((name for name, keys in CALLER_ENV if any(os.environ.get(k) for k in keys)), None)
+
+
+def default_harnesses():
+    """Installed from inside a harness: that one only (each installs its own shell). From a terminal: all found."""
+    return [caller()] if caller() else detect()
+
+
+def load_profile(src):
+    """Copy a profile (policy.json, config.json, rules/*.py) into the data directory; git keeps what was there."""
+    src = Path(src).expanduser()
+    store.ensure_repo()
+    copied = []
+    for name in ('policy.json', 'config.json'):
+        if (src / name).exists():
+            store.write_text(store.path(name), (src / name).read_text())
+            copied.append(store.path(name))
+    for f in sorted((src / 'rules').glob('*.py')) if (src / 'rules').is_dir() else []:
+        store.write_text(store.path('rules', f.name), f.read_text())
+        copied.append(store.path('rules', f.name))
+    config._cache.clear()
+    config.set_config(profile=str(src))
+    store.commit(f'profile from {src}', 'init', copied + [store.path('config.json')])
+    return copied
 
 
 def detect():
@@ -80,16 +122,143 @@ def valid_time(hhmm):
 
 
 def plan(harnesses=None):
-    hs = harnesses if harnesses is not None else detect()
+    hs = harnesses if harnesses is not None else default_harnesses()
     ex = existing(hs)
+    preset = config.config().get('init') or {}
     qs = [{'id': 'manage', 'question': t('init.q-manage', norms=len(ex['norms']), memory=len(ex['memory'])),
            'options': [{'value': 'yes', 'label': t('init.yes-recommended'), 'description': t('init.manage-yes')},
                        {'value': 'no', 'label': t('init.no'), 'description': t('init.manage-no')}]},
           {'id': 'daily', 'question': t('init.q-daily'),
            'options': [{'value': '09:00', 'label': t('init.daily-default'), 'description': t('init.daily-desc')},
                        {'value': 'none', 'label': t('init.daily-none'), 'description': t('init.daily-none-desc')}]}]
-    return {'harnesses': hs, 'data_dir': str(store.home()), 'repo': str(store.REPO), 'existing': ex, 'questions': qs,
-            'language': config.language()}
+    qs = [q for q in qs if q['id'] not in preset]
+    out = {'harnesses': hs, 'data_dir': str(store.home()), 'repo': str(store.REPO), 'existing': ex, 'questions': qs,
+           'preset': preset, 'language': config.language()}
+    if adopt.spec():
+        out['adopt'] = adopt.preview(claude_settings())
+    return out
+
+
+# ------------------------------------------------------------------ Claude Code settings
+
+def settings_file():
+    return Path.home().joinpath(*CLAUDE_SETTINGS)
+
+
+def hook_command():
+    return f"{shlex.quote(str(store.REPO / 'bin' / 'agent-kit'))} hook --harness claude"
+
+
+def is_ours(command):
+    return 'agent-kit' in command and 'hook --harness claude' in command
+
+
+def with_hooks(settings, legacy):
+    """agent-kit's hooks in, the adopted ones (a command containing one of `legacy`) out. Returns what came out."""
+    hooks = settings.setdefault('hooks', {})
+    removed = []
+    for ev in list(hooks):
+        keep = []
+        for entry in hooks[ev]:
+            hs = entry.get('hooks') or []
+            old = [h for h in hs if any(p in h.get('command', '') for p in legacy)]
+            rest = [h for h in hs if h not in old and not is_ours(h.get('command', ''))]
+            if old:
+                removed.append([ev, dict(entry, hooks=old)])
+            if rest:
+                keep.append(dict(entry, hooks=rest))
+        if keep:
+            hooks[ev] = keep
+        else:
+            del hooks[ev]
+    for ev, matcher, timeout in HOOK_EVENTS:
+        entry = {'hooks': [{'type': 'command', 'command': hook_command(), 'timeout': timeout}]}
+        hooks.setdefault(ev, []).append(dict({'matcher': matcher} if matcher else {}, **entry))
+    return removed
+
+
+def edit_settings(change):
+    """Apply change(dict) to ~/.claude/settings.json under a lock, written whole and renamed into place (a half
+    written file would switch off every setting in it). The bytes from before agent-kit's first change are kept."""
+    f = settings_file()
+    with store.locked(f):
+        raw = f.read_bytes() if f.exists() else None
+        try:
+            cur = json.loads(raw) if raw else {}
+        except ValueError:
+            return False  # the user's file, broken or being edited: left alone
+        backup = store.state('claude-settings.before')
+        if not backup.exists() and not config.config().get('claude_settings_absent'):
+            if raw is None:
+                config.set_config(claude_settings_absent=True)
+            else:
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                backup.write_bytes(raw)
+        change(cur)
+        store.write_text(f, json.dumps(cur, ensure_ascii=False, indent=2) + '\n')
+    return True
+
+
+def settings_digest():
+    f = settings_file()
+    return hashlib.sha1(f.read_bytes()).hexdigest() if f.exists() else ''
+
+
+def install_claude_hooks():
+    removed = []
+    ok = edit_settings(lambda cur: removed.extend(with_hooks(cur, adopt.spec().get('hooks') or [])))
+    if not ok:
+        return False, t('init.claude-settings-broken', f=settings_file())
+    if removed:
+        kept = config.config().get('legacy_hooks') or []
+        config.set_config(legacy_hooks=kept + [r for r in removed if r not in kept])
+    return True, t('init.claude-hooks', f=settings_file()) + (
+        ' ' + t('init.claude-hooks-replaced', n=sum(len(r[1]['hooks']) for r in removed)) if removed else '')
+
+
+def restore_claude_settings(unchanged):
+    """Back to the bytes from before agent-kit when nobody changed the file since; otherwise take out only what
+    agent-kit put in (its hooks, its plugins, the marketplace entry) and put the adopted hooks back."""
+    f = settings_file()
+    backup = store.state('claude-settings.before')
+    cfg = config.config()
+    if unchanged and (backup.exists() or cfg.get('claude_settings_absent')):
+        with store.locked(f):
+            if backup.exists():
+                tmp = f.with_name(f'.{f.name}.restore.tmp')
+                tmp.write_bytes(backup.read_bytes())
+                os.replace(tmp, f)
+            elif f.exists():
+                f.unlink()
+        out = [t('init.claude-settings-restored', f=f)]
+    else:
+        def undo(cur):
+            hooks = cur.get('hooks') or {}
+            for ev in list(hooks):
+                hooks[ev] = [dict(e, hooks=[h for h in e.get('hooks') or [] if not is_ours(h.get('command', ''))])
+                             for e in hooks[ev]]
+                hooks[ev] = [e for e in hooks[ev] if e['hooks']]
+                if not hooks[ev]:
+                    del hooks[ev]
+            for ev, entry in cfg.get('legacy_hooks') or []:
+                hooks.setdefault(ev, []).append(entry)
+            if 'hooks' in cur and not hooks:
+                del cur['hooks']
+            for key in ('enabledPlugins',):
+                for k in PLUGIN_KEYS:
+                    (cur.get(key) or {}).pop(k, None)
+            (cur.get('extraKnownMarketplaces') or {}).pop('agent-kit', None)
+            for key in ('enabledPlugins', 'extraKnownMarketplaces'):
+                if key in cur and not cur[key]:
+                    del cur[key]
+        edit_settings(undo)
+        out = [t('init.claude-settings-undone', f=f)]
+        line = claude_memory_restore()
+        if line:
+            out.append(line)
+    backup.unlink(missing_ok=True)
+    config.set_config(claude_settings_absent=False, legacy_hooks=[], claude_settings_after='', claude_memory_before=None)
+    return out
 
 
 def run(cmd, dry):
@@ -106,6 +275,10 @@ def install_shells(harnesses, dry=False):
     repo = str(store.REPO)
     report = []
     if 'claude' in harnesses:
+        if dry:
+            report.append(('claude hooks', True, t('init.claude-hooks', f=settings_file())))
+        else:
+            report.append(('claude hooks', *install_claude_hooks()))
         if shutil.which('claude'):
             run(['claude', 'plugin', 'marketplace', 'add', repo], dry)
             code, out = run(['claude', 'plugin', 'install', 'agent-kit@agent-kit'], dry)
@@ -296,11 +469,13 @@ def snapshot_dir():
 
 
 def import_notes(src, target, source_note):
-    """Copy the notes of one folder into a store. Returns (count, rule-like files)."""
+    """Copy the notes of one folder into a store. Returns (count, rule-like files). Adopted to-do files are not
+    notes: they are split into the windows' to-dos."""
     n, rules_like = 0, []
     done = set(config.config().get('imported') or [])
+    skip = {f.resolve() for f in adopt.todo_files() if f.exists()}
     for p in sorted(Path(src).glob('*.md')):
-        if p.name == 'MEMORY.md':
+        if p.name == 'MEMORY.md' or p.resolve() in skip:
             continue
         digest = hashlib.sha1(p.read_bytes()).hexdigest()
         if digest in done:
@@ -416,10 +591,11 @@ def claude_memory_restore():
 
 
 def apply(harnesses=None, manage=True, daily='09:00', dry=False, shells=True):
-    hs = harnesses if harnesses is not None else detect()
+    hs = harnesses if harnesses is not None else default_harnesses()
     if dry:
         out = [t('init.dry-run')]
         out += [f"{'OK ' if ok else '!! '}{name}: {msg}" for name, ok, msg in install_shells(hs, True)]
+        out += adopt.stop_jobs(dry=True)
         out.append(schedule(daily, True)[1])
         return out
     out = []
@@ -438,6 +614,8 @@ def apply(harnesses=None, manage=True, daily='09:00', dry=False, shells=True):
     memory.global_dir().mkdir(parents=True, exist_ok=True)
     if manage:
         out += consolidate(hs) if (existing(hs)['norms'] or existing(hs)['memory']) else []
+        for seat, n in adopt.split_todos().items():
+            out.append(t('adopt.todos', n=n, seat=seat))
     shells_ok = {}
     for name, ok, msg in install_shells(hs) if shells else []:
         out.append(f"{'OK ' if ok else '!! '}{name}: {msg}")
@@ -452,19 +630,29 @@ def apply(harnesses=None, manage=True, daily='09:00', dry=False, shells=True):
     out.append((t('init.cli', path=exe) if linked else t('init.cli-left', path=exe)) + ('' if on_path else ' ' + t('init.not-on-path')))
     ok, msg = schedule(daily)
     out.append(('' if ok else '!! ') + msg)
-    config.set_config(daily=daily or 'none', installed=store.now(), repo=str(store.REPO))
+    out += adopt.stop_jobs()
+    config.set_config(daily=daily or 'none', installed=store.now(), repo=str(store.REPO), claude_settings_after=settings_digest())
     store.commit('init', 'init', MADE + [store.path(x) for x in ('.gitignore', 'config.json', 'policy.json', 'norms.md')]
-                 + [memory.global_dir()])
+                 + [memory.global_dir(), store.path('seats')])
+    failed = [(c, code, tail) for c, code, tail in adopt.acceptance() if code != 0]
+    if failed:
+        out += [f'!! {t("adopt.acceptance-failed", cmd=c, code=code)}\n{tail}' for c, code, tail in failed]
+        out += uninstall(shells=shells)
+        out.append('!! ' + t('adopt.rolled-back'))
+    elif adopt.spec().get('acceptance'):
+        out.append(t('adopt.accepted', n=len(adopt.spec()['acceptance'])))
     return out
 
 
 def uninstall(dry=False, shells=True):
     out = []
     unschedule(dry)
-    if shells and shutil.which('claude'):
+    unchanged = bool(config.config().get('claude_settings_after')) and settings_digest() == config.config()['claude_settings_after']
+    installed = config.config().get('harnesses') or []  # only the shells this install put in
+    if shells and 'claude' in installed and shutil.which('claude'):
         out.append(run(['claude', 'plugin', 'uninstall', 'agent-kit@agent-kit'], dry)[1])
         out.append(run(['claude', 'plugin', 'uninstall', 'agent-kit-pane@agent-kit'], dry)[1])
-    if shells and shutil.which('codex'):
+    if shells and 'codex' in installed and shutil.which('codex'):
         out.append(run(['codex', 'plugin', 'remove', 'agent-kit@agent-kit'], dry)[1])
     if dry:
         return out
@@ -486,8 +674,12 @@ def uninstall(dry=False, shells=True):
             out.append(t('init.norms-restored', f=f))
         elif norms.BLOCK.search(f.read_text()):
             store.write_text(f, rest + ('\n' if rest else ''))
-    line = claude_memory_restore()
-    if line:
-        out.append(line)
+    if store.state('claude-settings.before').exists() or config.config().get('claude_settings_absent'):
+        out += restore_claude_settings(unchanged)
+    else:
+        line = claude_memory_restore()
+        if line:
+            out.append(line)
+    out += adopt.restore_jobs()
     out.append(t('init.uninstalled', home=store.home()))
     return out

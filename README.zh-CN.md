@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-让你的 agent **说一次就记住，犯一次就不再犯**。一次安装，Claude Code、Codex、Antigravity 都能用。
+让你的 agent **说一次就记住，犯一次就不再犯**。Claude Code、Codex、Antigravity 都能用，共用一份记忆。
 
 - **从一条规范长出来。** 我说过一次的要求，你犯过一次的错，都要变成以后不用我再提的东西。能交给程序把关的就交给程序，只有靠判断的才写成文字。其余的规范、规则、记忆，都从你的要求和纠正里长出来。
 - **规范**（以后都要这样做或不这样做）只写一份，写进各家自己的规范文件，压缩后由各家自己重新加载。
@@ -22,23 +22,36 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 ~/.agent-kit-src/bin/agent-kit init
 ```
 
-`init` 会找出你装了 Claude Code、Codex、Antigravity 中的哪几家，给每家都装上插件。只问两件事：
+也可以直接对 agent 说"装上 agent-kit"：自带的技能先给你看要做哪些改动（`init --plan`），用各家自己的提问工具问你两个问题，再装好。在哪一家里装，就只装那一家（各家各装自己的那部分，共用同一个数据目录）；在终端里运行时，装找到的每一家，或者用 `--harness` 指定。只问两件事：
 
 1. **让 agent-kit 管规范和记忆吗？** 会先给已有的打快照（随时能撤回），再接管，并关掉 Claude Code 自带的自动记忆。选"不用"，记忆留给各家自己的机制，规则、待办、规范照常能用。
 2. **每天什么时候自动核对？** 会装一个定时任务（launchd、systemd 用户计时器或 cron），也可以不装。
 
 装完之后：
 
+- **Claude Code** 的钩子写进 `~/.claude/settings.json`，运行中的会话会重新读这个文件：已经开着的窗口下一次动作就用上 agent-kit，不用重启。插件里只放技能、命令和面板。
 - **Codex** 会请你信任一次插件的 hook（"Hooks need review" → 信任，或者输入 `/hooks`）。
 - `agent-kit doctor` 列出各家 hook 的情况和耗时、每条规则在各家怎么生效、最近每个会话拿到了什么、各项大小上限用了多少。
 
-`init --plan` 和 `init --dry-run` 什么都不写；不在终端里运行时要带 `--yes` 并写明答案，有一步失败就返回非零。重复接管不会重复导入；`agent-kit uninstall` 会把接管过的规范文件恢复成原样（你之后另加的内容保留）。也可以直接让 agent 帮你装：自带的技能会运行 `agent-kit init --plan`，用各家自己的提问工具问你这两个问题，再按你的回答装好。
+`init --plan` 和 `init --dry-run` 什么都不写；不在终端里运行时要带 `--yes` 并写明答案，有一步失败就返回非零。重复接管不会重复导入。`agent-kit uninstall` 会把 `~/.claude/settings.json` 逐字节恢复成安装前的样子（安装后别人改过的话，只撤掉 agent-kit 加的部分），把接管过的规范文件恢复成原样（你之后另加的内容保留）。
+
+**机器上已经有自己的一套**（自己的钩子脚本、共用的待办文件、定时自检）也用同一条命令迁过来：把你的 `policy.json`、`config.json` 和 `rules/` 放在一个配置目录里，运行 `agent-kit init --profile 目录`。策略里的 `adopt` 写明要接管什么：
+
+| `adopt` 的键 | 安装时 | 卸载时 |
+|---|---|---|
+| `hooks` | settings.json 里命令含这些字样的 Claude 钩子，和 agent-kit 的钩子在同一次写入里换下：任何时刻每个窗口都有钩子，也不会两套同时跑 | 放回去 |
+| `todos` | 按 `## <窗口>` 分小节的待办文件，拆进各窗口的待办（不认识的小节交给治理窗口）；核对命令等用户批准一次 | 各窗口的待办留在数据目录里 |
+| `jobs` | 由每日任务接替的定时任务（`launchd:<标签>` 或 `systemd:<单元>`）停掉 | 重新启动 |
+| `checks` | 每日任务运行的自检命令；失败的进治理收件箱 | – |
+| `acceptance` | 装完立刻运行的验收命令；有一条失败就立刻整个退回 | – |
+
+配置目录的 `config.json` 可以预先回答那两个问题（`"init": {"manage": true, "daily": "07:50"}`）；`init --plan --profile 目录` 在写任何东西之前列出以上全部改动。`agent-kit doctor` 列出每个登记的窗口，以及安装后有没有收到过它的钩子。
 
 不用 `init`，按家手动装：
 
 | 工具 | 命令 |
 |---|---|
-| Claude Code | `claude plugin marketplace add ~/.agent-kit-src && claude plugin install agent-kit@agent-kit`（面板再装 `agent-kit-pane@agent-kit`） |
+| Claude Code | `claude plugin marketplace add ~/.agent-kit-src && claude plugin install agent-kit@agent-kit`（面板再装 `agent-kit-pane@agent-kit`），钩子再运行 `agent-kit init --harness claude` |
 | Codex | `codex plugin marketplace add ~/.agent-kit-src && codex plugin add agent-kit@agent-kit`，再信任一次 hook |
 | Antigravity | 把仓库链接成插件：`ln -s ~/.agent-kit-src ~/.gemini/config/plugins/agent-kit` |
 
@@ -98,7 +111,7 @@ agent-kit todo [list|check|approve]   待办；approve 让一条核对命令能�
 agent-kit rules [list|test]           规则和命中次数，以及自测
 agent-kit daily                       定时任务实际运行的内容
 agent-kit off / on                    本项目暂停或恢复（agent 运行时要带用户原话）
-agent-kit uninstall                   卸载插件和定时任务、恢复 Claude Code 的记忆设置；数据保留
+agent-kit uninstall                   卸载装过的那几家和定时任务，恢复 settings.json；数据保留
 ```
 
 ## 开发

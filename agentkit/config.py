@@ -14,8 +14,14 @@ DEFAULT_POLICY = store.REPO / 'policy' / 'default.json'
 PACKS = store.REPO / 'policy' / 'packs'
 
 
+PREVIEW = {}  # init --plan --profile DIR: read DIR's policy.json and config.json without copying them in
+
+
 def config():
-    return store.read_json(store.path('config.json'), {})
+    cfg = store.read_json(store.path('config.json'), {})
+    if PREVIEW.get('dir'):
+        cfg.update(store.read_json(Path(PREVIEW['dir']) / 'config.json', {}))
+    return cfg
 
 
 def set_config(**values):
@@ -48,7 +54,7 @@ _cache = {}
 
 def policy():
     """Default policy, then each enabled pack, then the user's policy.json; later wins, rule lists add up."""
-    user_file = store.path('policy.json')
+    user_file = Path(PREVIEW['dir']) / 'policy.json' if PREVIEW.get('dir') else store.path('policy.json')
     key = (str(user_file), user_file.stat().st_mtime if user_file.exists() else 0)
     if _cache.get('key') == key:
         return _cache['value']

@@ -151,11 +151,15 @@ keep what matters, after the user picks), `/agent-kit:todo`, `/agent-kit:review`
 
 ## Setting agent-kit up for a user
 
-1. `agent-kit init --plan` prints what was found and the questions (JSON): at most two.
-2. Ask them with your question tool, recommended option first: let agent-kit look after norms and memory
-   (snapshot first; switches off Claude Code's own auto memory, restored on uninstall)? daily check time?
-3. `agent-kit init --yes [--manage|--no-manage] --daily 09:00`
-4. Tell the user what was installed; Codex needs one trust of the hooks (`/hooks`).
+1. `agent-kit init --plan` (with `--profile DIR` when the user keeps one) prints what it will do and the
+   questions (JSON): at most two, none when the profile answers them. It installs only the harness you run in.
+2. Show the user the plan in plain words (what is taken over, which hooks are replaced, how to-dos are split)
+   and ask the questions with your question tool, recommended option first: let agent-kit look after norms and
+   memory (snapshot first; switches off Claude Code's own auto memory, restored on uninstall)? daily check time?
+3. `agent-kit init --yes [--profile DIR] [--manage|--no-manage] [--daily 09:00]`. If an acceptance command
+   fails, the install undoes itself: report what failed.
+4. Tell the user what was installed; open Claude Code windows use it from their next action; Codex needs one
+   trust of the hooks (`/hooks`). Verify commands of imported to-dos wait for one approval by the user.
 5. `agent-kit doctor` shows each harness's hooks and timings, how each rule takes effect, what each recent
    session was given, and the size budgets.
 

@@ -62,6 +62,22 @@ def lines(cwd=None):
         from collections import Counter
         c = Counter(r['force'] for r in cov)
         out.append(t('doctor.norm-force', counts=', '.join(f'{k}={v}' for k, v in sorted(c.items()))))
+    reg = seats.registry()['seats']
+    if reg:
+        heard = {}
+        d = store.state('sessions')
+        for f in d.glob('*.json') if d.exists() else []:
+            st = store.read_json(f, {})
+            if st.get('seat') and st.get('harness') == 'claude':
+                heard[st['seat']] = max(heard.get(st['seat'], 0), st.get('touched', 0))
+        since = cfg.get('installed', '')
+        out.append('')
+        out.append(t('doctor.seats'))
+        for seat in sorted(reg):
+            at = heard.get(seat, 0)
+            stamp = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(at)) if at else ''
+            ok = bool(at) and stamp >= since
+            out.append(f"  {'OK' if ok else '..'} {seats.label(seat):28} {stamp or '-'}")
     out.append('')
     out.append(t('doctor.sessions'))
     for s in recent_sessions():

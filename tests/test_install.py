@@ -136,5 +136,139 @@ class Install(Home):
         self.assertFalse(Path(self.tmp / 'home' / '.local' / 'bin' / 'agent-kit').exists())
 
 
+    # ------------------------------------------------------------------ one-command install on a machine with its own setup
+
+    FAKE_CLAUDE = """#!/usr/bin/env python3
+import json, os, sys
+f = os.path.join(os.environ['HOME'], '.claude', 'settings.json')
+d = json.load(open(f)) if os.path.exists(f) else {}
+a = sys.argv[1:]
+if a[:3] == ['plugin', 'marketplace', 'add']:
+    d.setdefault('extraKnownMarketplaces', {})['agent-kit'] = {'source': {'source': 'directory', 'path': a[3]}}
+elif a[:2] == ['plugin', 'install']:
+    d.setdefault('enabledPlugins', {})[a[2]] = True
+elif a[:2] == ['plugin', 'uninstall']:
+    d.setdefault('enabledPlugins', {}).pop(a[2], None)
+json.dump(d, open(f, 'w'), indent=2)
+"""
+
+    def machine(self, acceptance=None):
+        """A machine with its own hooks, a shared memory folder holding a sectioned to-do file, and a profile."""
+        import os
+        h = Path(self.tmp / 'home')
+        (h / '.claude' / 'memory').mkdir(parents=True)
+        (h / '.claude' / 'CLAUDE.md').write_text('# Norms\n- Reply in Chinese.\n')
+        settings = h / '.claude' / 'settings.json'
+        settings.write_text(json.dumps({
+            'theme': 'dark', 'autoMemoryDirectory': '~/.claude/memory',
+            'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': '/usr/bin/python3 ~/hooks/old-guard.sh'},
+                                                                   {'type': 'command', 'command': '~/bin/lint-hook'}]}],
+                      'SessionStart': [{'hooks': [{'type': 'command', 'command': '/usr/bin/python3 ~/tools/notes-hook session'}]}]}},
+            indent=2) + '\n')
+        mem = h / '.claude' / 'memory'
+        (mem / 'deploy.md').write_text('---\nname: deploy\ndescription: Where releases go\nmetadata:\n  type: project\n---\n\nStaging first.\n')
+        (mem / 'todos.md').write_text('---\nname: todos\ndescription: to-dos\nmetadata:\n  type: project\n---\n\n'
+                                           '## builder\n- [ ] ship the parser\n  verify: test -f /tmp/parser\n  waiting: user\n\n'
+                                           '## ghost\n- [ ] an item of a window nobody registered\n  due: 2099-01-01\n')
+        (h / 'windows.json').write_text(json.dumps({'builder': {'duty': 'builds'}, 'boss': {'duty': 'governs'}}))
+        prof = self.tmp / 'profile'
+        (prof / 'rules').mkdir(parents=True)
+        (prof / 'rules' / 'mine.py').write_text('RULES = []\n')
+        (prof / 'policy.json').write_text(json.dumps({
+            'governance_seat': 'boss', 'seat_registry_import': str(h / 'windows.json'),
+            'adopt': {'hooks': ['old-guard.sh', 'notes-hook'], 'todos': ['~/.claude/memory/todos.md'],
+                      'acceptance': acceptance or []}}))
+        (prof / 'config.json').write_text(json.dumps({'language': 'en', 'init': {'manage': True, 'daily': 'none'}}))
+        bin_ = self.tmp / 'bin'
+        bin_.mkdir()
+        (bin_ / 'claude').write_text(self.FAKE_CLAUDE)
+        (bin_ / 'claude').chmod(0o755)
+        (bin_ / 'codex').write_text('#!/bin/sh\ntouch "$HOME/codex-called"\n')   # installed here, never set up by agent-kit
+        (bin_ / 'codex').chmod(0o755)
+        os.environ['PATH'] = f'{bin_}:{os.environ["PATH"]}'
+        return settings, prof
+
+    def test_installed_from_a_harness_only_that_one(self):
+        import os
+        from agentkit import install
+        os.environ['CLAUDECODE'] = '1'
+        self.assertEqual(install.default_harnesses(), ['claude'])
+        os.environ.pop('CLAUDECODE')
+        os.environ['CODEX_THREAD_ID'] = 't'
+        self.assertEqual(install.default_harnesses(), ['codex'])
+        os.environ.pop('CODEX_THREAD_ID')
+        self.assertEqual(install.default_harnesses(), install.detect())
+
+    def test_one_command_takes_over_and_uninstall_puts_every_byte_back(self):
+        import os
+        from agentkit import install, memory, seats, store, todo
+        settings, prof = self.machine()
+        before = settings.read_bytes()
+        os.environ['CLAUDECODE'] = '1'
+        code, out, _ = self.cli('init', '--plan', '--profile', str(prof))
+        self.assertEqual(code, 0, out)
+        plan = json.loads(out)
+        self.assertEqual(plan['harnesses'], ['claude'])
+        self.assertEqual(plan['questions'], [])                          # the profile answered both
+        self.assertEqual(len(plan['adopt']['replace_hooks']), 2)
+        self.assertEqual(plan['adopt']['todos'], {'name:builder': 1, 'name:boss': 1})
+        self.assertFalse(store.home().exists())                          # a preview writes nothing
+        self.assertEqual(settings.read_bytes(), before)
+        code, out, _ = self.cli('init', '--yes', '--profile', str(prof))
+        self.assertEqual(code, 0, out)
+        d = json.loads(settings.read_text())
+        commands = [h['command'] for es in d['hooks'].values() for e in es for h in e['hooks']]
+        self.assertFalse(any('old-guard.sh' in c or 'notes-hook' in c for c in commands))
+        self.assertIn('~/bin/lint-hook', commands)                       # the user's other hook stays
+        self.assertEqual(sorted(ev for ev, es in d['hooks'].items() if any(install.is_ours(h['command']) for e in es for h in e['hooks'])),
+                         ['PostToolUse', 'PreToolUse', 'SessionStart', 'Stop', 'UserPromptSubmit'])
+        self.assertEqual((d['theme'], d['autoMemoryEnabled']), ('dark', False))
+        self.assertTrue(d['enabledPlugins']['agent-kit@agent-kit'])
+        self.assertTrue(store.path('rules', 'mine.py').exists())          # the profile came in
+        self.assertEqual([x['title'] for x in todo.parse(todo.file_of('name:builder'))], ['ship the parser'])
+        self.assertEqual(todo.parse(todo.file_of('name:builder'))[0]['verify'], 'test -f /tmp/parser')
+        self.assertEqual([x['title'] for x in todo.parse(todo.file_of('name:boss'))], ['[ghost] an item of a window nobody registered'])
+        names = [p.stem for p in memory.notes(memory.global_dir())]
+        self.assertIn('deploy', names)
+        self.assertNotIn('todos', names)                            # a to-do file is not a memory note
+        code, out, _ = self.cli('uninstall')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(settings.read_bytes(), before)                  # exactly as before, plugins and all
+        self.assertFalse((Path(self.tmp / 'home') / 'codex-called').exists())  # a shell it never installed is not touched
+
+    def test_a_settings_file_changed_since_gets_only_agent_kits_part_undone(self):
+        import os
+        from agentkit import install
+        settings, prof = self.machine()
+        os.environ['CLAUDECODE'] = '1'
+        self.assertEqual(self.cli('init', '--yes', '--profile', str(prof))[0], 0)
+        d = json.loads(settings.read_text())
+        d['model'] = 'opus'
+        settings.write_text(json.dumps(d))
+        self.assertEqual(self.cli('uninstall')[0], 0)
+        d = json.loads(settings.read_text())
+        self.assertEqual(d['model'], 'opus')                             # the user's later change stays
+        commands = [h['command'] for es in d['hooks'].values() for e in es for h in e['hooks']]
+        self.assertFalse(any(install.is_ours(c) for c in commands))
+        self.assertIn('/usr/bin/python3 ~/hooks/old-guard.sh', commands)  # the replaced hooks are back
+        self.assertNotIn('enabledPlugins', d)
+        self.assertNotIn('extraKnownMarketplaces', d)
+        self.assertNotIn('autoMemoryEnabled', d)
+
+    def test_failed_acceptance_undoes_the_install(self):
+        import os
+        settings, prof = self.machine(acceptance=['exit 3'])
+        before = settings.read_bytes()
+        claude_md = Path(self.tmp / 'home' / '.claude' / 'CLAUDE.md')
+        norms_before = claude_md.read_text()
+        os.environ['CLAUDECODE'] = '1'
+        code, out, _ = self.cli('init', '--yes', '--profile', str(prof))
+        self.assertEqual(code, 1)
+        self.assertIn('Acceptance failed: exit 3', out)
+        self.assertIn('Undone automatically', out)
+        self.assertEqual(settings.read_bytes(), before)
+        self.assertEqual(claude_md.read_text(), norms_before)
+
+
 if __name__ == '__main__':
     unittest.main()

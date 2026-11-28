@@ -529,7 +529,7 @@ def dynamic_examples():
             ({'event': 'turn_stop', 'reply': 'Changes now reach a window the way you chose: each window compares for itself.'}, 'block'),
             ({'event': 'turn_stop', 'reply': '已推送：`git push origin main`，CI 在 https://github.com/x/y/actions 通过。'}, 'pass'),
             ({'event': 'turn_stop', 'reply': 'OK'}, 'pass'),
-            ({'event': 'turn_stop', 'reply': '已跑 strategy_contract source_check test_guard ci-status window_registry.py memory_tool.py live_checks.sh，全部通过。'}, 'pass')],
+            ({'event': 'turn_stop', 'reply': '已跑 contract_check source_check test_rules ci-status seat_registry.py notes_tool.py self_checks.sh，全部通过。'}, 'pass')],
         'AK-strict-readonly': [(write('/tmp/x.txt', tier=2, registered=False), 'block'),
                                (sh('env rm -rf /tmp/x', tier=2, registered=False), 'block'),
                                (sh('ls -la', tier=2, registered=False), 'pass'),

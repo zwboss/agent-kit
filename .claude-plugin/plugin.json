@@ -15,7 +15,6 @@
     "governance",
     "todo"
   ],
-  "hooks": "./plugins/claude/hooks.json",
   "skills": "./skills/",
   "commands": "./commands/"
 }

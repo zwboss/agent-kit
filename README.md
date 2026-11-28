@@ -3,7 +3,7 @@
 [中文](README.zh-CN.md)
 
 Make your coding agent **remember what you told it once, and not repeat a mistake twice**, in Claude Code,
-Codex and Antigravity, from one install.
+Codex and Antigravity, with one shared memory.
 
 - **It grows from one norm.** Whatever you ask once, and every mistake made once, becomes something you
   never have to mention again; what a program can check is left to the program, only judgment stays as
@@ -36,8 +36,10 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 ~/.agent-kit-src/bin/agent-kit init
 ```
 
-`init` finds which of Claude Code, Codex and Antigravity you have and installs the plugin into each. It asks
-two things:
+Or tell your agent "install agent-kit": the bundled skill shows you the plan (`init --plan`), asks the two
+questions with the harness's own question tool, and runs it. Run from inside a harness, `init` installs that
+harness only (each one installs its own shell; they share one data directory); from a terminal, every harness
+it finds, or the ones you name with `--harness`. It asks two things:
 
 1. **Let agent-kit look after norms and memory?** It snapshots what you have first (undo any time), takes it
    over, and switches off Claude Code's own auto memory. No keeps memory with the harnesses; rules, to-dos
@@ -46,21 +48,38 @@ two things:
 
 Then:
 
+- **Claude Code** gets its hooks in `~/.claude/settings.json`, which running sessions read again: every open
+  window uses agent-kit from its next action, no restart. The plugin carries the skill, the commands and the pane.
 - **Codex** asks you once to trust the plugin's hooks ("Hooks need review" → trust, or `/hooks`).
 - `agent-kit doctor` shows each harness's hooks and how long they take, every rule and how it takes effect,
   what each recent session was given, and how much of each size budget is used.
 
 `init --plan` and `init --dry-run` write nothing; outside a terminal `init` needs `--yes` with explicit answers, and
-it exits non-zero when a step failed. Taking over twice imports nothing twice; `agent-kit uninstall` puts the
-norm files it took over back as they were (with anything you added since). You can also ask your agent to set it up: the bundled
-skill runs `agent-kit init --plan`, asks you the questions with the harness's own question tool, and
-applies the answers.
+it exits non-zero when a step failed. Taking over twice imports nothing twice. `agent-kit uninstall` puts
+`~/.claude/settings.json` back byte for byte when nobody changed it since (otherwise it takes out only what
+agent-kit put in), and the norm files it took over as they were, with anything you added since.
+
+**A machine with its own setup** (its own hook scripts, a shared to-do file, scheduled checks) moves over in the
+same command: keep a profile directory with your `policy.json`, `config.json` and `rules/`, and run
+`agent-kit init --profile DIR`. The policy's `adopt` section names what agent-kit takes over:
+
+| `adopt` key | What happens at install | At uninstall |
+|---|---|---|
+| `hooks` | Claude hook commands containing these strings come out of settings.json in the same write that puts agent-kit's in: no window is ever without hooks, none runs both | they go back |
+| `todos` | a to-do file with one `## <window>` section per window is split into the windows' to-dos (an unknown section goes to governance); verify commands wait for one approval by the user | the windows' files stay in the data directory |
+| `jobs` | `launchd:<label>` or `systemd:<unit>` scheduled jobs the daily run replaces are stopped | started again |
+| `checks` | commands the daily run executes as self-checks; a failure lands in the governance inbox | – |
+| `acceptance` | commands run right after the install; if one fails, the install is undone at once | – |
+
+A profile's `config.json` can answer the two questions (`"init": {"manage": true, "daily": "07:50"}`), and
+`init --plan --profile DIR` shows everything above before anything is written. `agent-kit doctor` lists every
+registered window and whether a hook has come from it since the install.
 
 Per harness, without `init`:
 
 | Harness | Commands |
 |---|---|
-| Claude Code | `claude plugin marketplace add ~/.agent-kit-src && claude plugin install agent-kit@agent-kit` (and `agent-kit-pane@agent-kit` for the pane) |
+| Claude Code | `claude plugin marketplace add ~/.agent-kit-src && claude plugin install agent-kit@agent-kit` (and `agent-kit-pane@agent-kit` for the pane), then `agent-kit init --harness claude` for the hooks |
 | Codex | `codex plugin marketplace add ~/.agent-kit-src && codex plugin add agent-kit@agent-kit`, then trust the hooks once |
 | Antigravity | link the repository as a plugin: `ln -s ~/.agent-kit-src ~/.gemini/config/plugins/agent-kit` |
 
@@ -155,7 +174,7 @@ agent-kit todo [list|check|approve]   to-dos; approve lets a verify command run 
 agent-kit rules [list|test]           rules with hits, and their self-test
 agent-kit daily                       what the scheduled job runs
 agent-kit off / on                    pause or resume for this project (the user's words are required when an agent runs it)
-agent-kit uninstall                   remove the plugin and the schedule, restore Claude Code's memory setting; your data stays
+agent-kit uninstall                   remove the shells it installed and the schedule, put settings.json back; your data stays
 ```
 
 ## Development

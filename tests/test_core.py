@@ -874,14 +874,14 @@ class Core(Home):
         (legacy / 'windows.json').write_text(json.dumps({'ops-seat': {'duty': 'ops', 'research': False},
                                                           'lab': {'duty': 'research', 'research': True}}))
         self.policy(features={'memory': False, 'todo': False, 'norms': False, 'session_context': False},
-                    todo_files_extra=[str(legacy / 'memory' / 'open-queue.md')], durable_paths_extra=[str(legacy / 'memory') + '/'],
+                    todo_files_extra=[str(legacy / 'memory' / 'queue.md')], durable_paths_extra=[str(legacy / 'memory') + '/'],
                     seat_registry_import=str(legacy / 'windows.json'), strict=True, strict_scope='named', governance_seat='gov')
         from agentkit import seats
         self.assertEqual(seats.tags('name:lab'), ['research'])
         out, _, _ = self.start()
         self.assertNotIn('one fact per file', out.lower())
         self.prompt('when is the gate ready')
-        self.run_hook('claude', self.claude('PostToolUse', tool_name='Edit', tool_input={'file_path': str(legacy / 'memory' / 'open-queue.md')}))
+        self.run_hook('claude', self.claude('PostToolUse', tool_name='Edit', tool_input={'file_path': str(legacy / 'memory' / 'queue.md')}))
         _, _, code = self.stop("After the build finishes, I'll check the logs.")
         self.assertEqual(code, 0)
         self.prompt('from now on always ask me first')

@@ -36,9 +36,9 @@ agent-kit/                      仓库根目录同时是三家的插件根
     memory.py todo.py norms.py  记忆、待办、规范
     seats.py govern.py transcripts.py  工位和档位、治理收件箱、错误记录、用户原话校验、新规则确认、窗口消息、读窗口的对话、每周简报
     activity.py                 每个窗口的后台动态
-    daily.py install.py doctor.py cli.py i18n.py
+    daily.py install.py adopt.py doctor.py cli.py i18n.py
   plugins/claude-pane/          Claude Code 的面板插件（/agent-kit-pane）：对话旁显示本窗口的后台动态
-  .claude-plugin/               Claude Code：plugin.json（hooks 指向 plugins/claude/hooks.json）、marketplace.json（agent-kit 和 agent-kit-pane）
+  .claude-plugin/               Claude Code：plugin.json（技能和命令；钩子由 init 写进 ~/.claude/settings.json）、marketplace.json（agent-kit 和 agent-kit-pane）
   .codex-plugin/plugin.json     Codex（hooks 指向 plugins/codex/hooks.json）；.agents/plugins/marketplace.json 是 Codex 的市场文件
   .antigravity-plugin/plugin.json + 根目录 hooks.json   Antigravity（它只认插件根目录的 hooks.json）
   skills/agent-kit/SKILL.md     三家共用的技能
@@ -223,7 +223,18 @@ agent-kit/                      仓库根目录同时是三家的插件根
 1. 让 agent-kit 管规范和记忆吗？是：先打快照再接管已有的规范和记忆（规范合成一份；Claude 各项目的记忆归到对应的窗口，共享的记忆目录归到全局，找不到项目的留在快照里等治理窗口认领），并关掉 Claude Code 自带的自动记忆。否：记忆留给各家，agent-kit 只管规则、待办和规范。
 2. 每日核对什么时候跑（macOS launchd、Linux systemd 用户计时器，否则 crontab），或者不装。时间先校验，装不上会如实说。
 
-装在哪几家按本机检测到的全装；语言跟随系统区域设置。`agent-kit init --plan` 以 JSON 输出这两个问题，`--plan` 和 `--dry-run` 什么都不写；不在终端里运行时必须带 `--yes` 和明确的答案，有一步失败就返回非零，Claude 的壳装上之后才关它自带的记忆。安装器只替换自己留下的命令行链接，别人的同名程序不动；接管时只清空会写回的那几家的规范文件，记下每个文件第一次接管前的原文，卸载时恢复（之后另加的段外文字保留）；按内容指纹记已导入的记忆，重复接管不重复导入；Claude 的设置文件读不出来时不覆盖它；只提交自己写出的文件。
+在哪一家里运行 init 就只装那一家（各家各装自己的那部分，共用 `~/.agent-kit`）；在终端里运行时装检测到的每一家，或者用 `--harness` 指定。语言跟随系统区域设置。`agent-kit init --plan` 以 JSON 输出这两个问题，`--plan` 和 `--dry-run` 什么都不写；不在终端里运行时必须带 `--yes` 和明确的答案，有一步失败就返回非零，Claude 的壳装上之后才关它自带的记忆。安装器只替换自己留下的命令行链接，别人的同名程序不动；接管时只清空会写回的那几家的规范文件，记下每个文件第一次接管前的原文，卸载时恢复（之后另加的段外文字保留）；按内容指纹记已导入的记忆，重复接管不重复导入；Claude 的设置文件读不出来时不覆盖它；只提交自己写出的文件。
+
+### 装上就生效，退回不留痕
+
+- Claude Code 的钩子写进 `~/.claude/settings.json`，不放在插件里：实测运行中的会话会重新读这个文件（加和删都即时生效），插件的钩子却要新会话才加载。所以已经开着的窗口下一次动作就用上 agent-kit，不用重启。插件只带技能、命令和面板。
+- 要替换的旧钩子（策略 `adopt.hooks`）和 agent-kit 的钩子在同一次写入里换掉，文件整份写好再改名替换：任何时刻每个窗口都有钩子，也不会两套同时跑，文件也不会出现半截的坏 JSON。
+- 第一次改之前的原始字节存在 `state/claude-settings.before`。卸载时，文件安装后没被别人改过就原样写回；改过就只撤掉 agent-kit 加的部分（它的钩子、插件和市场条目，以及因此新建的空键），放回换下的旧钩子，恢复记忆设置。
+- 卸载只卸当初装过的那几家，没装过的命令行不去调用。
+
+### 机器上已有的一套：配置目录和 adopt
+
+`init --profile 目录` 先把目录里的 `policy.json`、`config.json`、`rules/` 拷进数据目录（git 留着原来的）；`--plan --profile` 只读这个目录来预览，不拷。`config.json` 的 `"init"` 可以预先回答两个问题。策略的 `adopt`（`adopt.py`）列出要接管的东西：要换下的钩子、按 `## <窗口>` 拆的待办文件（记忆导入时跳过它；核对命令照常等用户批准一次）、由每日任务接替而要停掉的定时任务（`launchd:` / `systemd:`，卸载时恢复）、每日运行的自检命令（失败进收件箱）、装完立刻运行的验收命令（任何一条失败就立刻整个卸载退回）。`agent-kit doctor` 列出每个登记的窗口安装后有没有来过钩子，没来过的等它下一次动作，或者重启它。
 
 ## 验证
 

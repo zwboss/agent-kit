@@ -1,0 +1,191 @@
+"""Taking over what a machine already runs, in the same `agent-kit init`. The policy's "adopt" section names it
+(usually from a profile: `init --profile DIR` copies DIR's policy.json, config.json and rules/ in first):
+
+  "adopt": {
+    "hooks":      ["hooks/old-guard.sh"],                    Claude hook commands agent-kit replaces (substring)
+    "todos":      ["~/notes/todos.md"],             to-do files with a '## <window>' section per window
+    "jobs":       ["launchd:com.example.verify",         scheduled jobs the daily run replaces
+                   "systemd:example-verify.timer"],
+    "checks":     ["bash ~/bin/live-checks.sh"],         self-checks the daily run executes
+    "acceptance": ["python3 ~/profile/test_parity.py"]   must pass right after install, or it is undone
+  }
+
+`init --plan` shows all of it before anything is written; `uninstall` puts it back.
+"""
+import os
+import platform
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+from . import config, store
+from .i18n import t
+
+
+def spec():
+    return config.policy().get('adopt') or {}
+
+
+def todo_files():
+    return [config.expand(f) for f in spec().get('todos') or []]
+
+
+# ------------------------------------------------------------------ to-dos
+
+SECTION = re.compile(r'^##\s+(.+?)\s*$')
+
+
+def sections(path):
+    """{section title: [item block]} of a to-do file; an item block is its '- [ ]' line and the indented lines
+    under it, verbatim."""
+    out, section, block = {}, None, None
+    for line in Path(path).read_text(errors='replace').splitlines():
+        m = SECTION.match(line)
+        if m:
+            section, block = m.group(1), None
+            continue
+        if line.startswith('- [ ] ') and section is not None:
+            block = [line]
+            out.setdefault(section, []).append(block)
+        elif block is not None and line.startswith((' ', '\t')) and line.strip():
+            block.append(line)
+        else:
+            block = None
+    return out
+
+
+def seat_for(section):
+    """The registered window a section belongs to; an unknown one goes to governance."""
+    from . import seats
+    reg = seats.registry()
+    seat = f'name:{section}'
+    if seat in reg['seats']:
+        return seat, ''
+    return (reg.get('governance') or seats.governance() or ''), section
+
+
+def todo_plan():
+    """[(seat, block)] for every adopted to-do file."""
+    out = []
+    for f in todo_files():
+        if not f.exists():
+            continue
+        for section, blocks in sections(f).items():
+            seat, note = seat_for(section)
+            for b in blocks:
+                if note:
+                    b = [b[0].replace('- [ ] ', f'- [ ] [{note}] ', 1)] + b[1:]
+                out.append((seat, b))
+    return out
+
+
+def split_todos():
+    """Write each adopted item into its window's to-do file, once (an item already there by title is skipped).
+    Verify commands are not approved here: the daily check lists them for the user to approve once."""
+    from . import todo
+    written = {}
+    for seat, block in todo_plan():
+        if not seat:
+            continue
+        f = todo.file_of(seat)
+        have = {it['title'] for it in todo.parse(f)}
+        title = block[0][len('- [ ] '):].strip()
+        if title in have:
+            continue
+        old = f.read_text() if f.exists() else ''
+        store.write_text(f, old.rstrip('\n') + ('\n' if old.strip() else '') + '\n'.join(block) + '\n')
+        written[seat] = written.get(seat, 0) + 1
+    return written
+
+
+# ------------------------------------------------------------------ scheduled jobs
+
+def _uid():
+    return str(os.getuid())
+
+
+def job_file(job):
+    kind, _, name = job.partition(':')
+    if kind == 'launchd':
+        return Path.home() / 'Library' / 'LaunchAgents' / f'{name}.plist'
+    return None
+
+
+def stop_jobs(dry=False):
+    """Stop the jobs the daily run replaces; uninstall starts them again. A launchd plist is set aside so it does
+    not load at the next login."""
+    out, stopped = [], list(config.config().get('jobs_stopped') or [])
+    for job in spec().get('jobs') or []:
+        kind, _, name = job.partition(':')
+        if job in stopped:
+            continue
+        if dry:
+            out.append(t('adopt.job-would-stop', job=job))
+            continue
+        if kind == 'launchd' and platform.system() == 'Darwin':
+            plist = job_file(job)
+            subprocess.run(['launchctl', 'bootout', f'gui/{_uid()}/{name}'], capture_output=True)
+            if plist.exists():
+                plist.rename(plist.with_name(plist.name + '.agent-kit-off'))
+        elif kind == 'systemd' and shutil.which('systemctl'):
+            subprocess.run(['systemctl', '--user', 'disable', '--now', name], capture_output=True)
+        else:
+            out.append('!! ' + t('adopt.job-unknown', job=job))
+            continue
+        stopped.append(job)
+        out.append(t('adopt.job-stopped', job=job))
+    if not dry:
+        config.set_config(jobs_stopped=stopped)
+    return out
+
+
+def restore_jobs():
+    out = []
+    for job in config.config().get('jobs_stopped') or []:
+        kind, _, name = job.partition(':')
+        if kind == 'launchd':
+            plist = job_file(job)
+            off = plist.with_name(plist.name + '.agent-kit-off')
+            if off.exists() and not plist.exists():
+                off.rename(plist)
+            subprocess.run(['launchctl', 'bootstrap', f'gui/{_uid()}', str(plist)], capture_output=True)
+        elif kind == 'systemd':
+            subprocess.run(['systemctl', '--user', 'enable', '--now', name], capture_output=True)
+        out.append(t('adopt.job-restored', job=job))
+    config.set_config(jobs_stopped=[])
+    return out
+
+
+# ------------------------------------------------------------------ checks and acceptance
+
+def run(cmd, timeout=900):
+    try:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                           cwd=str(Path.home()))
+        return p.returncode, (p.stdout + p.stderr).strip()[-600:]
+    except subprocess.TimeoutExpired:
+        return -1, '(timeout)'
+
+
+def checks():
+    """[(command, exit code, output tail)] of the adopted self-checks (the daily run)."""
+    return [(c, *run(c)) for c in spec().get('checks') or []]
+
+
+def acceptance():
+    return [(c, *run(c)) for c in spec().get('acceptance') or []]
+
+
+# ------------------------------------------------------------------ preview
+
+def preview(settings):
+    """What adoption will do, for `init --plan`."""
+    from collections import Counter
+    pats = spec().get('hooks') or []
+    hooks = [f"{ev}: {h.get('command', '')}" for ev, entries in (settings.get('hooks') or {}).items()
+             for e in entries for h in e.get('hooks', []) if any(p in h.get('command', '') for p in pats)]
+    per = Counter(seat for seat, _ in todo_plan())
+    return {'replace_hooks': hooks, 'todos': {k or '-': v for k, v in per.items()},
+            'stop_jobs': spec().get('jobs') or [], 'daily_checks': spec().get('checks') or [],
+            'acceptance': spec().get('acceptance') or []}
