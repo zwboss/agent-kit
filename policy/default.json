@@ -21,7 +21,8 @@
   "norm_line": 340,
   "errors_days": 90,
   "todo_stale_days": 7,
-  "reinject_turns": 30
+  "reinject_turns": 30,
+  "language_reminder_every": 15
  },
  "norms_clean_check": true,
  "test_tools": "pytest|unittest|jest|vitest|mocha|go test|cargo test|ctest|npm (?:run )?test|pnpm test|yarn test|make test",

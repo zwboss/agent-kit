@@ -41,6 +41,25 @@ def last_assistant_text(transcript):
     return text
 
 
+def turn_texts(transcript):
+    """The assistant's texts since the user's last message (what the user read during this turn)."""
+    out = []
+    for line in tail_lines(transcript):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        msg = d.get('message') or {}
+        if d.get('type') == 'user' and (isinstance(msg.get('content'), str) or any(
+                isinstance(x, dict) and x.get('type') == 'text' for x in msg.get('content') or [])):
+            out = []
+        elif d.get('type') == 'assistant':
+            t = text_of(msg.get('content'))
+            if t.strip():
+                out.append(t)
+    return out
+
+
 def parse(data):
     ev = EVENTS.get(data.get('hook_event_name', ''))
     e = {'harness': 'claude', 'event': ev, 'session': data.get('session_id', ''),
@@ -55,6 +74,7 @@ def parse(data):
             e['tool']['response'] = data.get('tool_response')
     elif ev == 'turn_stop':
         e['reply'] = data.get('last_assistant_message') or last_assistant_text(e['transcript'])
+        e['turn_texts'] = turn_texts(e['transcript'])
         e['stop_active'] = bool(data.get('stop_hook_active'))
     return e
 

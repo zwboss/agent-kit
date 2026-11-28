@@ -319,6 +319,9 @@ M = {
     'view.duty': ('本窗口的职责改为：{duty}。', "This window's duty is now: {duty}."),
     'activity.kind-changed': ('窗口收到的变化', 'changes shown to the window'),
     'activity.kind-norms': ('规范更新', 'norm updates'),
+    'rule.reply-language-turn': ('本轮有 {n} 段写给用户的说明是英文（例如「{sample}」）。之后的说明都用中文；现在先用中文把本轮做了什么、结果如何重述一遍。',
+                                 '{n} notes to the user this turn were not in the user\'s language (e.g. "{sample}"). Write the rest in it, and restate this turn\'s work and result in it now.'),
+    'reply.reminder': ('提醒：写给用户的每一段文字（包括进度说明）都用中文，代码、命令、路径保持原样。', 'Reminder: every text for the user, progress notes included, is in the user\'s language; code, commands and paths stay as they are.'),
 }
 
 

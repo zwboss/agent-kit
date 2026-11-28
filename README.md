@@ -80,7 +80,7 @@ block or pass, and the message as the body. A rule names the norm it enforces (`
 so `agent-kit norms list` shows each norm's real strength without ids cluttering the norms. Built-in rules
 hold for anyone (never skip commit hooks, never force-push, never print private keys, never hide a test's
 exit code behind a pipe, never edit a running shell script in place, agent-kit's own state changes only
-through its commands, promises become to-dos, standing instructions get written down); complex checks are
+through its commands, promises become to-dos, standing instructions get written down, and in a Chinese setting every note the user reads in a turn is Chinese, not only the final reply); complex checks are
 Python scripts in `~/.agent-kit/rules/`; the daily run self-tests every example. Every command check goes
 through one shell parser (pipes, `&&`, `bash -c`, `ssh host '…'`, `env`/`sudo`/`timeout` wrappers, heredocs).
 One broken rule never switches off the others. With `"confirm_new_rules": true` a new or changed rule runs

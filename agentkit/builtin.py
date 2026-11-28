@@ -375,12 +375,23 @@ def cjk_share(text):
     return len(re.findall(r'[一-鿿]', text)), len(re.findall(r'[A-Za-z]', text))
 
 
+def english(text):
+    """Mostly English once code, commands and paths are taken out (a short "OK" is not)."""
+    cjk, latin = cjk_share(text)
+    return latin > 40 and cjk * 4 < latin
+
+
 def reply_language(e, ctx):
+    """In a Chinese setting, everything the user reads is Chinese: the final reply and the notes written while
+    the agent worked (a final reply in Chinese does not make up for an hour of English progress notes)."""
     if config.language() != 'zh':
         return None
-    cjk, latin = cjk_share(e.get('reply', ''))
-    if latin > 300 and cjk < latin / 6:
+    if english(e.get('reply', '')):
         return t('rule.reply-language')
+    others = [x for x in e.get('turn_texts') or [] if x.strip() != e.get('reply', '').strip() and english(x)]
+    if others:
+        sample = clean_reply(others[0]).strip().splitlines()[0][:60]
+        return t('rule.reply-language-turn', n=len(others), sample=sample)
 
 
 def push_ci(e, ctx):
@@ -451,7 +462,8 @@ RULES = [
                   ({'event': 'turn_stop', 'reply': 'ok', 'state': {'prompt': 'why does this always fail'}}, 'pass'),
                   ({'event': 'turn_stop', 'reply': 'ok', 'state': {'prompt': '以后都要跑测试', 'touched_durable': True}}, 'pass')]),
     Rule('AK-reply-language', ['turn_stop'], reply_language, fields=F(
-        reversible='yes', evidence='replies drift to English after long tool output', detect='share of CJK letters in the reply'),
+        reversible='yes, but the user already read it', evidence='replies and progress notes drifted to English during long autonomous work',
+        detect='share of CJK letters in every text of the turn, code and paths left out'),
         examples=[]),
     Rule('AK-push-ci', ['turn_stop'], push_ci, action='off', fields=F(
         reversible='yes', evidence='pushes reported as done while CI was red', detect='a push this turn and no CI check after it'),
@@ -475,6 +487,12 @@ def dynamic_examples():
                                 (sh(f'agent-kit propose "x" && cat {gov}', governance=False, tier=1), 'pass'),
                                 (sh(f'agent-kit status; cp /tmp/p.json {gov}', governance=False, tier=1), 'block'),
                                 (write('/tmp/notes.txt', governance=False, tier=1), 'pass')],
+        'AK-reply-language': [] if config.language() != 'zh' else [
+            ({'event': 'turn_stop', 'reply': 'Changes now reach a window the way you chose: each window compares for itself.'}, 'block'),
+            ({'event': 'turn_stop', 'reply': '已修好，测试全过。',
+              'turn_texts': ['Updating the tests: a session is not told about what it wrote itself.', '已修好，测试全过。']}, 'block'),
+            ({'event': 'turn_stop', 'reply': '已推送：`git push origin main`，CI 在 https://github.com/x/y/actions 通过。'}, 'pass'),
+            ({'event': 'turn_stop', 'reply': 'OK'}, 'pass')],
         'AK-strict-readonly': [(write('/tmp/x.txt', tier=2, registered=False), 'block'),
                                (sh('env rm -rf /tmp/x', tier=2, registered=False), 'block'),
                                (sh('ls -la', tier=2, registered=False), 'pass'),
