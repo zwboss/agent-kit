@@ -19,7 +19,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from . import config, store
+from . import config, memory, store
 from .i18n import t
 
 
@@ -89,36 +89,50 @@ def undone(plan):
     return out
 
 
-def split_todos():
-    """Write each adopted item into its window's to-do file, once: an item taken over before is never taken
-    again (done and deleted since, it stays done), nor one already there by title. Verify commands are not
-    approved here: the daily check lists them for the user to approve once. Returns ({seat: count written},
-    {seat: [titles written without a done-when]})."""
+def key_of(block):
     import hashlib
-    from . import todo
-    written, missing = {}, {}
+    return hashlib.sha1(block[0][len('- [ ] '):].strip().encode()).hexdigest()[:16]
+
+
+def taken_before():
+    """Keys of the items an earlier install took over. An install from before this record existed took every item
+    then in the files."""
     cfg = config.config()
     taken = set(cfg.get('todos_adopted') or [])
     if cfg.get('installed') and 'todos_adopted' not in cfg:
-        # installed before this record existed: that install took every item then in the files
-        taken |= {hashlib.sha1(b[0][len('- [ ] '):].strip().encode()).hexdigest()[:16] for _, b in todo_plan()}
+        taken |= {key_of(b) for _, b in todo_plan()}
+    return taken
+
+
+def to_adopt():
+    """[(seat, block)] this install would write: never an item taken over before (done and deleted since, it
+    stays done), nor one already in its window's file by title."""
+    from . import todo
+    taken, out = taken_before(), []
     for seat, block in todo_plan():
-        if not seat:
+        if not seat or key_of(block) in taken:
             continue
+        f = store.path('seats', memory.seat_key(seat), 'todo.md')  # read without creating the window's folder
+        if block[0][len('- [ ] '):].strip() in {it['title'] for it in todo.parse(f)}:
+            continue
+        out.append((seat, block))
+    return out
+
+
+def split_todos():
+    """Write each item to adopt into its window's to-do file. Verify commands are not approved here: the daily
+    check lists them for the user to approve once. Returns ({seat: count written}, {seat: [titles written
+    without a done-when]})."""
+    from . import todo
+    written = {}
+    todo_ = to_adopt()
+    for seat, block in todo_:
         f = todo.file_of(seat)
-        have = {it['title'] for it in todo.parse(f)}
-        title = block[0][len('- [ ] '):].strip()
-        key = hashlib.sha1(title.encode()).hexdigest()[:16]
-        if title in have or key in taken:
-            taken.add(key)
-            continue
-        taken.add(key)
         old = f.read_text() if f.exists() else ''
         store.write_text(f, old.rstrip('\n') + ('\n' if old.strip() else '') + '\n'.join(block) + '\n')
         written[seat] = written.get(seat, 0) + 1
-        missing.update({k: missing.get(k, []) + v for k, v in undone([(seat, block)]).items()})
-    config.set_config(todos_adopted=sorted(taken))
-    return written, missing
+    config.set_config(todos_adopted=sorted(taken_before() | {key_of(b) for _, b in todo_plan()}))
+    return written, undone(todo_)
 
 
 # ------------------------------------------------------------------ scheduled jobs
@@ -207,9 +221,10 @@ def preview(settings):
     pats = spec().get('hooks') or []
     hooks = [f"{ev}: {h.get('command', '')}" for ev, entries in (settings.get('hooks') or {}).items()
              for e in entries for h in e.get('hooks', []) if any(p in h.get('command', '') for p in pats)]
-    plan = todo_plan()
+    plan = to_adopt()
     per = Counter(seat for seat, _ in plan)
+    stopped = config.config().get('jobs_stopped') or []
     return {'replace_hooks': hooks, 'todos': {k or '-': v for k, v in per.items()},
             'todos_without_done_when': undone(plan),
-            'stop_jobs': spec().get('jobs') or [], 'daily_checks': spec().get('checks') or [],
+            'stop_jobs': [j for j in spec().get('jobs') or [] if j not in stopped], 'daily_checks': spec().get('checks') or [],
             'acceptance': spec().get('acceptance') or []}

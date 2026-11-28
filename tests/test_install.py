@@ -289,6 +289,7 @@ json.dump(d, open(f, 'w'), indent=2)
         f.write_text('')                                                # done and deleted
         plan = json.loads(self.cli('init', '--plan', '--profile', str(prof))[1])
         self.assertTrue(plan['data_dir_exists']['installed'])
+        self.assertEqual(plan['adopt']['todos'], {})                     # a second install shows only what it would do
         code, out, _ = self.cli('init', '--yes', '--profile', str(prof))
         self.assertEqual(code, 0, out)
         self.assertIn('exists already', out)
