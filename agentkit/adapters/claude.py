@@ -53,7 +53,7 @@ def turn_texts(transcript):
         if d.get('type') == 'user' and (isinstance(msg.get('content'), str) or any(
                 isinstance(x, dict) and x.get('type') == 'text' for x in msg.get('content') or [])):
             out = []
-        elif d.get('type') == 'assistant':
+        elif d.get('type') == 'assistant' and not d.get('isApiErrorMessage') and msg.get('model') != '<synthetic>':
             t = text_of(msg.get('content'))
             if t.strip():
                 out.append(t)

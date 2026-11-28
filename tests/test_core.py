@@ -477,14 +477,23 @@ class Core(Home):
                 {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Updating the tests: a session is not told about what it wrote itself.'}]}},
                 {'type': 'user', 'message': {'role': 'user', 'content': [{'type': 'tool_result', 'content': 'ok'}]}},
                 {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '已修好，测试全过。'}]}}]
+        rows.insert(3, {'type': 'assistant', 'isApiErrorMessage': True, 'message': {'model': '<synthetic>', 'content': [
+            {'type': 'text', 'text': 'API Error: 529 Overloaded. The server is temporarily overloaded, please retry later.'}]}})
         tr.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\n')
         self.prompt('修一下')
         _, err, code = self.run_hook('claude', self.claude('Stop', transcript_path=str(tr), last_assistant_message='已修好，测试全过。'))
         self.assertEqual(code, 2)
         self.assertIn('Updating the tests', err)
+        _, _, code = self.run_hook('claude', self.claude('Stop', transcript_path=str(tr), last_assistant_message='本轮把测试改好了，全部通过。',
+                                                         stop_hook_active=True))
+        self.assertEqual(code, 0)  # sent back once: the Chinese rewrite passes, the earlier note cannot be changed
         self.prompt('再来')
         _, err, code = self.stop('Changes now reach a window the way you chose: each window compares for itself.')
         self.assertEqual(code, 2)
+        _, err, code = self.stop('Rewritten, but still English: each window compares for itself before a message.', active=True)
+        self.assertEqual(code, 2)  # a rewrite still in English goes back once more
+        _, err, code = self.stop('Still English after two tries, the check lets it end now.', active=True)
+        self.assertEqual(code, 0)  # never a loop
         self.prompt('再来一次')
         _, _, code = self.stop('已推送：`git push origin main`，CI 通过。')
         self.assertEqual(code, 0)

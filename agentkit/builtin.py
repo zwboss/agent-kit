@@ -372,6 +372,7 @@ def rule_landed(e, ctx):
 def cjk_share(text):
     text = clean_reply(text)
     text = re.sub(r'https?://\S+|[\w./~-]*/[\w./~-]+', ' ', text)
+    text = re.sub(r'\w+(?:[-_.]\w+)+', ' ', text)  # identifiers: snake_case, kebab-case, file.ext
     return len(re.findall(r'[一-鿿]', text)), len(re.findall(r'[A-Za-z]', text))
 
 
@@ -388,6 +389,8 @@ def reply_language(e, ctx):
         return None
     if english(e.get('reply', '')):
         return t('rule.reply-language')
+    if 'AK-reply-language' in ((ctx.get('state') or {}).get('stop_blocked') or []):
+        return None  # sent back once already: only the rewritten reply counts, earlier notes cannot be changed
     others = [x for x in e.get('turn_texts') or [] if x.strip() != e.get('reply', '').strip() and english(x)]
     if others:
         sample = clean_reply(others[0]).strip().splitlines()[0][:60]
@@ -492,7 +495,8 @@ def dynamic_examples():
             ({'event': 'turn_stop', 'reply': '已修好，测试全过。',
               'turn_texts': ['Updating the tests: a session is not told about what it wrote itself.', '已修好，测试全过。']}, 'block'),
             ({'event': 'turn_stop', 'reply': '已推送：`git push origin main`，CI 在 https://github.com/x/y/actions 通过。'}, 'pass'),
-            ({'event': 'turn_stop', 'reply': 'OK'}, 'pass')],
+            ({'event': 'turn_stop', 'reply': 'OK'}, 'pass'),
+            ({'event': 'turn_stop', 'reply': '已跑 strategy_contract source_check test_guard ci-status window_registry.py memory_tool.py live_checks.sh，全部通过。'}, 'pass')],
         'AK-strict-readonly': [(write('/tmp/x.txt', tier=2, registered=False), 'block'),
                                (sh('env rm -rf /tmp/x', tier=2, registered=False), 'block'),
                                (sh('ls -la', tier=2, registered=False), 'pass'),

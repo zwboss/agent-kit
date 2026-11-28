@@ -284,7 +284,8 @@ def on_session_start(e, s, ctx):
     if compact:
         s['compacted_at'] = time.time()
     text = give_base(e, s, ctx, full=not compact)
-    extra = [t('session.after-compact', seat=who(ctx))] if compact else daily_lines(ctx, s)
+    extra = [t('session.after-compact', seat=who(ctx))] + ([t('reply.reminder')] if config.language() == 'zh' else []) \
+        if compact else daily_lines(ctx, s)
     return {'inject': [x for x in [text] + extra if x]}
 
 
@@ -523,7 +524,8 @@ def on_turn_stop(e, s, ctx):
     blocks, reminders, trials = rules.run(e, ctx)
     out = []
     for rule, msg in blocks:
-        if rule in s['stop_blocked']:  # each stop rule sends the agent back at most once per turn
+        again = rule == 'AK-reply-language' and s['stop_blocked'].count(rule) == 1  # a rewrite still not in the user's language
+        if rule in s['stop_blocked'] and not again:  # each stop rule sends the agent back at most once per turn
             continue
         s['stop_blocked'].append(rule)
         if ctx['tier'] == 0 and rule in builtin.SOFT_AT_TIER0:  # no governance yet: remind, do not send back
