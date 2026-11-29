@@ -29,6 +29,12 @@ class Cmd:
         self.bodies = list(bodies)  # its here-documents
         self.remote = ''  # the host, for a command an ssh line runs there
 
+    def code_text_without_bodies(self):
+        text = self.raw
+        for b in self.bodies:
+            text = text.replace(b, ' ')
+        return text
+
     @property
     def code_text(self):
         """The text a command may act on: its words, and its here-documents unless it only copies them."""
@@ -539,7 +545,8 @@ def mentioned_paths(c, cwd=''):
     program itself), made absolute against `cwd`. Heredoc text counts too: a script fed to python or a shell may
     write anything it names."""
     found = []
-    raw = re.sub(r'\w+://\S+', ' ', c.raw.replace(c.argv[0], ' ', 1) if c.argv else c.raw)  # not the program, not a URL
+    text = c.raw if runs_input(c) else c.code_text_without_bodies()
+    raw = re.sub(r'\w+://\S+', ' ', text.replace(c.argv[0], ' ', 1) if c.argv else text)  # not the program, not a URL
     raw = re.sub(r'\$\([^)]*\)|`[^`]*`|[<>]\([^)]*\)', ' ', raw)  # a substitution is checked as a command of its own
     raw = re.sub(r'\S*\$\{?\w\S*', ' ', os.path.expandvars(raw))  # a word with a variable nothing resolves names no path
     # a quoted argument with spaces is text (a command for watch, a message): the paths in it come from the scan below
@@ -724,6 +731,21 @@ PY_PATH = re.compile(r'Path\(\s*' + LIT + r'\s*\)' + PATH_WRITE)
 PY_VAR = re.compile(r'(\w+)\s*=\s*(?:Path\(\s*)?' + LIT)
 
 
+HOME_PATH = re.compile(r"""Path\.home\(\)((?:\s*/\s*[rbf]{0,2}['"][^'"\n]+['"])+)""")
+EXPANDED = re.compile(r"""os\.path\.expanduser\(\s*([rbf]{0,2}['"]~[^'"\n]*['"])\s*\)""")
+EXPANDED_PATH = re.compile(r"""(Path\(\s*[rbf]{0,2}['"]~[^'"\n]*['"]\s*\))\.expanduser\(\)""")
+
+
+def literal_paths(code):
+    """Code with the paths it builds from the home directory written as the literal they make:
+    Path.home() / 'a' / 'b' -> Path('~/a/b'), os.path.expanduser('~/x') -> '~/x'."""
+    def joined(m):
+        parts = re.findall(r"""['"]([^'"\n]+)['"]""", m.group(1))
+        return "Path('~/" + '/'.join(x.strip('/') for x in parts) + "')"
+    code = HOME_PATH.sub(joined, code)
+    return EXPANDED_PATH.sub(lambda m: m.group(1), EXPANDED.sub(lambda m: m.group(1), code))
+
+
 def python_targets(c, cwd):
     """Where writing python code writes: the paths its writing calls name, literally or through a variable set
     to a literal (an open for writing, a Path written to, to_csv, savefig, a removal, a copy's or move's
@@ -732,6 +754,7 @@ def python_targets(c, cwd):
     code = python_code(c)
     if code is None:
         return None
+    code = literal_paths(code)
     found = [m for rx in (PY_OPEN, PY_PATH, PY_FIRST, PY_SECOND) for m in rx.findall(code)]
     for var, value in PY_VAR.findall(code):
         if re.search(r'open\(\s*' + re.escape(var) + WMODE, code) or \
@@ -751,6 +774,7 @@ def python_writes_known(c):
     code = python_code(c)
     if code is None:
         return False
+    code = literal_paths(code)
     rest = code
     for rx in (PY_OPEN, PY_PATH, PY_FIRST, PY_SECOND):
         rest = re.sub(rx.pattern.replace(LIT, r"""[rbf]{0,2}['"][^'"\n]+['"]"""), ' ', rest)
@@ -760,6 +784,11 @@ def python_writes_known(c):
         rest = re.sub(r'open\(\s*' + re.escape(var) + WMODE, ' ', rest)
         rest = re.sub(r'(?:\b' + re.escape(var) + r'|Path\(\s*' + re.escape(var) + r'\s*\))' + PATH_WRITE, ' ', rest)
     return not PY_WRITES.search(rest)
+
+
+def runs_input(c):
+    """A program that runs what it is given on stdin (a shell, an interpreter): its here-document is code."""
+    return c.name in SHELLS or bool(INTERPRETERS.fullmatch(c.name)) or c.name in ('eval', 'xargs', 'sqlite3', 'psql', 'mysql')
 
 
 def inline_script(c):

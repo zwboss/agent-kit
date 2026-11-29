@@ -1300,6 +1300,7 @@ class Core(Home):
                 (f"python3 - <<'EOF'\nfrom pathlib import Path\nimport os\np = Path(os.path.expanduser('{state}/x'))\np.write_text('')\nEOF", 2),  # a target it cannot tell
                 (f"python3 - <<'EOF'\nimport json\njson.dump({{}}, open(make('{state}'), 'w'))\nEOF", 2),
                 (f'readlink -f $(which agent-kit); ls {state}', 0),                # a substitution earlier on the line
+                (f"python3 - <<'EOF'\nfrom pathlib import Path\np = Path.home() / '.agent-kit' / 'state' / 'x'\np.write_text('')\nEOF", 2),
                 (f"cat > notes.md <<'EOF'\nthe pages live in {state} and the policy in ~/.agent-kit/policy.json\nEOF", 0),
                 (f"bash <<'EOF'\nrm -rf {state}\nEOF", 2)):                    # a here-document a shell runs is code
             _, err, code = self.bash(cmd)
@@ -1379,7 +1380,14 @@ class Core(Home):
                 (f"cd {lab} && python3 -I - <<'EOF'\nout = '{self.project}/copy.md'\nwith open(out, 'w') as f: f.write('x')\nEOF", 2),
                 (f"cd {lab} && python3 - <<'EOF'\nfrom pathlib import Path\np = Path('{self.project}/n.md'); p.write_text('x')\nEOF", 2),
                 (f'export X={self.project}/y', 0),
-                (f'touch {lab}/ok.txt', 0)):
+                (f'touch {lab}/ok.txt', 0),
+                # a path built from the home directory is where it writes, not the directory it runs in
+                (f"cd {self.project} && python3 - <<'EOF'\nfrom pathlib import Path\np = Path.home() / 'n.md'\np.write_text('x')\nEOF", 2),
+                (f"cd {self.project} && python3 - <<'EOF'\nimport os\nopen(os.path.expanduser('~/n.md'), 'w').write('x')\nEOF", 2),
+                (f"cd {self.project} && python3 - <<'EOF'\nopen('{lab}/n.md', 'w').write('x')\nEOF", 0),
+                # a here-document a program reads as data names no path it writes; one a shell runs does
+                (f"cd {lab} && some-cli register --json - <<'EOF'\n{{\"scope\": [\"{self.project}/data\"]}}\nEOF", 0),
+                (f"cd {lab} && bash <<'EOF'\nrm -rf {self.project}/data\nEOF", 2)):
             _, err, code = self.bash(cmd, 's2', lab)
             self.assertEqual(code, want, (cmd, err))
         for cmd, want in (                                                  # run from a directory outside the scope
