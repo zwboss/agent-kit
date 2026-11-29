@@ -29,7 +29,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import activity, adapters, builtin, config, govern, memory, norms, rules, seats, session, store, todo
+from . import activity, adapters, builtin, config, govern, journal, memory, norms, rules, seats, session, store, todo
 from .i18n import t
 
 NO_COMPACT_EVENT = ('antigravity',)
@@ -302,6 +302,18 @@ def errors_notice(s):
     return [t('hook.errors', f=f)]
 
 
+def jot(fn, *args, **kw):
+    """Write to the journal; a failure there is logged and never changes what the hook decides."""
+    try:
+        return fn(*args, **kw)
+    except Exception:
+        try:
+            store.append_line(store.state('hook-errors.log'), f'{time.strftime("%F %T")} journal\n{traceback.format_exc()}')
+        except OSError:
+            pass
+        return None
+
+
 # ------------------------------------------------------------------ events
 
 def on_session_start(e, s, ctx):
@@ -325,9 +337,14 @@ def on_session_start(e, s, ctx):
     compact = e.get('reason') == 'compact'
     if compact:
         s['compacted_at'] = time.time()
+        jot(journal.compacted, s)
+    else:  # a new start or a resume: a turn left open was cut off
+        jot(journal.close, s, 'interrupted')
     text = give_base(e, s, ctx, full=not compact)
     extra = [t('session.after-compact', seat=who(ctx))] + ([t('reply.reminder')] if config.language() == 'zh' else []) \
         if compact else daily_lines(ctx, s)
+    if e.get('reason') not in ('resume', 'compact'):  # a new session of the window: what it did last
+        extra.append(jot(journal.recap, ctx['seat']) or '')
     return {'inject': [x for x in [text] + extra if x]}
 
 
@@ -343,11 +360,13 @@ def needs_base(e, s):
 def on_user_turn(e, s, ctx):
     if not s.get('seat_status') and ctx['seat']:  # no session start came: register the window now
         s['seat_status'] = seats.on_session_start(ctx['seat'], e.get('session', ''))
+    jot(journal.close, s, 'interrupted')  # the last turn never reached its end
     session.new_turn(s, e.get('prompt', ''))
     s['turns_since_base'] = s.get('turns_since_base', 0) + 1
     r = {'inject': []}
     said = e.get('prompt', '')
-    record_prompt(e, s, ctx, said)
+    flags = prompt_flags(s, ctx, said)
+    jot(journal.start, s, ctx, said if flags is not None else '', flags or [], auto=flags is None)
     if needs_base(e, s):
         compacted = bool(s.get('base_at')) and s.get('compacted_at', 0) > s['base_at']
         r['inject'].append(give_base(e, s, ctx, full=not s.get('base_at')))
@@ -377,9 +396,11 @@ def on_user_turn(e, s, ctx):
     return r
 
 
-def record_prompt(e, s, ctx, said):
+def prompt_flags(s, ctx, said):
+    """What the user's message is (a correction, a standing instruction, an approval); None when it is not the
+    user's (empty, or a notice the harness put in their place)."""
     if not said or said.lstrip().startswith('<'):
-        return
+        return None
     flags = []
     pats = config.policy().get('patterns', {})
     if pats.get('correction'):
@@ -392,9 +413,7 @@ def record_prompt(e, s, ctx, said):
         flags.append('standing')
     if pats.get('approval') and re.search(pats['approval'], said, re.I):
         flags.append('approval')  # an approach the user confirmed is worth keeping too
-    store.append_line(store.state('prompts.jsonl'), json.dumps(
-        {'t': store.now(), 'seat': ctx['seat'], 'session': e.get('session', ''), 'transcript': e.get('transcript', ''),
-         'flags': flags, 'prompt': said[:600]}, ensure_ascii=False))
+    return flags
 
 
 def on_before_tool(e, s, ctx):
@@ -412,6 +431,7 @@ def on_before_tool(e, s, ctx):
     for rule, msg in trials:
         rules.log_block(e, ctx, rule, 'trial', msg)
     for rule, msg in blocks:
+        jot(journal.blocked, s, ctx, rule)
         n = s['blocks'].get(rule, 0) + 1
         s['blocks'][rule] = n
         if n == 2 and ctx['seat']:  # the same rule twice in one turn: the agent is trying another way round it
@@ -476,7 +496,10 @@ def on_after_tool(e, s, ctx):
     feedback = []
     me = who(ctx)
     if tl.get('name') in QUESTION_TOOLS:
+        before = len(s.get('answers', []))
         session.remember_answers(s, tl.get('response'))
+        if len(s.get('answers', [])) > before:
+            jot(journal.answered, s, ctx, s['answers'][-1]['text'])
     paths = list(tl.get('paths', [])) if tl.get('kind') == 'write' else []
     if tl.get('kind') == 'shell' and not rules.read_only(tl.get('command', '')):
         ctx['command'] = tl.get('command', '').replace('~', str(Path.home())).replace('$AGENT_KIT_HOME', str(store.home()))
@@ -484,9 +507,12 @@ def on_after_tool(e, s, ctx):
     for p in paths:
         feedback += after_write(p, s, ctx, me, tl)
         saw_own_write(s, ctx, p)
+        jot(journal.wrote, s, ctx, p)
     if tl.get('kind') == 'shell':
         ctx['response'] = tl.get('response')
         shell_effects(tl.get('command', ''), s, ctx)
+        if not rules.read_only(tl.get('command', '')):
+            jot(journal.ran, s, ctx, tl.get('command', ''), tl.get('response'))
     told = s.pop('notes', [])  # warnings: said, without stopping the agent
     if e['harness'] == 'antigravity':  # PostToolUse cannot reach the model: hold for the next step
         for f in feedback + told:
@@ -557,8 +583,12 @@ def shell_effects(cmd, s, ctx):
         said = json.dumps(ctx.get('response'), ensure_ascii=False) if ctx.get('response') is not None else ''
         # a CI tool's verdict, not a word anywhere in the output (a commit message printed with it may say "failed")
         bad = r':\s*(?:failure|failed|cancelled|timed[_ ]out|action_required)\b|✗|\bX\s+\S+.*\bfailed\b|^\s*fail\b'
-        if not said or (re.search(r'\bsuccess|\bpass(?:ed)?\b|✓', said, re.I) and not re.search(bad, said, re.I | re.M)):
+        failed = bool(said) and bool(re.search(bad, said, re.I | re.M))
+        if not said or (re.search(r'\bsuccess|\bpass(?:ed)?\b|✓', said, re.I) and not failed):
             s['ci_checked'] = True  # without the command's answer (Antigravity) a check counts as done
+            jot(journal.ci, s, ctx, True)
+        elif failed:
+            jot(journal.ci, s, ctx, False)
     for c, here in shell.walk(cmd, ctx.get('cwd', '')):
         sub = [a for a in c.argv[1:] if not a.startswith('-')][:2] if c.name == 'agent-kit' else []
         if sub and shell.simple_read_only(c):
@@ -611,6 +641,10 @@ def on_turn_stop(e, s, ctx):
     for rule, msg in trials:
         rules.log_block(e, ctx, rule, 'trial', msg)
     s['continuing'] = bool(out)  # Antigravity: the continuation after a stop block is the same turn
+    for rule, _ in out:
+        jot(journal.blocked, s, ctx, rule, at_stop=True)
+    if not out:  # the turn ends here (sent back, it goes on and ends later)
+        jot(journal.close, s, 'done', reply)
     r = {'block': out}
     if not out and config.config().get('show_background'):
         line = activity.summary(ctx['seat'], s.get('turn_start', 0))
@@ -675,6 +709,7 @@ def handle(harness, data):
         ctx = context(e, s)
         if paused(ctx['project'], sid):
             if e['event'] in ('user_turn', 'pre_invocation') and e.get('prompt') != s.get('prompt'):
+                jot(journal.close, s, 'interrupted')  # paused: no journal until agent-kit is on again
                 session.new_turn(s, e.get('prompt', ''))  # `agent-kit on --quote` must still find the user's words
             if e['event'] == 'before_tool':  # what would have been blocked is still recorded
                 for rule, msg in rules.run(e, ctx)[0]:

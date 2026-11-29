@@ -230,7 +230,7 @@ GOVERNANCE_CMDS = {('seat', 'admit'), ('seat', 'drop'), ('seat', 'duty'), ('seat
                    ('import-memory',), ('tell',), ('transcript',), ('memory', 'promote'), ('memory', 'confirm'),
                    ('memory', 'reject'), ('todo', 'assign'), ('todo', 'approve'), ('todo', 'revoke'), ('init',), ('uninstall',)}
 WORK_CMDS = {('propose',), ('error', 'report'), ('seat', 'propose-duty'), ('status',), ('doctor',),
-             ('activity',), ('watch',)}
+             ('activity',), ('watch',), ('journal',)}
 
 
 def governance_cmd(c):

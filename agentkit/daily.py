@@ -5,13 +5,14 @@ into one inbox item, `daily-review`:
   global memory  format, expired, failed verify, rules waiting for confirmation, rules that never fire
   seat memory    format, expired, failed verify, entries that look like rules, the same fact in several seats
                  (candidates for global memory)
-  look-back      every seat's user messages since the last run (corrections and standing instructions first),
-                 with the transcript to read: governance turns what should outlive the conversation into
-                 memory or norms
+  look-back      every seat's turns since the last run, from the journal (corrections and standing
+                 instructions first, what came of each beside, the transcript to read): what should outlive
+                 the conversation becomes memory or norms. With a journal seat (tag `journal`) registered,
+                 that seat does the look-back and briefs the user; the review only says how many turns
   inbox          items open for more than a week
 
-Seats see their own to-do changes on their next message. The rule self-test and the weekly digest run too.
-Verify commands run only when the user approved them.
+Seats see their own to-do changes on their next message. The rule self-test and the weekly digest run too,
+and the journal's page for each finished day (see journal). Verify commands run only when the user approved them.
 """
 import json
 import subprocess
@@ -19,7 +20,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import activity, config, govern, memory, norms, rules, seats, session, store, todo
+from . import activity, config, govern, journal, memory, norms, rules, seats, session, store, todo
 from .i18n import t
 
 
@@ -99,35 +100,17 @@ def review():
 
 
 def lookback(per_seat=12):
-    """User messages of each seat since the last daily run (the watermark), flagged ones first, with the
-    transcript they came from. The review shows `per_seat` of each; all of them go to
-    governance/lookback/<date>.md, which the review names."""
+    """Every seat's turns since the last daily run (the watermark), from the journal. With a journal seat the
+    review names it and the count; the seat gets the whole look-back."""
     st = store.read_json(store.state('daily.json'), {})
-    last = st.get('read_from') or st.get('checked') or \
-        time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() - 86400))
-    LOOKBACK['until'] = store.now()
-    by_seat = {}
-    pl = store.state('prompts.jsonl')
-    if pl.exists():
-        for line in pl.read_text(errors='replace').splitlines():
-            try:
-                p = json.loads(line)
-            except ValueError:
-                continue
-            if p.get('t', '') >= last and p.get('seat'):
-                by_seat.setdefault(p['seat'], []).append(p)
-    rows, full = [], []
-    for seat, ps in sorted(by_seat.items()):
-        ps.sort(key=lambda p: (not p.get('flags'), p.get('t', '')))
-        files = sorted({p['transcript'] for p in ps if p.get('transcript')})
-        rows.append(t('review.lookback-seat', seat=seats.label(seat), n=len(ps), files=', '.join(files[:3]) or '-'))
-        rows += [f"  [{','.join(p['flags']) or '-'}] {p['prompt'][:160]}" for p in ps[:per_seat]]
-        full.append(f"## {seats.label(seat)}\n" + ''.join(f"\n- {p['t']} [{','.join(p['flags']) or '-'}] {p['prompt']}" for p in ps))
-    if full:
-        f = store.path('governance', 'lookback', f'{store.today()}-{time.strftime("%H%M%S")}.md')
-        store.write_text(f, f'# look-back {last} .. {LOOKBACK["until"]}\n\n' + '\n\n'.join(full) + '\n')
-        rows.insert(0, t('review.lookback-file', f=f))
-    return rows
+    LOOKBACK['until'] = time.time()
+    last = st.get('read_from_unix') or st.get('run') or time.time() - 86400
+    LOOKBACK['since'] = last
+    reader = journal.reporter()
+    if reader:
+        n = len([r for r in journal.since(last) if r.get('prompt')])
+        return [t('review.lookback-journal', seat=seats.label(reader), n=n)] if n else []
+    return journal.lookback(last, per_seat)
 
 
 LOOKBACK = {}
@@ -155,11 +138,13 @@ def review_text(r):
 
 
 def prune_prompts(days=7):
+    """Earlier versions kept the user's messages in state/prompts.jsonl (the journal has them now): its lines
+    age out as before, and the file goes when none is left."""
     pl = store.state('prompts.jsonl')
     if not pl.exists():
         return
     cutoff = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() - days * 86400))
-    with store.locked(pl):  # the lock store.append_line takes: no message arriving meanwhile is lost
+    with store.locked(pl):  # the lock store.append_line takes
         keep = []
         for line in pl.read_text().splitlines():
             try:
@@ -167,7 +152,21 @@ def prune_prompts(days=7):
                     keep.append(line)
             except ValueError:
                 continue
-        store.write_text(pl, '\n'.join(keep) + ('\n' if keep else ''))
+        if keep:
+            store.write_text(pl, '\n'.join(keep) + '\n')
+        else:
+            pl.unlink()
+
+
+def brief_reader(pages):
+    """The journal seat gets yesterday's page and the look-back to read, and to brief the user from."""
+    reader = journal.reporter()
+    if not reader or not pages:
+        return
+    since = journal.iso(LOOKBACK.get('since') or time.time() - 86400)
+    text = t('journal.brief', pages=', '.join(str(p) for p in pages[-3:]), since=since)
+    govern.tell(reader, text)
+    govern.push(reader, text)
 
 
 def run(weekly_day=0):
@@ -182,7 +181,7 @@ def run(weekly_day=0):
                    dedupe='unapproved')
     fails = rules.self_test()
     last = store.read_json(store.state('daily.json'), {})
-    result = {'checked': store.now(), 'read_from': LOOKBACK.get('until'), 'run': time.time(), 'todo': rows, 'selftest': fails, 'review': r, 'digest_unix': last.get('digest_unix', 0)}
+    result = {'checked': store.now(), 'read_from_unix': LOOKBACK.get('until'), 'run': time.time(), 'todo': rows, 'selftest': fails, 'review': r, 'digest_unix': last.get('digest_unix', 0)}
     store.write_json(store.state('daily.json'), result)  # saved first: nothing below can lose today's results
     govern.add('daily-review', review_text(r), dedupe='daily-review')
     if fails:
@@ -203,6 +202,8 @@ def run(weekly_day=0):
         govern.digest()
         result['digest_unix'] = time.time()
         store.write_json(store.state('daily.json'), result)
+    brief_reader(journal.write_pages())
+    journal.prune()
     govern.rotate_blocks()
     govern.prune_errors()
     govern.prune_inbox()

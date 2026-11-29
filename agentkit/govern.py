@@ -11,7 +11,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import config, store
+from . import config, redact, store
 from .i18n import t
 
 INBOX = ('governance', 'inbox.json')
@@ -203,8 +203,9 @@ def record_error(source, seat, project, said='', context='', key=''):
         eid = f"E-{d['next']:04d}"
         d['next'] += 1
         landed = [it for it in d['items'] if key and it.get('key') == key and it['status'] == 'landed']
-        d['items'].append(dict(id=eid, source=source, seat=seat, project=project, key=key, said=said[:600],
-                               context=context[:800], at=store.now(), status='open', count=1))
+        said, context = redact.clean(said, 600), redact.clean(context, 800)  # errors.json is kept in git
+        d['items'].append(dict(id=eid, source=source, seat=seat, project=project, key=key, said=said,
+                               context=context, at=store.now(), status='open', count=1))
     if landed:
         add('escalate', t('error.escalate', key=key, n=len(landed) + 1, layer=landed[-1].get('landed_as', '')),
             seat, project, ref=eid, dedupe=f'escalate:{key}')
@@ -407,7 +408,7 @@ def digest():
             if b.get('t', '') >= since_s:
                 blocks[b['rule']] = blocks.get(b['rule'], 0) + 1
     landed = [x for x in items if x['status'] == 'closed' and x.get('left', '').split(':')[0] in ('rule', 'norm', 'memory')]
-    from . import seats, todo
+    from . import journal, seats, todo
     waiting = [(todo.seat_of_file(f), it) for f in todo.all_files() for it in todo.parse(f) if it.get('waiting')]
     lines = [t('digest.title', date=store.today()),
              t('digest.errors', n=len(errs), landed=sum(1 for x in errs if x['status'] == 'landed')),
@@ -416,12 +417,15 @@ def digest():
              t('digest.blocks') + ''.join(f'\n  - {k}: {v}' for k, v in sorted(blocks.items(), key=lambda kv: -kv[1])[:15]),
              t('digest.open', n=len(open_items())),
              t('digest.waiting', n=len(waiting)) + ''.join(f"\n  - {seats.label(seat) if seat else '-'}: {it['title'][:100]}"
-                                                          for seat, it in waiting[:15])]
+                                                          for seat, it in waiting[:15]),
+             t('digest.work') + ''.join(f'\n  - {x}' for x in journal.week(since))]
     text = '\n'.join(lines)
     f = store.path('governance', 'digests', f'{store.today()}.md')
     store.write_text(f, text + '\n')
     add('digest', text, dedupe=f'digest:{store.today()}')
     store.commit('digest', 'agent-kit', [f])
+    if journal.reporter():  # the journal seat briefs the user with it
+        tell(journal.reporter(), t('journal.digest', f=f))
     return text
 
 

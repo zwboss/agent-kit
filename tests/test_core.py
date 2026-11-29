@@ -956,6 +956,7 @@ class Core(Home):
                      '- [ ] renew cert\n  due: 2000-01-01\n'
                      '- [ ] pick a name\n  waiting: user\n')
         self.prompt('from now on always ask before deleting')
+        self.stop('Noted.')                                            # the look-back reads ended turns
         msg = daily.run()
         self.assertIn('Daily run done', msg)
         st = store.read_json(store.state('daily.json'))
@@ -977,6 +978,85 @@ class Core(Home):
         self.assertIn('renew cert', out)
         out, _, _ = self.prompt('again')
         self.assertNotIn('renew cert', out)
+
+    # ------------------------------------------------------------------ the journal
+    def test_journal_records_each_turn(self):
+        from agentkit import journal, store
+        self.start()
+        self.prompt('ship the fix, the token is password=hunter2x and ghp_' + 'a' * 36)
+        self.write(self.project / 'src' / 'a.py')
+        self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash', tool_input={
+            'command': "git commit -qm fix && git push -q origin main && python3 -m pytest tests"},
+            tool_response={'stdout': '3 passed in 0.2s', 'stderr': ''}))
+        self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash', tool_input={'command': 'ls -la'},
+                                            tool_response={'stdout': 'x', 'stderr': ''}))
+        self.run_hook('claude', self.claude('PostToolUse', tool_name='AskUserQuestion', tool_input={},
+                                            tool_response={'answers': {'Which way?': 'the small one'}}))
+        self.stop('Done: fixed and pushed.\n```\ncode here\n```')
+        self.stop('Done again', active=True)                           # a second stop of the same turn adds nothing
+        rows = journal.records(store.today())
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual(r['status'], 'done')
+        self.assertEqual(r['writes'], ['src/a.py'])
+        self.assertEqual((r['commits'], r['pushed'], r['tests']), (1, True, {'ok': 1}))
+        self.assertEqual(r['ncmds'], 1)                                 # what only read is not a step
+        self.assertIn('the small one', r['answers'][0])
+        self.assertNotIn('hunter2x', json.dumps(r))                     # secrets are masked before anything is written
+        self.assertNotIn('ghp_', json.dumps(r))
+        self.assertNotIn('code here', r['reply'])
+        self.assertEqual(oct(journal.day_file(store.today()).stat().st_mode & 0o777), '0o600')
+        page = journal.render(store.today())
+        self.assertIn('src/a.py', page)
+        self.assertIn('pushed', page)
+        self.assertIn('[pushed, CI not checked]', page)                 # what needs attention comes first
+
+    def test_journal_turn_cut_off_and_sent_back(self):
+        from agentkit import journal, store
+        self.start()
+        self.prompt('change b')
+        self.write(self.project / 'b.py')
+        self.assertEqual(journal.turns(store.today())[0]['status'], 'open')   # read live from the session state
+        self.prompt('and now c')                                        # no stop came: the turn was cut off
+        self.policy(patterns={'retraction': 'zzz'})
+        rows = journal.records(store.today())
+        self.assertEqual([r['status'] for r in rows], ['interrupted'])
+        self.assertIn('[cut off]', journal.render(store.today()))
+        self.start(source='startup')                                    # a new session: the open turn is closed
+        self.assertEqual([r['status'] for r in journal.records(store.today())], ['interrupted', 'interrupted'])
+        out, _, _ = self.start(source='startup')
+        self.assertIn('change b', out)                                  # a new session of the window sees its last turns
+
+    def test_journal_lookback_and_reader(self):
+        from agentkit import daily, govern, journal, seats, store
+        self.start()
+        self.prompt('from now on keep replies short')
+        self.stop('Will do.')
+        review = daily.review()['lookback']
+        self.assertTrue(any('keep replies short' in x for x in review))
+        self.assertFalse((store.path('governance') / 'lookback').exists())   # the user's words stay out of git
+        reader = self.other('reader')
+        seats.admit(f'dir:{reader.resolve()}', 'journal', tags_=['journal'])
+        self.assertEqual(journal.reporter(), f'dir:{reader.resolve()}')
+        self.assertTrue(any('does the look-back' in x for x in daily.lookback()))
+        yesterday = journal.days_back(2)[1]
+        journal.append(dict(journal.records(store.today())[0], start=f'{yesterday}T10:00:00'), yesterday)
+        daily.run()
+        self.assertTrue(journal.page_file(yesterday).exists())
+        box = store.read_json(govern.seatbox(f'dir:{reader.resolve()}'))
+        self.assertTrue(any('Work log' in x['text'] and str(journal.page_file(yesterday)) in x['text'] for x in box['items']))
+
+    def test_journal_window_reads_its_own(self):
+        self.start()
+        self.prompt('hello')
+        self.stop('hi')
+        code, out, _ = self.cli('journal', env={'CLAUDE_CODE_SESSION_ID': 's1'})
+        self.assertEqual(code, 0, out)
+        self.assertIn('hello', out)
+        code, out, _ = self.cli('journal', '--seat', 'someone-else', env={'CLAUDE_CODE_SESSION_ID': 's1'})
+        self.assertEqual(code, 1)
+        code, out, _ = self.cli('journal', '--since', '2000-01-01')     # the user, outside any window: everything
+        self.assertIn('hello', out)
 
     def test_packs_load_and_self_test(self):
         from agentkit import config, memory, rules
@@ -1228,6 +1308,18 @@ class Core(Home):
         self.assertFalse(read_only('rg --pre cat x'))
         self.assertTrue(read_only('agent-kit inbox list'))
         self.assertFalse(read_only('agent-kit inbox close I-0001'))
+        from agentkit import journal, shell
+        # only the command that takes a substitution's output is opaque, not every command on the line
+        cmds = {tuple(c.argv): c.opaque for c, _ in shell.walk('readlink -f $(which x); ls /a/b; cp $(ls /c) /d', '/r')}
+        self.assertTrue(cmds[('readlink', '-f', shell.SUBST)])
+        self.assertFalse(cmds[('ls', '/a/b')])
+        self.assertTrue(cmds[('cp', shell.SUBST, '/d')])
+        self.assertIn(('rm', '-rf', '/x'), [tuple(c.argv) for c, _ in shell.walk('echo "$(rm -rf /x)"', '/r')])
+        # the journal counts a command that runs tests, not one that names a test file
+        runs = lambda cmd: any(journal.runs_tests(c.name, c.argv) for c, _ in shell.walk(cmd, '/r'))
+        self.assertTrue(runs('cd t && timeout 9 python3 -m unittest discover > log'))
+        self.assertTrue(runs('python3 tests/test_parity.py') and runs('npm run test') and runs('make -C b check'))
+        self.assertFalse(runs("python3 - <<'EOF'\nopen('tests/test_core.py', 'w')\nEOF") or runs('grep x test_a.py'))
 
     def test_frontmatter_comments_indentation_and_line_ends(self):
         from agentkit import front

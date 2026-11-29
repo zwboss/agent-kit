@@ -14,7 +14,7 @@ import re
 import signal
 import threading
 
-from . import config, shell, store
+from . import config, redact, shell, store
 
 ACTIONS = ('block', 'remind', 'trial', 'off')
 FIELDS = ('reversible', 'evidence', 'detect')
@@ -404,7 +404,7 @@ def log_block(e, ctx, rule, action, msg):
     detail = t.get('command') or ' '.join(t.get('paths', [])) or (e.get('reply') or e.get('prompt') or '')[:200]
     store.append_line(store.path('governance', 'blocks.jsonl'), json.dumps({
         't': store.now(), 'rule': rule, 'action': action, 'seat': ctx.get('seat', ''), 'harness': e.get('harness', ''),
-        'event': e.get('event'), 'detail': detail[:300]}, ensure_ascii=False))
+        'event': e.get('event'), 'detail': redact.clean(detail, 300)}, ensure_ascii=False))  # kept in git
 
 
 def coverage(rule, harness):

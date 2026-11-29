@@ -471,6 +471,33 @@ def cmd_activity(a):
     return 0
 
 
+def cmd_journal(a):
+    """A day's page (today by default), every window's for the user and for governance and the journal seat,
+    a window's own otherwise. --since: the turns written since then, the look-back's view."""
+    from . import journal
+    me = caller_seat() if caller_session() else ''
+    seat = resolve_seat(a.seat) if a.seat else None
+    if me and not (seats.is_governance(me, caller_session()) or 'journal' in seats.tags(me)):
+        if seat and seat != me:
+            print(t('journal.own-only'))
+            return 1
+        seat = me
+    if a.since:
+        ts = time.mktime(time.strptime(a.since[:19], '%Y-%m-%dT%H:%M:%S' if 'T' in a.since else '%Y-%m-%d'))
+        rows = journal.since(ts, seat)
+        if a.json:
+            print('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows))
+        else:
+            print('\n'.join(journal.lookback(ts, per_seat=10 ** 6)) or t('journal.none', day=a.since))
+        return 0
+    day = {'today': store.today(), 'yesterday': journal.days_back(2)[1]}.get(a.day or 'today', a.day)
+    if a.json:
+        print('\n'.join(json.dumps(r, ensure_ascii=False) for r in journal.turns(day, seat)))
+    else:
+        print(journal.render(day, seat, detail=a.detail), end='')
+    return 0
+
+
 def cmd_tell(a):
     print(govern.tell(resolve_seat(a.seat), a.text))
     return 0
@@ -565,6 +592,12 @@ def main(argv=None):
     p.add_argument('seat')
     p.add_argument('--tail', type=int, default=40)
     p.add_argument('--paths', action='store_true')
+    p = sub.add_parser('journal')
+    p.add_argument('day', nargs='?', help='today (default), yesterday or YYYY-MM-DD')
+    p.add_argument('--seat')
+    p.add_argument('--since', help='the turns written since YYYY-MM-DD[THH:MM:SS]')
+    p.add_argument('--detail', action='store_true')
+    p.add_argument('--json', action='store_true')
     for name in ('activity', 'watch'):
         p = sub.add_parser(name)
         p.add_argument('--seat')
@@ -583,7 +616,7 @@ def main(argv=None):
         return 0
     reading = {'doctor': None, 'status': None, 'rules': None, 'norms': ('list', 'check'), 'memory': ('list', 'lint'),
                'todo': ('list', 'lint', 'check'), 'inbox': (None, 'list', 'show'), 'error': (None, 'list'), 'seat': (None, 'list'),
-               'activity': None, 'watch': None, 'init': None, 'uninstall': None}
+               'activity': None, 'watch': None, 'journal': None, 'init': None, 'uninstall': None}
     if a.cmd not in reading or (reading[a.cmd] is not None and getattr(a, 'action', None) not in reading[a.cmd]):
         store.ensure_repo()  # only commands that write create the data directory
     if a.cmd == 'init':
@@ -621,6 +654,8 @@ def main(argv=None):
         return cmd_tell(a)
     if a.cmd == 'transcript':
         return cmd_transcript(a)
+    if a.cmd == 'journal':
+        return cmd_journal(a)
     return {'memory': cmd_memory, 'todo': cmd_todo, 'norms': cmd_norms, 'rules': cmd_rules,
             'import-memory': cmd_import_memory}[a.cmd](a)
 

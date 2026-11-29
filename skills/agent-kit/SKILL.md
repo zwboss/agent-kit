@@ -110,6 +110,12 @@ them only when they affect the work at hand; the files are the reference. The us
 `agent-kit watch` (a terminal of its own), `/agent-kit-pane` in Claude Code (a pane beside the chat), or one
 line at the end of a turn when config `show_background` is on.
 
+What each window did is in the journal, written by the hooks at the end of every turn (nothing to write
+yourself): `agent-kit journal` (today; `yesterday`, a date, `--detail`, `--since <time>`). A work window
+reads its own; governance and a window tagged `journal` read every window's. The window tagged `journal`
+gets yesterday's page from the daily run: brief the user in a few lines (what got done, their decisions,
+what needs attention), then look back and hand what should be kept to governance with `agent-kit propose`.
+
 A new window without a duty (once there is a governance window): after the user's first request, draft one
 line of duty, ask the user once with options, then `agent-kit seat propose-duty "<duty>" --quote "<their words>"`.
 
@@ -132,8 +138,9 @@ It governs only: no project work. Its inbox is shown at each message (`agent-kit
 first; each closes by naming what it left behind (`--left memory:<file> | norm:<file> | seat:<id> | todo:<file>#<text> | reason --note …`).
 
 - **daily-review** (once a day, or `/agent-kit:review`): norms, global memory, every window's memory,
-  inbox items older than a week, and a look-back over every window's user messages since the last review
-  (with the transcripts): turn what should outlive the conversation into memory, norms or rules. Promote
+  inbox items older than a week, and a look-back over every window's turns since the last review, from the
+  journal (`agent-kit journal --since <time>`; with a window tagged `journal`, that window does it and
+  proposes what to keep): turn what should outlive the conversation into memory, norms or rules. Promote
   facts several windows share (`agent-kit memory promote <file>`); when unsure whether a window's fact still
   holds, read what it said (`agent-kit transcript <window>`), and ask the user if that does not settle it.
 - **error / escalate**: give each mistake its kind (`agent-kit error classify <id> <rule-or-key>`), find the

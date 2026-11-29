@@ -23,6 +23,11 @@ Codex and Antigravity, with one shared memory.
 - **Governance stays out of your way.** Nothing is typed into a working window; notices reach the agent
   quietly before your next message, and when governance needs to know something about a window it reads
   that window's conversation instead of asking it. You look when you want to (`agent-kit activity`, `agent-kit watch`, `/agent-kit-pane`).
+- **A work log nobody writes.** Each turn is recorded by the hooks as it ends: what you asked, the files it
+  changed, commits, pushes, tests and CI, what was blocked, your answers, memory and to-do changes, the start
+  of the reply. `agent-kit journal` shows a day on one page (what needs attention first, then each window's
+  stretches of work); the daily run writes yesterday's page, the look-back reads from it, and a new session
+  of a window sees its last turns. On this machine only, secrets masked, 30 days (pages 180).
 
 Pure Python standard library (3.9+), macOS and Linux. All data stays on your machine in `~/.agent-kit`
 (a git repository).
@@ -129,7 +134,9 @@ scope set first (`agent-kit seat new`); a window with a scope cannot write outsi
 **The governance inbox.** Code files anything that needs judgment: new windows, proposed rules,
 corrections, failed self-tests, work for another window, rules and verify commands waiting for your OK,
 the daily review (norms, global memory, every window's memory, inbox items older than a
-week, and a look-back over every window's messages since the last review), the weekly digest. An item
+week, and a look-back over every window's turns since the last review, from the journal), the weekly digest. A
+window with the tag `journal` takes the journal's side: the daily run hands it yesterday's page and the
+look-back, it briefs you and hands what should be kept to governance with `agent-kit propose`. An item
 closes only by naming what it left behind. Governance reads what a window said with `agent-kit transcript
 <window>` (each harness's own conversation record), so no window is interrupted to answer. Your own
 words unlock pausing, approving and confirming (quoted from the same window, saying that action): a guard
@@ -160,6 +167,7 @@ conversation and keep what matters, after you pick), `/agent-kit:todo`, `/agent-
 ```
 agent-kit doctor                      hooks and timings, rules per harness, sessions, what enforces each norm, budgets
 agent-kit activity [--all]            what happened in the background for this window (watch: follow it live)
+agent-kit journal [day] [--detail]    the work log of a day (today; yesterday; YYYY-MM-DD); --since: the turns since then
 agent-kit memory list [--all|--json]  memory with status: expiry, last use
 agent-kit memory promote <file>       move a window's entry into global memory (governance)
 agent-kit memory confirm <name>       let a trial rule take effect, with the user's words (--quote)

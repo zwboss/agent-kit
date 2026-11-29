@@ -14,8 +14,9 @@ description: Run the daily review now (governance window) — norms, global memo
    anything that reads like a rule to the right layer. When you cannot tell whether a window's fact still
    holds, read what it said: `agent-kit transcript <window>` (the window is not disturbed); ask the user if that
    does not settle it. A window whose files you change hears of it before its next message.
-5. Look-back: read each window's user messages since the last review (the transcripts are listed); make
-   sure each correction, standing instruction and confirmed approach has landed somewhere.
+5. Look-back: read each window's turns since the last review (`agent-kit journal --since <time>`, the
+   transcripts are listed); make sure each correction, standing instruction and confirmed approach has landed
+   somewhere. With a window tagged `journal`, that window does this and its proposals come to the inbox.
 6. Inbox items older than a week: close them or say why they wait. Verify commands waiting for approval:
    show the user the list `agent-kit todo pending` prints and ask once, then
    `agent-kit todo approve --pending <list id> --quote "<their words>"` (a command added since is not in it).

@@ -101,6 +101,22 @@ def substitutes(text):
 
 def substitution_bodies(text):
     """The command lines inside $(...), <(...), >(...) and backticks, outside single quotes."""
+    return [body for _, _, body in substitution_spans(text)]
+
+
+SUBST = '__agent_kit_substitution__'
+
+
+def masked(text):
+    """The line with each substitution replaced by a placeholder: the commands around one are read as they
+    are, and only a command that takes a substitution's output is opaque."""
+    for a, b, _ in reversed(substitution_spans(text)):
+        text = text[:a] + SUBST + text[b:]
+    return text
+
+
+def substitution_spans(text):
+    """(start, end, body) of each substitution outside single quotes."""
     out, quote, i = [], '', 0
     while i < len(text):
         ch = text[i]
@@ -116,7 +132,7 @@ def substitution_bodies(text):
         elif ch == '`':
             j = text.find('`', i + 1)
             if j > i:
-                out.append(text[i + 1:j])
+                out.append((i, j + 1, text[i + 1:j]))
                 i = j + 1
                 continue
         elif ch in '$<>' and text[i + 1:i + 2] == '(' and text[i + 2:i + 3] != '(':
@@ -124,7 +140,7 @@ def substitution_bodies(text):
             while j < len(text) and depth:
                 depth += {'(': 1, ')': -1}.get(text[j], 0)
                 j += 1
-            out.append(text[i + 2:j - 1])
+            out.append((i, j, text[i + 2:j - 1]))
             i = j
             continue
         i += 1
@@ -195,7 +211,7 @@ def commands(cmd, depth=0):
     text, bodies = _heredocs(cmd or '')
     text = _strip_comments(text)
     opaque = substitutes(text)
-    lex = shlex.shlex(text, posix=True, punctuation_chars=''.join(OPS) + '\n')
+    lex = shlex.shlex(masked(text) if opaque else text, posix=True, punctuation_chars=''.join(OPS) + '\n')
     lex.whitespace = ' \t\r'
     lex.whitespace_split = True
     lex.commenters = ''
@@ -209,7 +225,7 @@ def commands(cmd, depth=0):
     def flush(sep):
         if argv or redirects:
             raw = ' '.join(argv + [t for _, t in redirects] + extra)
-            out.append(Cmd(_unwrap(list(argv)), list(redirects), sep, raw, opaque))
+            out.append(Cmd(_unwrap(list(argv)), list(redirects), sep, raw, SUBST in raw))
 
     while i < len(tokens):
         tok = tokens[i]
@@ -401,7 +417,7 @@ def simple_read_only(c, extra=()):
         return False
     if name == 'agent-kit':
         sub = w[1:3]
-        return (sub[:1] in (['status'], ['doctor'], ['rules'], ['help'], ['--help'], ['version'], ['activity'], ['watch'])
+        return (sub[:1] in (['status'], ['doctor'], ['rules'], ['help'], ['--help'], ['version'], ['activity'], ['watch'], ['journal'])
                 or sub in (['inbox'], ['inbox', 'list'], ['inbox', 'show'], ['seat'], ['seat', 'list'], ['memory'],
                            ['memory', 'list'], ['memory', 'lint'], ['todo'], ['todo', 'list'], ['todo', 'lint'], ['norms'],
                            ['norms', 'list'], ['norms', 'check'], ['error'], ['error', 'list']))

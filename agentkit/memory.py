@@ -28,7 +28,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from . import config, front, store, shell
+from . import config, front, redact, store, shell
 from .i18n import t
 
 TYPES = ('user', 'fact', 'decision', 'reference', 'rule')
@@ -39,8 +39,6 @@ APPEND = re.compile(r'已改为|改为了|之前是|此前的规则|已被取代
 TODO = re.compile(r'^\s*[-*\s]*\**\s*(Next|TODO|下一步|待办)\**\s*[:：]|\bnext steps?\b|(?-i:\bTODO\b)|待处理|尚未完成', re.I)
 CODE = re.compile(r'`[^`]*`')
 DIRECTIVE = re.compile(r'不要|不能|禁止|必须|一律|务必|绝不|\b[Nn]ever\b|\b[Aa]lways\b|\b[Mm]ust\b')
-SECRET = re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{30,}\b|'
-                    r'\bsk-[A-Za-z0-9_-]{20,}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}\b')
 MENTION = re.compile(r'`([^`\s]{3,120})`|(?<![\w`])((?:~|/)[\w.@+-]+(?:/[\w.@+-]+)+)')
 ACTIONS = ('remind', 'block', 'trial', 'off')
 WHY = re.compile(r'为什么|原因|因为|\bwhy\b|\bbecause\b|\breason', re.I)
@@ -153,7 +151,7 @@ def index(d):
     rows, later = [], 0
     for p in notes(d):
         fm, _ = parse(p)
-        if not fm or not fm.get('name') or SECRET.search(p.read_text(errors='replace')):
+        if not fm or not fm.get('name') or redact.SECRET.search(p.read_text(errors='replace')):
             continue  # an entry that looks like it holds a secret stays out of the index (and the native files)
         if triggered(fm):
             later += 1
@@ -204,7 +202,7 @@ def lint(d):
         size = len(p.read_text(errors='replace'))
         if max_note and size > max_note:
             errors.append(t('memory.too-big', f=p.name, n=size, cap=max_note))
-        if SECRET.search(p.read_text(errors='replace')):
+        if redact.SECRET.search(p.read_text(errors='replace')):
             errors.append(t('memory.secret', f=p.name))
         if triggered(fm) or typ == 'rule':
             if not glob:
