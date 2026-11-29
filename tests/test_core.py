@@ -1333,7 +1333,7 @@ class Core(Home):
                 ('set -o pipefail; pytest tests | tail -1', 0),
                 ('pytest tests > log 2>&1; tail -1 log', 0),
                 # words in a message are not a test run
-                ('some-tool send r1 "WSL is free now: go on and run pytest and the unittest suite there" 2>&1 | tail -3', 0),
+                ('some-tool send r1 "the build host is free now: go on and run pytest and the unittest suite there" 2>&1 | tail -3', 0),
                 ('some-tool send r1 "请接着跑 pytest，结果告诉我" | tail -3', 0)):
             _, err, code = self.bash(cmd)
             self.assertEqual(code, want, cmd + err)
@@ -1376,12 +1376,12 @@ class Core(Home):
         out, _, _ = self.start('s2', lab, seat_env='lab')
         self.assertIn(str(models), out)                                   # it is told where it may take inputs from
         for cmd, want in (
-                (f'E={models}; B=$E/bin/simulate; C=$E/cache/2023; $B describe --cache $C; '
-                 f'$B run --cache $C --cache-sha auto --tape results-a-2023 --threads 12', 0),   # a program reads its input there
-                (f'{models}/bin/simulate run --cache {models}/cache --out {lab}/out', 0),
-                (f'{models}/bin/simulate run --cache {self.project}/cache', 2),           # not an input directory
-                (f'{lab}/venv/bin/python {lab}/check.py {models}/results/2023-all {lab}/replay', 0),   # a script's inputs
-                (f'python3 {lab}/check.py {models}/results {self.project}/replay', 2),
+                (f'E={models}; B=$E/bin/simulate; C=$E/data/batch-a; $B describe --data $C; '
+                 f'$B run --data $C --verify auto --out results-a --threads 12', 0),   # a program reads its input there
+                (f'{models}/bin/simulate run --data {models}/data --out {lab}/out', 0),
+                (f'{models}/bin/simulate run --data {self.project}/data', 2),           # not an input directory
+                (f'{lab}/venv/bin/python {lab}/check.py {models}/results/batch-a {lab}/report', 0),   # a script's inputs
+                (f'python3 {lab}/check.py {models}/results {self.project}/report', 2),
                 (f'cp x {models}/y', 2), (f'echo 1 > {models}/y', 2), (f'E={models}; cp x $E/y', 2),   # a certain write
                 (f'E={models}; echo 1 > $E/y', 2), (f'rm -rf {models}/cache', 2), (f'tar -xf a.tar -C {models}', 2),
                 (f'tar -tf {models}/a.tar', 0), (f'tar -xf {models}/a.tar', 0), (f'unzip -o {models}/a.zip -d {models}', 2),
@@ -1442,17 +1442,17 @@ class Core(Home):
             _, err, code = self.bash(cmd, 's2', lab)
             self.assertEqual(code, want, (cmd, err))
         for cmd, want in (                                                  # run from a directory outside the scope
-                ('shasum -a 256 2023/manifest.sha256', 0), ('sha256sum 2023/manifest.sha256 2>/dev/null', 0),
-                ('md5 2023/manifest.sha256', 0), ('shasum -a 256 -c sums.txt | head -3', 0),
+                ('shasum -a 256 data/sums.txt', 0), ('sha256sum data/sums.txt 2>/dev/null', 0),
+                ('md5 data/sums.txt', 0), ('shasum -a 256 -c sums.txt | head -3', 0),
                 (f'shasum -a 256 x.bin > {self.project}/sums.txt', 2),       # written where it is redirected
-                (f'OUT={lab}/o; ./simulate --tape $OUT/x', 0),              # a variable set on the line is put in
-                (f'OUT={lab}/o && ./simulate --tape ${{OUT}}/x.bin --log $OUT/run.log', 0),
-                (f'export OUT={lab}/o; ./simulate --tape $OUT/x', 0),
-                (f'OUT={self.project}/o; ./simulate --tape $OUT/x', 2),
+                (f'OUT={lab}/o; ./simulate --out $OUT/x', 0),              # a variable set on the line is put in
+                (f'OUT={lab}/o && ./simulate --out ${{OUT}}/x.bin --log $OUT/run.log', 0),
+                (f'export OUT={lab}/o; ./simulate --out $OUT/x', 0),
+                (f'OUT={self.project}/o; ./simulate --out $OUT/x', 2),
                 (f'A={lab}; OUT=$A/o; cp a.txt $OUT/', 0),
-                (f'OUT={lab}/o; OUT=$(mktemp -d); ./simulate --tape $OUT/x', 0),   # set again from what cannot be read
-                ('./simulate --tape $NOT_SET_ANYWHERE/x', 0),               # nothing resolves it: no path to judge
-                (f'./simulate --tape {self.project}/o/x', 2)):
+                (f'OUT={lab}/o; OUT=$(mktemp -d); ./simulate --out $OUT/x', 0),   # set again from what cannot be read
+                ('./simulate --out $NOT_SET_ANYWHERE/x', 0),               # nothing resolves it: no path to judge
+                (f'./simulate --out {self.project}/o/x', 2)):
             _, err, code = self.bash(cmd, 's2', self.project)
             self.assertEqual(code, want, (cmd, err))
         self.policy(arguments_not_written=['registry.py'])                   # a tool whose arguments are not targets
