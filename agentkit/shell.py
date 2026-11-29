@@ -506,7 +506,9 @@ def mentioned_paths(c, cwd=''):
     raw = re.sub(r'\w+://\S+', ' ', c.raw.replace(c.argv[0], ' ', 1) if c.argv else c.raw)  # not the program, not a URL
     raw = re.sub(r'\$\([^)]*\)|`[^`]*`|[<>]\([^)]*\)', ' ', raw)  # a substitution is checked as a command of its own
     raw = re.sub(r'\S*\$\{?\w\S*', ' ', os.path.expandvars(raw))  # a word with a variable nothing resolves names no path
-    tokens = [a for a in c.argv[1:] if '://' not in a and '$(' not in a and '`' not in a and '<(' not in a] + \
+    # a quoted argument with spaces is text (a command for watch, a message): the paths in it come from the scan below
+    tokens = [a for a in c.argv[1:] if '://' not in a and '$(' not in a and '`' not in a and '<(' not in a
+              and not re.search(r'\s', a)] + \
         [t for _, t in c.redirects] + \
         re.findall(r'[~\w./-]*/[\w.@+-]+(?:/[\w.@+-]*)*', raw)
     for w in tokens:
@@ -757,15 +759,18 @@ def write_targets(c, cwd=''):
         if not git_read_only(c.argv):
             where = absolute(next((opts[i + 1] for i, o in enumerate(opts) if o == '-C' and i + 1 < len(opts)), '') or '.', cwd)
             if sub == 'worktree' and rest[:1] and rest[0] in ('add', 'remove', 'move'):
-                # the directory it makes or takes away is what changes; the repository only records it
-                words, skip = [], False
+                # the directory it makes or takes away is what changes; the repository only records it, unless a
+                # branch there is reset (-B) or a worktree is named by its last segment, not by a path
+                words, skip, resets = [], False, False
                 for a in rest[1:]:
                     if skip or a.startswith('-'):
-                        skip = not skip and a in ('-b', '-B', '--reason')
+                        resets = resets or a == '-B' or (re.fullmatch(r'-[a-zA-Z]+', a) is not None and 'B' in a)
+                        skip = not skip and (a in ('-b', '-B', '--reason') or bool(re.fullmatch(r'-[a-zA-Z]*[bB]', a)))
                         continue
                     words.append(a)
                 made = words[:2] if rest[0] == 'move' else words[:1]
-                if made:
-                    return [absolute(w, where) for w in made]
+                named = all('/' in w or os.path.isdir(absolute(w, where)) for w in made[:1])
+                if made and named:
+                    return [absolute(w, where) for w in made] + ([where] if resets else [])
             return [where]
     return []

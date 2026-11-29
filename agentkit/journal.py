@@ -82,7 +82,7 @@ def temporary(p, project=''):
 def wrote(s, ctx, p):
     from . import memory, todo
     j = current(s, ctx)
-    if temporary(p, j['project']):
+    if temporary(p, j['project']) or str(p).startswith('/dev/'):
         return
     if memory.store_of(p) is not None:
         name = Path(p).name

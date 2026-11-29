@@ -1001,6 +1001,8 @@ class Core(Home):
         self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash', tool_input={
             'command': "git commit -qm fix && git push -q origin main && python3 -m pytest tests"},
             tool_response={'stdout': '3 passed in 0.2s', 'stderr': ''}))
+        self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash', tool_input={
+            'command': 'watch -n 5 "tail -8 /tmp/t.log" > /dev/null'}, tool_response={'stdout': '', 'stderr': ''}))
         self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash', tool_input={'command': 'ls -la'},
                                             tool_response={'stdout': 'x', 'stderr': ''}))
         self.run_hook('claude', self.claude('PostToolUse', tool_name='AskUserQuestion', tool_input={},
@@ -1011,9 +1013,9 @@ class Core(Home):
         self.assertEqual(len(rows), 1)
         r = rows[0]
         self.assertEqual(r['status'], 'done')
-        self.assertEqual(r['writes'], ['src/a.py'])
+        self.assertEqual(r['writes'], ['src/a.py'])                      # not a quoted command, not /dev/null
         self.assertEqual((r['commits'], r['pushed'], r['tests']), (1, True, {'ok': 1}))
-        self.assertEqual(r['ncmds'], 1)                                 # what only read is not a step
+        self.assertEqual(r['ncmds'], 2)                                 # what only read is not a step
         self.assertIn('the small one', r['answers'][0])
         self.assertNotIn('hunter2x', json.dumps(r))                     # secrets are masked before anything is written
         self.assertNotIn('ghp_', json.dumps(r))
@@ -1296,6 +1298,9 @@ class Core(Home):
                 (f'git -C {self.project} worktree add -q -b topic {lab}/.worktrees/topic main', 0),   # the directory it makes
                 (f'git -C {lab} worktree add -b topic {self.project}/wt main', 2),
                 (f'cd {self.project} && git worktree remove {lab}/.worktrees/topic', 0),
+                (f'git -C {self.project} worktree add -f -B old {lab}/wt2 HEAD~3', 2),   # resets a branch there
+                (f'git -C {self.project} worktree add -fB old {lab}/wt3 HEAD~3', 2),
+                (f'cd {lab} && git -C {self.project} worktree remove topic', 2),          # a name, not a path
                 (f'git -C {lab} commit -m "see https://example.com/{self.project}"', 0),   # a message is text
                 (f"cd {lab} && python3 - <<'EOF'\nimport pandas as pd\nx = a/b.W\nprint(x)\nEOF", 0),  # reading code
                 (f"cd {lab} && python3 - <<'EOF'\nopen('{self.project}/x.txt', 'w').write('x')\nEOF", 2),
