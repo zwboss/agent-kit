@@ -303,7 +303,10 @@ def ssh_command(argv):
 
 READ_COMMANDS = set('''ls cat head tail grep egrep fgrep rg wc sort uniq cut tr pwd echo printf date which file stat du df
 jq tree basename dirname true false test [ cd diff cmp column nl less more tac realpath readlink ps uname whoami id
-hostname type fold paste comm expand unexpand rev seq sleep wait'''.split())
+hostname type fold paste comm expand unexpand rev seq sleep wait
+shasum sha1sum sha224sum sha256sum sha384sum sha512sum md5 md5sum cksum sum b2sum b3sum xxhsum crc32
+hexdump od strings nm otool ldd printenv uptime nproc sw_vers arch groups tty getconf look
+zcat gzcat bzcat xzcat zstdcat zgrep'''.split())
 GIT_READ = {'status', 'log', 'diff', 'show', 'branch', 'rev-parse', 'ls-files', 'blame', 'grep', 'remote', 'describe',
             'rev-list', 'cat-file', 'shortlog', 'reflog', 'ls-tree', 'merge-base', 'tag', 'name-rev', 'config', 'worktree',
             'stash', 'version', 'help'}
@@ -502,6 +505,7 @@ def mentioned_paths(c, cwd=''):
     found = []
     raw = re.sub(r'\w+://\S+', ' ', c.raw.replace(c.argv[0], ' ', 1) if c.argv else c.raw)  # not the program, not a URL
     raw = re.sub(r'\$\([^)]*\)|`[^`]*`|[<>]\([^)]*\)', ' ', raw)  # a substitution is checked as a command of its own
+    raw = re.sub(r'\S*\$\{?\w\S*', ' ', os.path.expandvars(raw))  # a word with a variable nothing resolves names no path
     tokens = [a for a in c.argv[1:] if '://' not in a and '$(' not in a and '`' not in a and '<(' not in a] + \
         [t for _, t in c.redirects] + \
         re.findall(r'[~\w./-]*/[\w.@+-]+(?:/[\w.@+-]*)*', raw)
@@ -514,8 +518,8 @@ def mentioned_paths(c, cwd=''):
 
 def absolute(p, cwd=''):
     p = os.path.expandvars(os.path.expanduser(str(p).strip('\'"')))
-    if not p:
-        return ''
+    if not p or re.search(r'\$\{?\w', p):
+        return ''  # a variable nothing here resolves: no path to judge
     if not os.path.isabs(p):
         p = os.path.join(cwd or os.getcwd(), p)
     try:
@@ -528,15 +532,24 @@ def walk(cmd, cwd=''):
     """[(simple command, the directory it runs in)], following `cd` through the command line."""
     out, here = [], cwd or os.getcwd()
     last, env = '', {}
+
+    def put(text):
+        return re.sub(r'\$\{(\w+)\}|\$(\w+)', lambda m: env.get(m.group(1) or m.group(2), m.group(0)), text)
+
     for c in commands(cmd):
-        if not c.argv and re.fullmatch(r'(?:\w+=\S*\s*)+', c.raw.strip()):
-            env.update(w.split('=', 1) for w in c.raw.split())  # PY=...python; then $PY runs that program
-        m = re.fullmatch(r'\$\{?(\w+)\}?', c.argv[0]) if c.argv else None
-        if m and m.group(1) in env:
-            c.argv = [env[m.group(1)]] + c.argv[1:]
+        c.argv, c.raw = [put(a) for a in c.argv], put(c.raw)  # OUT=/somewhere; tool --to $OUT/x writes there
+        c.redirects = [(op, put(target)) for op, target in c.redirects]
+        sets = c.raw.split() if not c.argv and re.fullmatch(r'(?:\w+=\S*\s*)+', c.raw.strip()) else \
+            [a for a in c.argv[1:] if '=' in a] if c.name == 'export' else []
+        for w in sets:
+            name, _, value = w.partition('=')
+            if '$' in value or SUBST in value:
+                env.pop(name, None)  # set from something this cannot read: unknown from here on
+            else:
+                env[name] = value
         out.append((c, here))
         if c.name in ('cd', 'pushd') and c.sep in (';', '&&', '\n') and len(c.argv) > 1 and not c.argv[1].startswith('-'):
-            here = absolute(last if c.argv[1] == '$_' and last else c.argv[1], here)  # $_: the last word before
+            here = absolute(last if c.argv[1] == '$_' and last else c.argv[1], here) or here  # $_: the last word before
         last = c.argv[-1] if c.argv else last
     return out
 

@@ -1252,6 +1252,20 @@ class Core(Home):
                 (f'touch {lab}/ok.txt', 0)):
             _, err, code = self.bash(cmd, 's2', lab)
             self.assertEqual(code, want, (cmd, err))
+        for cmd, want in (                                                  # run from a directory outside the scope
+                ('shasum -a 256 2023/manifest.sha256', 0), ('sha256sum 2023/manifest.sha256 2>/dev/null', 0),
+                ('md5 2023/manifest.sha256', 0), ('shasum -a 256 -c sums.txt | head -3', 0),
+                (f'shasum -a 256 x.bin > {self.project}/sums.txt', 2),       # written where it is redirected
+                (f'OUT={lab}/o; ./simulate --tape $OUT/x', 0),              # a variable set on the line is put in
+                (f'OUT={lab}/o && ./simulate --tape ${{OUT}}/x.bin --log $OUT/run.log', 0),
+                (f'export OUT={lab}/o; ./simulate --tape $OUT/x', 0),
+                (f'OUT={self.project}/o; ./simulate --tape $OUT/x', 2),
+                (f'A={lab}; OUT=$A/o; cp a.txt $OUT/', 0),
+                (f'OUT={lab}/o; OUT=$(mktemp -d); ./simulate --tape $OUT/x', 0),   # set again from what cannot be read
+                ('./simulate --tape $NOT_SET_ANYWHERE/x', 0),               # nothing resolves it: no path to judge
+                (f'./simulate --tape {self.project}/o/x', 2)):
+            _, err, code = self.bash(cmd, 's2', self.project)
+            self.assertEqual(code, want, (cmd, err))
         code, out, _ = self.cli('doctor')
         self.assertIn(f'scope: {lab}', out)
         self.assertIn('scope: any', out)
