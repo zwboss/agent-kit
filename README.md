@@ -186,6 +186,7 @@ agent-kit transcript <window>         governance reads what a window said (--pat
 agent-kit inbox [show|close]          the governance inbox
 agent-kit todo [list|check|approve]   to-dos; approve lets a verify command run in the daily check
 agent-kit rules [list|test]           rules with hits, and their self-test
+agent-kit rules try --seat <w> "<cmd>"  governance: what the rules say to a command (or --write <path>) from a window; nothing recorded
 agent-kit daily                       what the scheduled job runs
 agent-kit off / on                    pause or resume for this project (the user's words are required when an agent runs it)
 agent-kit uninstall                   remove the shells it installed and the schedule, put settings.json back; your data stays

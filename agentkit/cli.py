@@ -431,6 +431,39 @@ def cmd_norms(a):
     return code
 
 
+def cmd_rules_try(argv):
+    """`agent-kit rules try [--seat window] [--cwd dir] "<command>" | --from file | --write path [--text content]`:
+    governance tries a command or a write as a window would meet it; nothing is recorded. Exit 2 when a rule
+    blocks it."""
+    ap = argparse.ArgumentParser(prog='agent-kit rules try')
+    ap.add_argument('command', nargs='?', help='the command line to judge')
+    ap.add_argument('--seat', help='the window it would come from (default: this one)')
+    ap.add_argument('--cwd', help='the directory it would run in')
+    ap.add_argument('--write', help='a file written with the write tool, in place of a command')
+    ap.add_argument('--text', help='what is written to it')
+    ap.add_argument('--from', dest='source', help='a file holding the command line (text a rule would stop on the way in)')
+    ap.add_argument('--harness')
+    a = ap.parse_intermixed_args(argv)
+    if not human() and not governs(caller_seat()):
+        print(t('cli.need-governance'))
+        return 1
+    from . import hook
+    command = Path(a.source).read_text() if a.source else (a.command or '')
+    if not command and not a.write:
+        print(t('rules.try-usage'))
+        return 1
+    seat = resolve_seat(a.seat) if a.seat else caller_seat()
+    cwd = os.path.abspath(os.path.expanduser(a.cwd or os.getcwd()))
+    blocks, reminders, trials = hook.judge(seat, cwd, command=command, write=a.write or '', text=a.text or '',
+                                           harness=a.harness or 'claude')
+    for kind, rows in (('block', blocks), ('remind', reminders), ('trial', trials)):
+        for rule, msg in rows:
+            print(f'{kind:6} {rule}: {msg}')
+    if not (blocks or reminders or trials):
+        print(t('rules.try-pass', seat=seats.label(seat), cwd=cwd))
+    return 2 if blocks else 0
+
+
 def cmd_rules(a):
     if a.action == 'test':
         fails = rules.self_test()
@@ -519,6 +552,8 @@ def main(argv=None):
         harness = argv[argv.index('--harness') + 1] if '--harness' in argv else 'claude'
         from . import hook
         return hook.main(harness)
+    if argv[:2] == ['rules', 'try']:
+        return cmd_rules_try(argv[2:])
     ap = argparse.ArgumentParser(prog='agent-kit', description=t('cli.description'))
     sub = ap.add_subparsers(dest='cmd')
     p = sub.add_parser('init')
@@ -585,7 +620,7 @@ def main(argv=None):
     p.add_argument('action', nargs='?', choices=['list', 'check', 'render'], default='list')
     p.add_argument('--json', action='store_true')
     p = sub.add_parser('rules')
-    p.add_argument('action', nargs='?', choices=['list', 'test'], default='list')
+    p.add_argument('action', nargs='?', choices=['list', 'test'], default='list')  # `rules try` has its own parser
     p = sub.add_parser('import-memory')
     p.add_argument('src')
     p.add_argument('--seat')

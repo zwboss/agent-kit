@@ -1179,6 +1179,40 @@ class Core(Home):
         _, _, code = self.bash(f'plutil -convert xml1 {reader}/a.plist', 's2', reader)
         self.assertEqual(code, 2)
 
+    def test_governance_tries_a_rule_without_leaving_a_record(self):
+        from agentkit import govern, store
+        self.policy(scope_temp=['~/.claude/jobs/'])
+        self.start()
+        self.govern_here()
+        lab = self.other('lab')
+        code, out, err = self.cli('seat', 'new', 'lab', '--duty', 'research', '--scope', str(lab))
+        self.assertEqual(code, 0, out + err)
+        before = (store.path('governance', 'blocks.jsonl').read_text() if store.path('governance', 'blocks.jsonl').exists() else '',
+                  len(govern.inbox()['items']), sorted(p.name for p in store.state('sessions').glob('*')),
+                  store.read_json(store.state('heartbeat.json'), {}))
+        for args, want, said in (
+                (['--seat', 'lab', '--cwd', str(lab), f'cp a.txt {self.project}/a.txt'], 2, 'block  AK-seat-scope'),
+                (['--seat', 'lab', '--cwd', str(lab), f'cp a.txt {self.project}/a.txt'], 2, 'AK-seat-scope'),   # twice: no "repeated block"
+                (['--seat', 'lab', '--cwd', str(lab), f'cp a.txt {lab}/b.txt'], 0, 'Passes'),
+                (['--seat', 'lab', '--cwd', str(lab), '--write', str(self.project / 'x.py')], 2, 'AK-seat-scope'),
+                (['--seat', 'lab', '--cwd', str(lab), '--write', str(lab / 'x.py')], 0, 'Passes'),
+                (['--seat', 'lab', 'git push --force origin main'], 2, 'AK-force-push')):
+            code, out, err = self.cli('rules', 'try', *args)
+            self.assertEqual(code, want, out + err)
+            self.assertIn(said, out)
+        script = self.tmp / 'cmd.txt'
+        script.write_text(f'rm -rf {self.project}/build')
+        code, out, _ = self.cli('rules', 'try', '--seat', 'lab', '--cwd', str(lab), '--from', str(script))
+        self.assertEqual(code, 2, out)
+        after = (store.path('governance', 'blocks.jsonl').read_text() if store.path('governance', 'blocks.jsonl').exists() else '',
+                 len(govern.inbox()['items']), sorted(p.name for p in store.state('sessions').glob('*')),
+                 store.read_json(store.state('heartbeat.json'), {}))
+        self.assertEqual(before, after)                                    # no block line, no item, no session, no heartbeat
+        self.start('s2', lab, seat_env='lab')
+        _, err, code = self.bash('agent-kit rules try "rm -rf /"', 's2', lab)
+        self.assertEqual(code, 2)                                          # governance's tool
+        self.assertIn('governance command', err)
+
     def test_test_output_piped_into_a_filter(self):
         self.start()
         for cmd, want in (

@@ -56,6 +56,22 @@ def context(e, s):
             'state': s, 'harness': e['harness'], 'ephemeral': eph, 'cwd': e.get('cwd', ''), 'commit': []}
 
 
+def judge(seat, cwd, command='', write='', text='', harness='claude'):
+    """What the rules say to a command or a write from a window, before it runs: the hook's own judgement
+    (the same event, the same context, the same rules), with nothing recorded. No block line, no mistake
+    signal, no session state, no heartbeat: governance tries a rule without leaving traces in a window's name.
+    Returns (blocks, reminders, trials)."""
+    ad = adapters.get(harness)
+    data = {'hook_event_name': 'PreToolUse', 'session_id': '', 'cwd': cwd, 'transcript_path': ''}
+    data.update({'tool_name': 'Bash', 'tool_input': {'command': command}} if command else
+                {'tool_name': 'Write', 'tool_input': {'file_path': write, 'content': text}})
+    e = ad.parse(data)
+    adapters.normalize(e)
+    s = {k: (v if not isinstance(v, (list, dict)) else type(v)()) for k, v in session.TURN_FIELDS.items()}
+    s.update(seat=seat, project=seats.project_root(cwd))
+    return rules.run(e, context(e, s))
+
+
 def who(ctx):
     return seats.label(ctx['seat']) if ctx.get('seat') else 'unknown'
 

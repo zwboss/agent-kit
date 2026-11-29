@@ -349,6 +349,9 @@ M = {
     'init.claude-settings-broken': ('!! {f} 读不出来（JSON 有错），没有改它；Claude 自带记忆还开着，修好后重新运行 agent-kit init。', '!! {f} does not parse (bad JSON) and was left alone; Claude Code\'s own memory is still on: fix it and run agent-kit init again.'),
     'review.lookback-cmd': ('全部见 agent-kit journal --since {since}（下面每个窗口只列一部分）', 'All of them: agent-kit journal --since {since} (a part of each window below)'),
     'review.rule-written': ('{seat} 往全局记忆写了一条规则 {f}：规则由治理窗口落地，请确认或撤掉。', "{seat} wrote a rule into global memory ({f}): rules are governance's to land, confirm it or take it out."),
+    'rules.try-pass': ('放行：没有规则拦它（窗口 {seat}，目录 {cwd}）。这次试跑不留记录。', 'Passes: no rule stops it (window {seat}, in {cwd}). Nothing was recorded.'),
+    'rules.try-usage': ('用法：agent-kit rules try [--seat 窗口] [--cwd 目录] "<命令>" | --from 文件 | --write 路径 [--text 内容]',
+                        'Usage: agent-kit rules try [--seat window] [--cwd dir] "<command>" | --from file | --write path [--text content]'),
     'rule.readonly-scope': ('只读窗口（标签 readonly）', 'a read-only window (tag readonly)'),
     # journal
     'journal.title': ('# 工作日志 {day}', '# Work log {day}'),

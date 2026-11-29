@@ -111,6 +111,7 @@ agent-kit transcript <窗口>           治理窗口读某个窗口说过什么�
 agent-kit inbox [show|close]          治理收件箱
 agent-kit todo [list|check|approve]   待办；approve 让一条核对命令能在每日核对里运行
 agent-kit rules [list|test]           规则和命中次数，以及自测
+agent-kit rules try --seat <窗口> "<命令>"  治理用：某个窗口发出这条命令（或 --write <路径>）规则会怎么判；不留记录
 agent-kit daily                       定时任务实际运行的内容
 agent-kit off / on                    本项目暂停或恢复（agent 运行时要带用户原话）
 agent-kit uninstall                   卸载装过的那几家和定时任务，恢复 settings.json；数据保留

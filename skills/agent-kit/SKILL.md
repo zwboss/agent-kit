@@ -80,7 +80,9 @@ reminds. `norm` is a phrase of the norm the rule enforces.
 
 Decide the strength with three questions: can the mistake be undone? will it recur? can code see it in
 the action? Not undoable or recurring, and visible → `block`; visible but noisy → `remind`; needs judgment →
-a norm line instead. The daily self-test runs every example. With policy `confirm_new_rules`, a new or
+a norm line instead. The daily self-test runs every example; to see what the rules say to a command or a
+write from some window, `agent-kit rules try --seat <window> [--cwd dir] "<command>"` (or `--from file`,
+`--write path`) judges it as the hook would and records nothing. With policy `confirm_new_rules`, a new or
 changed rule runs as a trial until the user confirms that version: ask with options, then
 `agent-kit memory confirm <name> --quote "<their words>"`.
 
