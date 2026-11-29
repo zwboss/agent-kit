@@ -166,6 +166,29 @@ def governed_paths(ctx):
     if seats_dir.exists() and ctx.get('seat'):
         mine = seat_key(ctx['seat'])
         out += [str(p) + '/' for p in seats_dir.iterdir() if p.is_dir() and p.name != mine]
+    if reviewer(ctx):
+        out = [x for g in out for x in memory_apart(g)]
+    return out
+
+
+def reviewer(ctx):
+    """The journal seat: it does the daily review and tidies memory (the facts, not the rules)."""
+    return 'journal' in (ctx.get('tags') or [])
+
+
+def memory_apart(guarded):
+    """A guarded folder as the journal seat sees it: everything in it but the memory store, where only the
+    entries that are rules (a trigger or an action) stay guarded."""
+    from . import memory
+    if not guarded.endswith('/'):
+        return [guarded]
+    d = Path(guarded)
+    store_ = d / 'memory'
+    if not store_.is_dir():
+        return [guarded]
+    out = [str(p) + ('/' if p.is_dir() else '') for p in d.iterdir() if p != store_]
+    if memory.is_global(store_):
+        out += [str(p) for p in store_.glob('*.md') if memory.triggered(memory.parse(p)[0])]
     return out
 
 
@@ -177,6 +200,8 @@ def foreign_seat(path, ctx):
     if not p.startswith(root + '/'):
         return ''
     mine = root + '/' + seat_key(ctx['seat']) if ctx.get('seat') else None
+    if reviewer(ctx) and re.match(re.escape(root) + r'/[^/]+/memory(/|$)', p):
+        return ''  # the journal seat tidies every window's memory
     return '' if mine and (p == mine or p.startswith(mine + '/')) else p
 
 
@@ -234,6 +259,19 @@ WORK_CMDS = {('propose',), ('error', 'report'), ('seat', 'propose-duty'), ('stat
              ('activity',), ('watch',), ('journal',)}
 
 
+def review_cmd(c):
+    """Governance commands the journal seat runs for the daily review: promoting a window's entry, reading
+    what a window said, closing the review and the digest."""
+    sub = agent_kit_sub(c)
+    if sub[:2] == ['memory', 'promote'] or sub[:1] == ['transcript']:
+        return True
+    words = [a for a in c.argv[1:] if not a.startswith('-')]
+    if words[:2] == ['inbox', 'close'] and len(words) > 2:
+        from . import govern
+        return any(x['id'] == words[2] and govern.for_review(x) for x in govern.inbox()['items'])
+    return False
+
+
 def governance_cmd(c):
     sub = agent_kit_sub(c)
     if not sub:
@@ -265,10 +303,13 @@ def governance_files(e, ctx):
     gov = governed_paths(ctx)
     if tl.get('kind') == 'write':
         hits = [g for p in tl.get('paths', []) for g in under(p, gov) + [foreign_seat(p, ctx)] if g]
+        if not hits and reviewer(ctx) and re.search(r'^\s*(?:when|action)\s*:', tl.get('text', ''), re.M):
+            from . import memory  # a new rule is governance's to land
+            hits = [p for p in tl.get('paths', []) if memory.store_of(p) is not None and memory.is_global(memory.store_of(p))]
     elif tl.get('kind') == 'shell':
         for c in shell.commands(tl.get('command', '')):
             name = governance_cmd(c)
-            if name:
+            if name and not (reviewer(ctx) and review_cmd(c)):
                 return t('rule.governance-cli', cmd=name)
         hits = shell_touches(tl.get('command', ''), gov, e.get('cwd', ''), skip=lambda c: c.name == 'agent-kit',
                              also=lambda p: foreign_seat(p, ctx))
@@ -284,6 +325,8 @@ def scope_allowed(ctx):
     """Always writable besides the scope: the seat's own agent-kit folder, temporary directories, devices."""
     from . import memory
     out = [str(memory.seat_home(ctx['seat'])) + '/', '/dev/']
+    if reviewer(ctx):
+        out += [str(d) + '/' for d in memory.all_stores()]  # which entries it may change there: governance_files
     for x in (config.policy().get('scope_temp') or []) + (config.policy().get('scope_extra') or []):
         x = str(config.expand(x))
         if x and '$' not in x:

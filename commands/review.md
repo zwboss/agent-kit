@@ -1,5 +1,5 @@
 ---
-description: Run the daily review now (governance window) — norms, global memory, every window's memory, the look-back — and work through it with the windows
+description: Run the daily review now (the journal window when one is registered, else governance) — norms, global memory, every window's memory, the look-back — and work through it
 ---
 
 # Daily review
@@ -16,7 +16,11 @@ description: Run the daily review now (governance window) — norms, global memo
    does not settle it. A window whose files you change hears of it before its next message.
 5. Look-back: read each window's turns since the last review (`agent-kit journal --since <time>`, the
    transcripts are listed); make sure each correction, standing instruction and confirmed approach has landed
-   somewhere. With a window tagged `journal`, that window does this and its proposals come to the inbox.
+   somewhere.
+
+The journal window fixes memory itself (steps 3 to 5, the facts) and sends what is governance's (the norms of
+step 2, rules, the registry, the policy, a verify command to approve) as one short proposal each with
+`agent-kit propose`; governance does all of it when no journal window is registered.
 6. Inbox items older than a week: close them or say why they wait. Verify commands waiting for approval:
    show the user the list `agent-kit todo pending` prints and ask once, then
    `agent-kit todo approve --pending <list id> --quote "<their words>"` (a command added since is not in it).

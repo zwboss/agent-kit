@@ -125,8 +125,9 @@ given at the next message.
 
 **Tiers are your choice.** Tier 0 (default): no governance window, every window looks after itself, and
 end-of-turn checks remind instead of sending the agent back. Tier 1: you name a governance window (say so
-in that window; it runs `agent-kit seat governance`). It lands norms and global memory and runs the daily
-review (when the governance window is a project directory rather than a named window, only the session you
+in that window; it runs `agent-kit seat governance`). It lands norms and rules and registers windows; the
+daily review and the tidying of memory are the journal window's (tag `journal`; governance's when none is
+registered) (when the governance window is a project directory rather than a named window, only the session you
 named governs; another window opened in that project is a work window); a new window confirms its duty with you once, and governance can open windows with their duty and
 scope set first (`agent-kit seat new`); a window with a scope cannot write outside it, and one tagged `readonly` writes nowhere (no scope means no scope check) (temporary and the harness's own working folders aside; what runs on another machine over `ssh` is not judged against this one). Tier 2 (`"strict": true`): windows not yet admitted are read-only
 (asking and messaging still work), and you can name windows that alone hold a permission.
@@ -134,9 +135,14 @@ scope set first (`agent-kit seat new`); a window with a scope cannot write outsi
 **The governance inbox.** Code files anything that needs judgment: new windows, proposed rules,
 corrections, failed self-tests, work for another window, rules and verify commands waiting for your OK,
 the daily review (norms, global memory, every window's memory, inbox items older than a
-week, and a look-back over every window's turns since the last review, from the journal), the weekly digest. A
-window with the tag `journal` takes the journal's side: the daily run hands it yesterday's page and the
-look-back, it briefs you and hands what should be kept to governance with `agent-kit propose`. An item
+week, and a look-back over every window's turns since the last review, from the journal), the weekly digest. **Two
+windows, one writer each.** A window with the tag `journal` takes everything that is daily and takes a lot
+of reading, so the governance window's context does not fill up with it: the daily run hands it the review
+and yesterday's page, it briefs you, fixes memory itself (every window's, and the facts in global memory) and
+closes the review; proposals about memory go to it too. What needs a change to the norms, the rules, the
+registry or the policy it sends to governance as one short proposal each. Governance has no daily routine
+left: it decides what arrives (proposals, new windows, mistakes to turn into rules, what needs your words).
+The journal window's work rests on the files, so its conversation can be cleared every day. An item
 closes only by naming what it left behind. Governance reads what a window said with `agent-kit transcript
 <window>` (each harness's own conversation record), so no window is interrupted to answer. Your own
 words unlock pausing, approving and confirming (quoted from the same window, saying that action): a guard

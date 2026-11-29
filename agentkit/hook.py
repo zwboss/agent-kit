@@ -83,9 +83,9 @@ def base_parts(e, s, ctx, full):
         parts.append(memory_line(ctx, e['harness']))
     if config.feature('todo'):
         parts += todo_lines(ctx, full)
-    if ctx['governance'] and ctx['tier'] >= 1:
-        parts += inbox_lines() if full else inbox_pointer()
-        s['inbox_told'] = inbox_key()
+    if ctx['tier'] >= 1 and (ctx['governance'] or 'journal' in ctx['tags']):
+        parts += inbox_lines(ctx) if full else inbox_pointer(ctx)
+        s['inbox_told'] = inbox_key(ctx)
     if full:
         parts += mine_pending(ctx)
         parts += duty_question(ctx)
@@ -159,8 +159,8 @@ def seat_messages(ctx, limit=2000):
     return [t('seatbox.head', n=len(msgs)) + ''.join(f"\n- {m['id']} {m['text']}" for m in msgs)]
 
 
-def inbox_lines():
-    items = govern.open_items()
+def inbox_lines(ctx):
+    items = inbox_items(ctx)
     if not items:
         return []
     blocking = [x for x in items if x.get('blocking')]
@@ -168,13 +168,17 @@ def inbox_lines():
             ''.join(f"\n- {x['id']} [{x['kind']}] {x['text'][:90]}" for x in (blocking + [y for y in items if not y.get('blocking')])[:8])]
 
 
-def inbox_key():
-    items = govern.open_items()
+def inbox_items(ctx):
+    return govern.items_for(ctx['seat'], ctx['governance']) if ctx['tier'] >= 1 else []
+
+
+def inbox_key(ctx):
+    items = inbox_items(ctx)
     return f"{len(items)}|{','.join(x['id'] for x in items[-3:])}"
 
 
-def inbox_pointer():
-    items = govern.open_items()
+def inbox_pointer(ctx):
+    items = inbox_items(ctx)
     return [t('inbox.pointer', n=len(items))] if items else []
 
 
@@ -379,11 +383,11 @@ def on_user_turn(e, s, ctx):
         activity.log(ctx['seat'], 'norms', str(f))
     r['inject'] += view_changes(s, ctx)
     r['inject'] += session.take(s)
-    if ctx['governance'] and ctx['tier'] >= 1:
-        key = inbox_key()
+    if ctx['tier'] >= 1 and (ctx['governance'] or 'journal' in ctx['tags']):
+        key = inbox_key(ctx)
         if key != '0|' and s.get('inbox_told') != key:
             s['inbox_told'] = key
-            r['inject'] += inbox_lines()
+            r['inject'] += inbox_lines(ctx)
     r['inject'] += daily_lines(ctx, s)
     r['inject'] += seat_messages(ctx)
     r['inject'] += errors_notice(s)
@@ -539,6 +543,10 @@ def after_write(p, s, ctx, me, tl):
                 keep(ctx, d / 'MEMORY.md', 'memory index')
                 if memory.is_global(d):
                     out += govern.confirm_needed(p)
+                    if not ctx['governance'] and memory.triggered(memory.parse(p)[0]):  # the journal seat tidies facts
+                        out.append(t('rule.governance-files', path=p))
+                        govern.add('proposal', t('review.rule-written', f=Path(p).name, seat=me), ctx['seat'], ctx['project'],
+                                   ref=Path(p).stem, dedupe=f'rule-written:{Path(p).name}')
                     if config.feature('norms'):
                         for f in norms.render(config.config().get('harnesses') or []):
                             activity.log('', 'render', f)

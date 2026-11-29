@@ -345,8 +345,7 @@ M = {
     'cli.confirm-human': ('这一步要你本人确认，输入 yes 继续：', 'This needs you in person; type yes to continue:'),
     'init.claude-settings-broken': ('!! {f} 读不出来（JSON 有错），没有改它；Claude 自带记忆还开着，修好后重新运行 agent-kit init。', '!! {f} does not parse (bad JSON) and was left alone; Claude Code\'s own memory is still on: fix it and run agent-kit init again.'),
     'review.lookback-cmd': ('全部见 agent-kit journal --since {since}（下面每个窗口只列一部分）', 'All of them: agent-kit journal --since {since} (a part of each window below)'),
-    'review.lookback-journal': ('上次巡检以来 {n} 轮，回看交给 {seat}（它把该落成记忆、规范或规则的用 agent-kit propose 交过来）',
-                                '{n} turns since the last review; {seat} does the look-back (what should become memory, norms or rules comes here through agent-kit propose)'),
+    'review.rule-written': ('{seat} 往全局记忆写了一条规则 {f}：规则由治理窗口落地，请确认或撤掉。', "{seat} wrote a rule into global memory ({f}): rules are governance's to land, confirm it or take it out."),
     'rule.readonly-scope': ('只读窗口（标签 readonly）', 'a read-only window (tag readonly)'),
     # journal
     'journal.title': ('# 工作日志 {day}', '# Work log {day}'),
@@ -382,13 +381,7 @@ M = {
     'journal.own-only': ('工作窗口只能看自己的日志；所有窗口的由治理窗口和日志窗口（标签 journal）看。',
                          'A work window reads its own journal only; governance and the journal window (tag journal) read every window\'s.'),
     'journal.recap': ('本窗口最近几轮（全部见 agent-kit journal）：', 'This window\'s last turns (all of them: agent-kit journal):'),
-    'journal.brief': ('工作日志：{pages}。请读完给用户几句要点（各窗口做成了什么、用户做的决定、待关注的事），想看全文的打开那一页；'
-                      '再用 agent-kit journal --since {since} 回看：用户的纠正、长期要求和认可的做法，还没落成记忆、规范或规则的，用 agent-kit propose 交给治理窗口；'
-                      '承诺了却没进待办、反复被拦、记忆和实际做的不一致的，也一并交过去。',
-                      'Work log: {pages}. Brief the user in a few lines (what each window got done, the user\'s decisions, what needs attention), the page for the whole; '
-                      'then look back with agent-kit journal --since {since}: corrections, standing instructions and approved approaches not yet in memory, norms or rules go to governance with agent-kit propose, '
-                      'and so do promises missing from the to-dos, repeated blocks and memory that disagrees with what was done.'),
-    'journal.digest': ('本周简报在 {f}：读完给用户几句要点。', 'This week\'s digest is in {f}: brief the user in a few lines.'),
+    'journal.brief': ('今天的每日巡检到了（agent-kit inbox show {id}），昨天的工作日志在 {pages}。先给用户几句要点（各窗口做成了什么、用户做的决定、待关注的事）；再做巡检：记忆里的问题当场改掉（各窗口的记忆和全局记忆里的事实：格式、过期、重复、和日志里实际做的不一致），回看里用户说过、该长期留下的事实和决定记进记忆；要改规范、规则、登记表或策略的，每件写成一条简短的提议交给治理窗口（agent-kit propose，写清改什么、为什么、出处），不把日志原文转过去。做完关闭这件收件并写明改了什么。每天的工作只靠文件，不靠昨天的对话。', "Today's daily review is in (agent-kit inbox show {id}); yesterday's work log is {pages}. Brief the user in a few lines first (what each window got done, their decisions, what needs attention); then do the review: fix what is wrong in memory on the spot (every window's memory and the facts in global memory: format, expired, duplicates, what disagrees with what the journal shows was done), and write down the facts and decisions of the look-back that should last; what needs a change to the norms, the rules, the registry or the policy goes to governance as one short proposal each (agent-kit propose: what, why, where it came from), never the journal text itself. Close the item saying what changed. Each day's work rests on the files, not on yesterday's conversation."),
     'journal.week-seat': ('{seat}：{turns} 轮、{days} 天，改 {files} 个文件，提交 {commits}，没正常结束 {open}，被拦 {blocks}',
                           '{seat}: {turns} turns on {days} days, {files} files, {commits} commits, {open} cut off, {blocks} blocks'),
     'init.norms-restored': ('{f} 已恢复成接管前的原文（安装后你另加的内容保留在后面）', '{f} is back to the text it had before the take-over (what you added since is kept after it)'),

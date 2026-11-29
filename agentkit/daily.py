@@ -1,5 +1,5 @@
-"""The daily run (scheduled by the installer). Only the governance seat reviews; everything it needs is put
-into one inbox item, `daily-review`:
+"""The daily run (scheduled by the installer). One seat reviews: the journal seat (tag `journal`) when one
+is registered, else governance. Everything it needs is put into one inbox item, `daily-review`:
 
   norms          size and cleanliness, items that only exist as text (candidates for a rule), broken rule refs
   global memory  format, expired, failed verify, rules waiting for confirmation, rules that never fire
@@ -7,10 +7,11 @@ into one inbox item, `daily-review`:
                  (candidates for global memory)
   look-back      every seat's turns since the last run, from the journal (corrections and standing
                  instructions first, what came of each beside, the transcript to read): what should outlive
-                 the conversation becomes memory or norms. With a journal seat (tag `journal`) registered,
-                 that seat does the look-back and briefs the user; the review only says how many turns
+                 the conversation becomes memory or norms
   inbox          items open for more than a week
 
+The journal seat tidies memory itself (every window's and the global facts) and briefs the user; what is
+governance's (norms, rules, the registry, the policy) it hands over with `agent-kit propose`.
 Seats see their own to-do changes on their next message. The rule self-test and the weekly digest run too,
 and the journal's page for each finished day (see journal). Verify commands run only when the user approved them.
 """
@@ -100,16 +101,10 @@ def review():
 
 
 def lookback(per_seat=12):
-    """Every seat's turns since the last daily run (the watermark), from the journal. With a journal seat the
-    review names it and the count; the seat gets the whole look-back."""
+    """Every seat's turns since the last daily run (the watermark), from the journal."""
     st = store.read_json(store.state('daily.json'), {})
     LOOKBACK['until'] = time.time()
     last = st.get('read_from_unix') or st.get('run') or time.time() - 86400
-    LOOKBACK['since'] = last
-    reader = journal.reporter()
-    if reader:
-        n = len([r for r in journal.since(last) if r.get('prompt')])
-        return [t('review.lookback-journal', seat=seats.label(reader), n=n)] if n else []
     return journal.lookback(last, per_seat)
 
 
@@ -158,13 +153,13 @@ def prune_prompts(days=7):
             pl.unlink()
 
 
-def brief_reader(pages):
-    """The journal seat gets yesterday's page and the look-back to read, and to brief the user from."""
+def brief_reader(item, pages):
+    """The journal seat does the review: it is told where the review and yesterday's page are (and woken, with
+    a notify_command)."""
     reader = journal.reporter()
-    if not reader or not pages:
+    if not reader:
         return
-    since = journal.iso(LOOKBACK.get('since') or time.time() - 86400)
-    text = t('journal.brief', pages=', '.join(str(p) for p in pages[-3:]), since=since)
+    text = t('journal.brief', id=item, pages=', '.join(str(p) for p in pages[-3:]) or '-')
     govern.tell(reader, text)
     govern.push(reader, text)
 
@@ -183,7 +178,7 @@ def run(weekly_day=0):
     last = store.read_json(store.state('daily.json'), {})
     result = {'checked': store.now(), 'read_from_unix': LOOKBACK.get('until'), 'run': time.time(), 'todo': rows, 'selftest': fails, 'review': r, 'digest_unix': last.get('digest_unix', 0)}
     store.write_json(store.state('daily.json'), result)  # saved first: nothing below can lose today's results
-    govern.add('daily-review', review_text(r), dedupe='daily-review')
+    review_id = govern.add('daily-review', review_text(r), dedupe='daily-review')
     if fails:
         govern.add('selfcheck', t('daily.selfcheck') + ''.join(f'\n- {i} (want {e}): {ex}' for i, e, ex in fails[:20]),
                    dedupe='selfcheck')
@@ -202,7 +197,7 @@ def run(weekly_day=0):
         govern.digest()
         result['digest_unix'] = time.time()
         store.write_json(store.state('daily.json'), result)
-    brief_reader(journal.write_pages())
+    brief_reader(review_id, journal.write_pages())
     journal.prune()
     govern.rotate_blocks()
     govern.prune_errors()

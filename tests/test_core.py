@@ -1029,23 +1029,73 @@ class Core(Home):
         self.assertIn('change b', out)                                  # a new session of the window sees its last turns
 
     def test_journal_lookback_and_reader(self):
-        from agentkit import daily, govern, journal, seats, store
+        from agentkit import daily, govern, journal, store
         self.start()
         self.prompt('from now on keep replies short')
         self.stop('Will do.')
         review = daily.review()['lookback']
         self.assertTrue(any('keep replies short' in x for x in review))
         self.assertFalse((store.path('governance') / 'lookback').exists())   # the user's words stay out of git
-        reader = self.other('reader')
-        seats.admit(f'dir:{reader.resolve()}', 'journal', tags_=['journal'])
-        self.assertEqual(journal.reporter(), f'dir:{reader.resolve()}')
-        self.assertTrue(any('does the look-back' in x for x in daily.lookback()))
+
+    def test_the_journal_window_does_the_daily_review_and_tidies_memory(self):
+        """One writer each: the journal window reads the day, reviews and tidies memory (the facts); the norms,
+        the rules, the registry and the policy stay governance's, which no longer gets the daily review."""
+        from agentkit import daily, govern, journal, memory, seats, store
+        self.policy(scope_temp=['~/.claude/jobs/'])  # the test's folders live in the system temp directory
+        self.start()
+        self.govern_here()
+        self.prompt('we decided to keep the cache for a week')
+        self.stop('Noted.')
+        reader, lab = self.other('reader'), self.other('lab')
+        seats.admit(f'dir:{reader.resolve()}', 'daily journal and review', tags_=['journal', 'readonly'])
+        seats.admit(f'dir:{lab.resolve()}', 'lab')
+        me = f'dir:{reader.resolve()}'
+        self.assertEqual(journal.reporter(), me)
         yesterday = journal.days_back(2)[1]
         journal.append(dict(journal.records(store.today())[0], start=f'{yesterday}T10:00:00'), yesterday)
+        self.start('s3', lab)
+        code, out, err = self.cli('propose', 'the cache is kept for a week', '--kind', 'memory', cwd=lab,
+                                  env={'CLAUDE_CODE_SESSION_ID': 's3'})
+        self.assertEqual(code, 0, out + err)
         daily.run()
-        self.assertTrue(journal.page_file(yesterday).exists())
-        box = store.read_json(govern.seatbox(f'dir:{reader.resolve()}'))
-        self.assertTrue(any('Work log' in x['text'] and str(journal.page_file(yesterday)) in x['text'] for x in box['items']))
+        review = next(x for x in govern.open_items() if x['kind'] == 'daily-review')
+        self.assertIn('keep the cache for a week', review['text'])         # the whole look-back is in its review
+        mine = {x['kind'] for x in govern.items_for(me, False)}
+        self.assertEqual(mine, {'daily-review', 'digest', 'proposal'})     # the review, the digest, memory proposals
+        theirs = {x['kind'] for x in govern.items_for(self.me(), True)}
+        self.assertFalse(theirs & {'daily-review', 'digest'})              # governance gets no daily routine
+        box = store.read_json(govern.seatbox(me))
+        self.assertTrue(any(review['id'] in x['text'] and str(journal.page_file(yesterday)) in x['text'] for x in box['items']))
+        out, _, _ = self.start('s2', reader)
+        self.assertIn(review['id'], out)                                   # it sees its items when it starts
+        # memory: every window's and the global facts, written directly
+        fact = 'see the note\n'
+        lab_note = memory.seat_dir(f'dir:{lab.resolve()}') / 'cache.md'
+        for path, text, want in (
+                (lab_note, fact, 0),
+                (memory.global_dir() / 'cache.md', fact, 0),
+                (memory.global_dir() / 'never.md', '---\nname: never\nwhen:\n  event: shell\naction: block\n---\nno\n', 2),
+                (store.path('norms.md'), fact, 2), (store.path('policy.json'), '{}', 2), (store.path('seats.json'), '{}', 2),
+                (memory.seat_home(f'dir:{lab.resolve()}') / 'todo.md', fact, 2),    # a window's to-dos are its own
+                (self.project / 'x.py', fact, 2)):                                  # and no project work
+            _, err, code = self.run_hook('claude', self.claude('PreToolUse', 's2', reader, tool_name='Write',
+                                                               tool_input={'file_path': str(path), 'content': text}))
+            self.assertEqual(code, want, f'{path} {err}')
+        rule = memory.global_dir() / 'held.md'
+        rule.write_text('---\nname: held\ndescription: a rule\nwhen:\n  event: shell\n  pattern: zzz\naction: remind\n---\nno\n')
+        _, _, code = self.run_hook('claude', self.claude('PreToolUse', 's2', reader, tool_name='Write',
+                                                         tool_input={'file_path': str(rule), 'content': fact}))
+        self.assertEqual(code, 2)                                          # an entry that is a rule is governance's
+        for cmd, want in ((f'agent-kit inbox close {review["id"]} --left done --note tidied', 0),
+                          ('agent-kit memory promote cache.md', 0), ('agent-kit transcript lab', 0),
+                          ('agent-kit propose "the norm on replies is too long"', 0),
+                          ('agent-kit seat admit lab', 2), ('agent-kit tell lab hi', 2), ('agent-kit todo approve x', 2),
+                          (f'rm {rule}', 2), (f'rm {lab_note}', 0)):
+            _, err, code = self.bash(cmd, 's2', reader)
+            self.assertEqual(code, want, cmd + err)
+        other = govern.add('selfcheck', 'a rule no longer blocks')
+        _, _, code = self.bash(f'agent-kit inbox close {other} --left reason --note x', 's2', reader)
+        self.assertEqual(code, 2)                                          # the rest of the inbox is governance's
 
     def test_journal_window_reads_its_own(self):
         self.start()

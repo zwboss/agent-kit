@@ -112,9 +112,28 @@ line at the end of a turn when config `show_background` is on.
 
 What each window did is in the journal, written by the hooks at the end of every turn (nothing to write
 yourself): `agent-kit journal` (today; `yesterday`, a date, `--detail`, `--since <time>`). A work window
-reads its own; governance and a window tagged `journal` read every window's. The window tagged `journal`
-gets yesterday's page from the daily run: brief the user in a few lines (what got done, their decisions,
-what needs attention), then look back and hand what should be kept to governance with `agent-kit propose`.
+reads its own; governance and a window tagged `journal` read every window's.
+
+## The journal window (tag `journal`)
+
+It takes what is daily and takes a lot of reading, so that governance's context stays small. Once a day
+the daily run hands it the `daily-review` item and yesterday's page (`agent-kit inbox show <id>`):
+
+1. Brief the user in a few lines: what each window got done, their decisions, what needs attention
+   (governance's backlog included).
+2. Do the review. Memory is yours to fix on the spot: every window's entries and the facts in global memory
+   (format, expired, duplicates, what disagrees with what the journal shows was done; promote a fact several
+   windows share with `agent-kit memory promote <file>`; write down the facts and decisions of the look-back
+   that should last). When unsure whether a window's fact holds, read what it said (`agent-kit transcript
+   <window>`), then ask the user.
+3. What needs a change to the norms, a rule (a global entry with a trigger is one), the registry or the
+   policy is governance's: one short proposal each (`agent-kit propose "<what, why, where it came from>"`),
+   never the journal text itself. Proposals windows make for memory (`--kind memory`) are yours.
+4. Close the item saying what changed (`agent-kit inbox close <id> --left done --note …`); the weekly
+   digest is yours to relay the same way.
+
+No project work, no rules, no registering windows, no telling other windows. Each day's work rests on the
+files, not on yesterday's conversation: the conversation can be cleared every day.
 
 A new window without a duty (once there is a governance window): after the user's first request, draft one
 line of duty, ask the user once with options, then `agent-kit seat propose-duty "<duty>" --quote "<their words>"`.
@@ -124,7 +143,8 @@ line of duty, ask the user once with options, then `agent-kit seat propose-duty 
 - **0** (the default): no governance window. Every window looks after itself; end-of-turn checks remind
   instead of sending you back.
 - **1**: the user named a governance window (`agent-kit seat governance --quote "<their words>"` in that
-  window). It lands norms and global memory and runs the daily review; other windows propose. A governance
+  window). It lands norms and rules and registers windows; other windows propose. The daily review is the
+  journal window's when one is registered (tag `journal`), else governance's. A governance
   window known by its project directory is that one session: another window in the project is a work window.
 - **2**: policy `strict`: windows not yet admitted are read-only (asking, messaging and searching still work).
 
@@ -137,10 +157,11 @@ saying that action and not its opposite. This guards against slips; it is not au
 It governs only: no project work. Its inbox is shown at each message (`agent-kit inbox`); blocking items
 first; each closes by naming what it left behind (`--left memory:<file> | norm:<file> | seat:<id> | todo:<file>#<text> | reason --note …`).
 
-- **daily-review** (once a day, or `/agent-kit:review`): norms, global memory, every window's memory,
-  inbox items older than a week, and a look-back over every window's turns since the last review, from the
-  journal (`agent-kit journal --since <time>`; with a window tagged `journal`, that window does it and
-  proposes what to keep): turn what should outlive the conversation into memory, norms or rules. Promote
+- **daily-review** (once a day, or `/agent-kit:review`; with a window tagged `journal` it is that window's
+  and never shown here, and governance reads no journal: it decides the short proposals that window sends):
+  norms, global memory, every window's memory, inbox items older than a week, and a look-back over every
+  window's turns since the last review, from the journal (`agent-kit journal --since <time>`): turn what
+  should outlive the conversation into memory, norms or rules. Promote
   facts several windows share (`agent-kit memory promote <file>`); when unsure whether a window's fact still
   holds, read what it said (`agent-kit transcript <window>`), and ask the user if that does not settle it.
 - **error / escalate**: give each mistake its kind (`agent-kit error classify <id> <rule-or-key>`), find the

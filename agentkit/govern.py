@@ -141,6 +141,27 @@ def seatbox(seat):
     return seat_home(seat) / 'inbox.json'
 
 
+REVIEW_KINDS = ('daily-review', 'digest')  # the journal seat's, when one is registered
+
+
+def items_for(seat, governance):
+    """The open inbox items a seat works on: the daily review and the digest go to the journal seat when one
+    is registered, everything else (and those two without one) to governance."""
+    from . import journal
+    reader = journal.reporter()
+    items = open_items()
+    if reader and seat == reader:
+        return [x for x in items if for_review(x)]
+    if not governance:
+        return []
+    return [x for x in items if not reader or not for_review(x)]
+
+
+def for_review(item):
+    """The daily review, the digest, and what windows propose for memory: the journal seat's work."""
+    return item['kind'] in REVIEW_KINDS or (item['kind'] == 'proposal' and item.get('text', '').startswith('[memory]'))
+
+
 def tell(seat, text, ref=''):
     """A line for a seat, shown in its context at its next message (never typed into its window)."""
     from . import activity
@@ -424,8 +445,6 @@ def digest():
     store.write_text(f, text + '\n')
     add('digest', text, dedupe=f'digest:{store.today()}')
     store.commit('digest', 'agent-kit', [f])
-    if journal.reporter():  # the journal seat briefs the user with it
-        tell(journal.reporter(), t('journal.digest', f=f))
     return text
 
 
