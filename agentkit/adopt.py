@@ -196,10 +196,11 @@ def restore_jobs():
 # ------------------------------------------------------------------ checks and acceptance
 
 def run(cmd, timeout=900):
+    """(exit code, the whole output)."""
     try:
         p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
                            cwd=str(Path.home()))
-        return p.returncode, (p.stdout + p.stderr).strip()[-600:]
+        return p.returncode, (p.stdout + p.stderr).strip()
     except subprocess.TimeoutExpired:
         return -1, '(timeout)'
 
@@ -210,7 +211,13 @@ def checks():
 
 
 def acceptance():
-    return [(c, *run(c)) for c in spec().get('acceptance') or []]
+    return [(c, code, out[-600:]) for c in spec().get('acceptance') or [] for code, out in [run(c)]]
+
+
+def failing_lines(output, limit=20):
+    """The lines of a check's output that do not say OK (a self-check prints one line per check)."""
+    lines = [x for x in output.splitlines() if x.strip() and not re.match(r'\s*(OK|ok|PASS|pass)\b', x)]
+    return lines[:limit]
 
 
 # ------------------------------------------------------------------ preview

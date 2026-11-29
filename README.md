@@ -68,7 +68,7 @@ same command: keep a profile directory with your `policy.json`, `config.json` an
 | `hooks` | Claude hook commands containing these strings come out of settings.json in the same write that puts agent-kit's in: no window is ever without hooks, none runs both | they go back |
 | `todos` | a to-do file with one `## <window>` section per window is split into the windows' to-dos (an unknown section goes to governance); verify commands wait for one approval by the user | the windows' files stay in the data directory |
 | `jobs` | `launchd:<label>` or `systemd:<unit>` scheduled jobs the daily run replaces are stopped | started again |
-| `checks` | commands the daily run executes as self-checks; a failure lands in the governance inbox | – |
+| `checks` | commands the daily run executes as self-checks; a failure lands in the governance inbox with the lines that do not say OK, the whole output kept in a file | – |
 | `acceptance` | commands run right after the install; if one fails, the install is undone at once | – |
 
 A profile's `config.json` can answer the two questions (`"init": {"manage": true, "daily": "07:50"}`), and
@@ -93,7 +93,7 @@ Three layers, highest first; on a conflict the higher one wins and governance fi
 | Written by | the governance window (a project's own file: that project's windows) | the governance window | that window |
 | Holds for | every window | every window | that window |
 | Shows up | loaded by the harness itself, in full | the index next to the norms; entries with a trigger when it fires, as a reminder or a block | that window's index, at start and after compaction |
-| Kept true by | daily review: what enforces each norm, text-only norms | daily review: expired, failed verify, rules that never fire, rules waiting for your OK | daily review: expired, rule-like lines, facts several windows share (promoted to global) |
+| Kept true by | daily review: what enforces each norm, text-only norms when that set changes | daily review: expired, failed verify, rules that never fire, rules waiting for your OK | daily review: expired, rule-like lines, facts several windows share (promoted to global) |
 
 **Rules are global memory with a trigger.** One Markdown file each, Hookify-style: `when` (an event plus a
 regex, conditions or paths), `action` (`remind` or `block`), the three registry fields, examples that must

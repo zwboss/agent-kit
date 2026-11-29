@@ -917,6 +917,29 @@ class Core(Home):
         self.policy(norms_size_exempt=[str(big)])
         self.assertEqual([x for x in norms.problems(big, 'project') if 'over the limit' in x], [])
 
+    def test_the_daily_review_says_text_only_norms_once_and_shows_failing_checks(self):
+        self.start()
+        self.govern_here()
+        from agentkit import daily, govern, norms, store
+        norms.global_file().write_text('# Norms\n- Think about the real need first.\n- Ask before deleting data.\n')
+        first = daily.review()['norms']
+        self.assertTrue(any('2 now, 2 added' in x for x in first))
+        self.assertFalse([x for x in daily.review()['norms'] if 'only as text' in x])   # the same set: not again
+        norms.global_file().write_text(norms.global_file().read_text() + '- Keep the change small.\n')
+        again = [x for x in daily.review()['norms'] if 'only as text' in x]
+        self.assertTrue(again and '+ Keep the change small.' in again[0] and '1 added' in again[0])
+        script = self.tmp / 'checks.sh'
+        script.write_text('echo "OK   first"\n' + ''.join(f'echo "OK   check {i}"\n' for i in range(80))
+                          + 'echo "FAIL disk mount: not mounted"\necho "OK   last"\nexit 1\n')
+        self.policy(adopt={'checks': [f'bash {script}']})
+        daily.run()
+        item = next(x for x in govern.open_items() if x['kind'] == 'selfcheck' and 'adopt.checks' in x['text'])
+        self.assertIn('FAIL disk mount: not mounted', item['text'])     # the failing line, however long the output
+        self.assertNotIn('OK   check 5', item['text'])
+        log = store.state('checks', f'{store.today()}.log')
+        self.assertIn(str(log), item['text'])
+        self.assertIn('OK   check 79', log.read_text())                  # the whole output is kept
+
     def test_daily_run(self):
         self.start()
         from agentkit import daily, govern, store, todo

@@ -68,9 +68,14 @@ def review():
         out['norms'] += norms.problems(norms.global_file(), 'global')
         cov = norms.coverage()
         out['norms'] += [t('review.norm-missing', id=r.id, norm=norms.phrase(r)) for r in norms.orphans()]
-        text_only = [r for r in cov if r['force'] == 'text']
-        if text_only:
-            out['norms'].append(t('review.norm-text', n=len(text_only)) + ''.join(f"\n    - {r['text'][:100]}" for r in text_only[:8]))
+        text_only = sorted({r['text'][:200] for r in cov if r['force'] == 'text'})
+        seen = store.read_json(store.state('norms-text-only.json'), {}).get('norms')
+        added = [x for x in text_only if seen is None or x not in seen]
+        gone = [x for x in seen or [] if x not in text_only]
+        if added or gone:  # the same text-only norms are not reported again every day; doctor lists them all
+            out['norms'].append(t('review.norm-text', n=len(text_only), added=len(added), gone=len(gone))
+                                + ''.join(f"\n    + {x[:100]}" for x in added[:8]) + ''.join(f"\n    - {x[:100]}" for x in gone[:8]))
+        store.write_json(store.state('norms-text-only.json'), {'norms': text_only})
     if config.feature('memory'):
         out['global'] += store_findings(memory.global_dir(), 'global')
         hits = rule_hits()
@@ -189,7 +194,10 @@ def run(weekly_day=0):
     result['checks'] = [dict(cmd=c, code=code) for c, code, _ in checked]
     store.write_json(store.state('daily.json'), result)
     if failed:
-        govern.add('selfcheck', t('daily.checks') + ''.join(f'\n- {c} (exit {code}): {tail[-300:]}' for c, code, tail in failed),
+        log = store.state('checks', f'{store.today()}.log')  # the whole output: the inbox gets the failing lines
+        store.write_text(log, ''.join(f'$ {c}\n(exit {code})\n{out}\n\n' for c, code, out in checked))
+        govern.add('selfcheck', t('daily.checks', log=log) + ''.join(
+            f'\n- {c} (exit {code}):' + ''.join(f'\n    {x[:200]}' for x in adopt.failing_lines(out)) for c, code, out in failed),
                    dedupe='checks')
     if time.localtime().tm_wday == weekly_day or time.time() - last.get('digest_unix', 0) > 8 * 86400:
         govern.digest()
