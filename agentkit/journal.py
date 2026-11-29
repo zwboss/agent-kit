@@ -354,7 +354,8 @@ def render(day, seat=None, detail=False):
         by_seat.setdefault(r.get('seat', ''), []).append(r)
     files = {(r.get('project'), w) for r in rows for w in r.get('writes') or []}
     lines = [t('journal.title', day=day), '',
-             t('journal.totals', seats=len(by_seat), turns=len(rows), open=sum(1 for r in rows if r['status'] != 'done'),
+             t('journal.totals', seats=len(by_seat), turns=len(rows), running=sum(1 for r in rows if r['status'] == 'open'),
+               open=sum(1 for r in rows if r['status'] == 'interrupted'),
                files=len(files), commits=sum(r.get('commits', 0) for r in rows),
                pushes=sum(1 for r in rows if r.get('pushed')), blocks=sum(sum((r.get('blocks') or {}).values()) for r in rows),
                errors=len({e for r in rows for e in r.get('errors') or []}))]
@@ -431,7 +432,7 @@ def week(ts):
         by.setdefault(r.get('seat', ''), []).append(r)
     return [t('journal.week-seat', seat=seats.label(s_), turns=len(rs), days=len({r['start'][:10] for r in rs}),
               files=len({w for r in rs for w in r.get('writes') or []}), commits=sum(r.get('commits', 0) for r in rs),
-              open=sum(1 for r in rs if r['status'] != 'done'), blocks=sum(sum((r.get('blocks') or {}).values()) for r in rs))
+              open=sum(1 for r in rs if r['status'] == 'interrupted'), blocks=sum(sum((r.get('blocks') or {}).values()) for r in rs))
             for s_, rs in sorted(by.items(), key=lambda kv: -len(kv[1]))]
 
 

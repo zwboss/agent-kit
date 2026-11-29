@@ -19,10 +19,24 @@ WRAPPERS = {'nohup', 'time', 'nice', 'exec', 'builtin', 'stdbuf', 'caffeinate', 
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 
 
+DATA_READERS = {'cat', 'tee'}  # a here-document they are given is text they copy, never something they run
+
+
 class Cmd:
-    def __init__(self, argv, redirects, sep, raw, opaque=False):
+    def __init__(self, argv, redirects, sep, raw, opaque=False, bodies=()):
         self.argv, self.redirects, self.sep, self.raw, self.opaque = argv, redirects, sep, raw, opaque
+        self.bodies = list(bodies)  # its here-documents
         self.remote = ''  # the host, for a command an ssh line runs there
+
+    @property
+    def code_text(self):
+        """The text a command may act on: its words, and its here-documents unless it only copies them."""
+        if self.name not in DATA_READERS:
+            return self.raw
+        text = self.raw
+        for b in self.bodies:
+            text = text.replace(b, ' ')
+        return text
 
     @property
     def name(self):
@@ -225,7 +239,7 @@ def commands(cmd, depth=0):
     def flush(sep):
         if argv or redirects:
             raw = ' '.join(argv + [t for _, t in redirects] + extra)
-            out.append(Cmd(_unwrap(list(argv)), list(redirects), sep, raw, SUBST in raw))
+            out.append(Cmd(_unwrap(list(argv)), list(redirects), sep, raw, SUBST in raw, extra))
 
     while i < len(tokens):
         tok = tokens[i]
@@ -413,6 +427,9 @@ def simple_read_only(c, extra=()):
         return not any(a in ('-C', '--compile') for a in w)
     if name == 'command':
         return True  # only `command -v|-V` reaches here
+    if name == 'plutil':
+        return bool({'-p', '-lint', '-help'} & set(w)) and not \
+            {'-convert', '-insert', '-replace', '-remove', '-extract', '-o', '-create'} & set(w)
     if name == 'case':
         return False
     if name == 'agent-kit':

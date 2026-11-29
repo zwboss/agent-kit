@@ -213,11 +213,11 @@ def shell_touches(cmd, guarded, cwd, skip=None, also=None):
         if (skip and skip(c) and not c.opaque) or (c.name in shell.KNOWN_ARGS and not c.opaque) or \
                 shell.python_reads_only(c) or shell.python_writes_known(c):
             continue  # the paths such a command changes are known: a path it only reads or quotes is fine
-        h = str(store.home())
+        h, text = str(store.home()), c.code_text
         for g in guarded:  # a guarded path written with ~ or $HOME inside quotes or a script
             short = g.rstrip('/').replace(str(Path.home()), '~')
-            if g.rstrip('/') in c.raw or (short != g.rstrip('/') and short in c.raw) or \
-                    (g.startswith(h) and g.rstrip('/').replace(h, '$AGENT_KIT_HOME') in c.raw):
+            if g.rstrip('/') in text or (short != g.rstrip('/') and short in text) or \
+                    (g.startswith(h) and g.rstrip('/').replace(h, '$AGENT_KIT_HOME') in text):
                 hits.append(g)
     return list(dict.fromkeys(hits))
 

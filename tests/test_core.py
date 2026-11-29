@@ -1017,6 +1017,7 @@ class Core(Home):
         self.prompt('change b')
         self.write(self.project / 'b.py')
         self.assertEqual(journal.turns(store.today())[0]['status'], 'open')   # read live from the session state
+        self.assertIn('(1 running, 0 cut off)', journal.render(store.today()))   # running is not cut off
         self.prompt('and now c')                                        # no stop came: the turn was cut off
         self.policy(patterns={'retraction': 'zzz'})
         rows = journal.records(store.today())
@@ -1109,8 +1110,11 @@ class Core(Home):
         self.assertIn('read-only window', err)
         _, _, code = self.write(self.tmp / 'home' / '.claude' / 'jobs' / 'a.txt', 's2', reader, post=False)
         self.assertEqual(code, 0)
-        _, _, code = self.bash('agent-kit journal --detail', 's2', reader)
-        self.assertEqual(code, 0)
+        for cmd in ('agent-kit journal --detail', 'plutil -p ~/Library/LaunchAgents/x.plist', 'plutil -lint a.plist'):
+            _, err, code = self.bash(cmd, 's2', reader)
+            self.assertEqual(code, 0, cmd + err)
+        _, _, code = self.bash(f'plutil -convert xml1 {reader}/a.plist', 's2', reader)
+        self.assertEqual(code, 2)
 
     def test_a_script_quoting_an_internal_path_is_not_writing_it(self):
         self.start()
@@ -1121,7 +1125,9 @@ class Core(Home):
                 (f"python3 - <<'EOF'\nwith open('notes.md', 'w') as f:\n    f.write('see {state}')\nEOF", 0),
                 (f"python3 - <<'EOF'\nfrom pathlib import Path\nimport os\np = Path(os.path.expanduser('{state}/x'))\np.write_text('')\nEOF", 2),  # a target it cannot tell
                 (f"python3 - <<'EOF'\nimport json\njson.dump({{}}, open(make('{state}'), 'w'))\nEOF", 2),
-                (f'readlink -f $(which agent-kit); ls {state}', 0)):               # a substitution earlier on the line
+                (f'readlink -f $(which agent-kit); ls {state}', 0),                # a substitution earlier on the line
+                (f"cat > notes.md <<'EOF'\nthe pages live in {state} and the policy in ~/.agent-kit/policy.json\nEOF", 0),
+                (f"bash <<'EOF'\nrm -rf {state}\nEOF", 2)):                    # a here-document a shell runs is code
             _, err, code = self.bash(cmd)
             self.assertEqual(code, want, cmd + err)
 

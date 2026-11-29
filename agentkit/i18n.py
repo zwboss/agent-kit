@@ -350,8 +350,8 @@ M = {
     'rule.readonly-scope': ('只读窗口（标签 readonly）', 'a read-only window (tag readonly)'),
     # journal
     'journal.title': ('# 工作日志 {day}', '# Work log {day}'),
-    'journal.totals': ('{seats} 个窗口 · {turns} 轮（未正常结束 {open}）· 改 {files} 个文件 · 提交 {commits} · 推送 {pushes} · 拦截 {blocks} · 纠错 {errors}',
-                       '{seats} windows · {turns} turns ({open} not ended normally) · {files} files changed · {commits} commits · {pushes} pushes · {blocks} blocks · {errors} mistakes'),
+    'journal.totals': ('{seats} 个窗口 · {turns} 轮（进行中 {running}，没有正常结束 {open}）· 改 {files} 个文件 · 提交 {commits} · 推送 {pushes} · 拦截 {blocks} · 纠错 {errors}',
+                       '{seats} windows · {turns} turns ({running} running, {open} cut off) · {files} files changed · {commits} commits · {pushes} pushes · {blocks} blocks · {errors} mistakes'),
     'journal.attention': ('## 待关注', '## Needs attention'),
     'journal.att-correction': ('[纠正] {seat} {time}「{text}」{err}', '[correction] {seat} {time} "{text}" {err}'),
     'journal.att-open': ('[没有正常结束] {seat} {time}「{text}」：动过东西，确认一下收尾', '[cut off] {seat} {time} "{text}": it changed things, check how it ended'),
