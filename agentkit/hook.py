@@ -555,7 +555,9 @@ def shell_effects(cmd, s, ctx):
         s['pushed'], s['ci_checked'] = True, False
     if re.search(r'\bgh run (?:watch|view|list)\b|\bgh pr checks\b|\bci-status\b', cmd):
         said = json.dumps(ctx.get('response'), ensure_ascii=False) if ctx.get('response') is not None else ''
-        if not said or (re.search(r'\bsuccess|\bpass(?:ed)?\b|✓', said, re.I) and not re.search(r'\bfail|\berror\b', said, re.I)):
+        # a CI tool's verdict, not a word anywhere in the output (a commit message printed with it may say "failed")
+        bad = r':\s*(?:failure|failed|cancelled|timed[_ ]out|action_required)\b|✗|\bX\s+\S+.*\bfailed\b|^\s*fail\b'
+        if not said or (re.search(r'\bsuccess|\bpass(?:ed)?\b|✓', said, re.I) and not re.search(bad, said, re.I | re.M)):
             s['ci_checked'] = True  # without the command's answer (Antigravity) a check counts as done
     for c, here in shell.walk(cmd, ctx.get('cwd', '')):
         sub = [a for a in c.argv[1:] if not a.startswith('-')][:2] if c.name == 'agent-kit' else []

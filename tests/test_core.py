@@ -534,6 +534,13 @@ class Core(Home):
         self.assertFalse(session.load('s1')['pushed'])
         self.bash('git -C repo push origin main', post=True)
         self.assertTrue(session.load('s1')['pushed'])
+        # a CI check in the same command as a push whose message says "failed": the verdict counts, not the word
+        cmd = "git commit -qm 'a failed check shows its lines' && git push -q origin main && ci-status --wait 600 HEAD"
+        for out, checked in (("abc1234 a failed check shows its lines\nabc1234 test: success  https://ci/1", True),
+                             ("abc1234 a failed check shows its lines\nabc1234 test: failure  https://ci/1", False)):
+            self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash', tool_input={'command': cmd},
+                                                tool_response={'stdout': out, 'stderr': ''}))
+            self.assertEqual(session.load('s1')['ci_checked'], checked, out)
 
     def test_escalation_after_landing(self):
         self.start()
