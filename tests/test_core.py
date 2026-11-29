@@ -1168,6 +1168,37 @@ class Core(Home):
         _, _, code = self.stop('ok')
         self.assertEqual(code, 0)
 
+    def test_a_window_is_renamed_with_everything_it_has(self):
+        from agentkit import govern, journal, memory, seats, session, store, todo
+        reg = self.tmp / 'windows.json'
+        reg.write_text(json.dumps({'ops': {'duty': 'engine and machine work', 'scope': [str(self.project)]}}))
+        self.policy(seat_registry_import=str(reg), governance_seat='gov', permissions={'ops': ['ops']})
+        self.start('s2', self.project, seat_env='ops')
+        self.prompt('keep the engine running', 's2')
+        self.stop('ok', 's2')
+        (memory.seat_dir('name:ops') / 'engine.md').write_text('---\nname: engine\ndescription: x\nmetadata:\n  type: fact\n---\nfact\n')
+        todo.file_of('name:ops').write_text('- [ ] restart the feed\n  waiting: user\n')
+        iid = govern.add('proposal', 'from ops', 'name:ops')
+        with store.update_json(store.path(seats.REGISTRY)) as r:   # what the registry kept before
+            r.setdefault('seats', {})['name:ops'] = {'duty': 'engine and machine work'}
+        os.environ['AGENT_KIT_SEAT'] = 'gov'
+        self.start('s9', self.other('gov'), seat_env='gov')
+        code, out, err = self.cli('seat', 'rename', 'ops', '--to', 'engine', env={'CLAUDE_CODE_SESSION_ID': 's9'})
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(str(reg), out)                                       # the imported registry still says ops
+        self.assertTrue((memory.seat_dir('name:engine') / 'engine.md').exists())
+        self.assertIn('restart the feed', todo.file_of('name:engine').read_text())
+        self.assertFalse(store.path('seats', memory.seat_key('name:ops')).exists())
+        self.assertEqual(session.load('s2')['seat'], 'name:engine')       # the running window is the new one at once
+        self.assertEqual(next(x for x in govern.open_items() if x['id'] == iid)['seat'], 'name:engine')
+        self.assertEqual(store.read_json(store.path('policy.json'))['permissions'], {'ops': ['engine']})
+        self.assertEqual({r['seat'] for r in journal.records(store.today())} & {'name:ops'}, set())
+        code, out, _ = self.cli('seat', 'rename', 'gov', '--to', 'engine', env={'CLAUDE_CODE_SESSION_ID': 's9'})
+        self.assertEqual(code, 1, out)                                      # a name that is taken
+        self.start('s3', self.project, seat_env='lab')
+        _, err, code = self.bash('agent-kit seat rename engine --to x', 's3')
+        self.assertEqual(code, 2)                                          # governance's command
+
     def test_governance_keeps_to_its_scope_once_it_has_one(self):
         """Governance sets direction and hands work out: with a scope registered (the agent-kit data, the rules) it
         does not do a window's work itself; without one nothing changes."""

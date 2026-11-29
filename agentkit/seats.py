@@ -235,6 +235,83 @@ def drop(seat):
     store.commit(f'seats: drop {label(seat)}', 'governance', [store.path(REGISTRY)])
 
 
+def rename(old, new):
+    """A window gets another name: its registry entry, its folder (memory, to-dos, notices), its sessions, the
+    inbox and mistake records, the policy's governance seat and permissions, the background log and the journal
+    move with it. Returns what still names the old one outside agent-kit (the imported registry), for the caller
+    to change. Refused when the new name is taken."""
+    import json as _json
+    import shutil
+    from . import memory
+    if not (old.startswith('name:') and new.startswith('name:')) or old == new:
+        raise ValueError('rename takes two window names')
+    reg = registry()
+    if new in reg['seats'] or memory.seat_home(new).exists() and any(memory.seat_home(new).iterdir()) and \
+            set(p.name for p in memory.seat_home(new).iterdir()) != {'seat.json'}:
+        raise ValueError(f'{label(new)} is already a window')
+    with store.update_json(store.path(REGISTRY)) as r:
+        for part in ('seats', 'pending'):
+            if old in r.setdefault(part, {}):
+                r[part][new] = r[part].pop(old)
+        if r.get('governance') == old:
+            r['governance'] = new
+    src = store.path('seats', memory.seat_key(old))
+    dst = store.path('seats', memory.seat_key(new))
+    if src.exists():
+        if dst.exists():
+            shutil.rmtree(dst)  # only its seat.json, created by a lookup of the new name
+        src.rename(dst)
+    store.write_json(dst / 'seat.json', {'seat': new})
+    for f in store.state('sessions').glob('*.json') if store.state('sessions').exists() else []:
+        s = store.read_json(f, {})
+        if s.get('seat') == old:
+            s['seat'] = new
+            if (s.get('j') or {}).get('seat') == old:
+                s['j']['seat'] = new
+            store.write_json(f, s)
+    for parts in (('governance', 'inbox.json'), ('governance', 'errors.json')):
+        p = store.path(*parts)
+        if p.exists():
+            with store.update_json(p) as d:
+                for it in d.get('items', []):
+                    if it.get('seat') == old:
+                        it['seat'] = new
+                    if it.get('ref') == old:
+                        it['ref'] = new
+    pol = store.path('policy.json')
+    if pol.exists():
+        with store.update_json(pol) as d:
+            short_old, short_new = old[5:], new[5:]
+            if d.get('governance_seat') in (old, short_old):
+                d['governance_seat'] = short_new if d['governance_seat'] == short_old else new
+            for k, who in (d.get('permissions') or {}).items():
+                if isinstance(who, list):
+                    d['permissions'][k] = [short_new if w == short_old else new if w == old else w for w in who]
+    logs = [store.state('activity.jsonl')] + sorted(store.state('journal').glob('*.jsonl') if store.state('journal').exists() else [])
+    for f in logs:
+        if not f.exists():
+            continue
+        with store.locked(f):
+            lines = []
+            for line in f.read_text(errors='replace').splitlines():
+                try:
+                    row = _json.loads(line)
+                except ValueError:
+                    lines.append(line)
+                    continue
+                if row.get('seat') == old:
+                    row['seat'] = new
+                lines.append(_json.dumps(row, ensure_ascii=False))
+            store.write_text(f, '\n'.join(lines) + ('\n' if lines else ''))
+    store.commit(f'seats: {label(old)} is now {label(new)}', 'governance', [store.path(REGISTRY), store.path('seats'),
+                                                                          store.path('governance'), pol])
+    src_reg = config.policy().get('seat_registry_import') or ''
+    left = []
+    if src_reg and old[5:] in store.read_json(config.expand(src_reg), {}):
+        left.append(str(config.expand(src_reg)))
+    return left
+
+
 def set_governance(seat, by='user', session_id=''):
     """The user names the governance seat (tier 1 from now on). For a project directory, the session that
     asked is recorded: another window opened in the same project is a work window."""

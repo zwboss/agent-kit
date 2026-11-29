@@ -254,6 +254,18 @@ def cmd_seat(a):
             return 1
         seats.admit(seat, a.duty or '', [], by='user', scope_=scope, session_id=pending_session(seat))
         govern_close_admit(seat)
+    elif a.action == 'rename':  # agent-kit seat rename <old> --to <new>
+        if not a.to:
+            print(t('seat.rename-usage'))
+            return 1
+        try:
+            left = seats.rename(seat, resolve_seat(a.to) if ':' in a.to else f'name:{a.to}')
+        except ValueError as error:
+            print(error)
+            return 1
+        print(t('seat.renamed', old=seats.label(seat), new=a.to))
+        if left:
+            print(t('seat.rename-left', files=', '.join(left), old=seat[5:], new=a.to))
     elif a.action == 'drop':
         seats.drop(seat)
         g = seats.governance()
@@ -588,12 +600,14 @@ def main(argv=None):
     p.add_argument('key', nargs='?')
     p.add_argument('--text', default='')
     p = sub.add_parser('seat')
-    p.add_argument('action', nargs='?', choices=['list', 'admit', 'approve', 'drop', 'duty', 'governance', 'new', 'propose-duty'])
+    p.add_argument('action', nargs='?', choices=['list', 'admit', 'approve', 'drop', 'duty', 'governance', 'new', 'propose-duty',
+                                                 'rename'])
     p.add_argument('seat', nargs='?')
     p.add_argument('--duty')
     p.add_argument('--tags')
     p.add_argument('--scope')
     p.add_argument('--read-scope', dest='read_scope', help='directories outside the scope it takes inputs from')
+    p.add_argument('--to', help='rename: the new name')
     p.add_argument('--harness')
     p.add_argument('--quote', default='')
     p = sub.add_parser('grant')

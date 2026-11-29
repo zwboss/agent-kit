@@ -182,6 +182,7 @@ agent-kit norms list                  each norm and its real strength
 agent-kit propose "<what and why>"    a window hands something to governance (--kind crossseat: work for another window)
 agent-kit seat governance             name this window the governance window (tier 1), with the user's words
 agent-kit seat new <name> --duty …    governance registers a window before it opens and prints how to start it
+agent-kit seat rename <old> --to <new>  governance renames a window; its memory, to-dos, sessions and records move with it
 agent-kit tell <window> "<text>"      governance tells a window (it hears before its next message)
 agent-kit transcript <window>         governance reads what a window said (--paths: only where the records are)
 agent-kit inbox [show|close]          the governance inbox

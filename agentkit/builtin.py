@@ -255,7 +255,7 @@ def agent_kit_sub(c):
     return [a for a in c.argv[1:] if not a.startswith('-')][:2] if c.name == 'agent-kit' else []
 
 
-GOVERNANCE_CMDS = {('seat', 'admit'), ('seat', 'drop'), ('seat', 'duty'), ('seat', 'governance'), ('seat', 'approve'),
+GOVERNANCE_CMDS = {('seat', 'admit'), ('seat', 'drop'), ('seat', 'rename'), ('seat', 'duty'), ('seat', 'governance'), ('seat', 'approve'),
                    ('seat', 'new'), ('inbox', 'close'), ('grant',), ('norms', 'render'), ('error', 'classify'),
                    ('import-memory',), ('tell',), ('transcript',), ('memory', 'promote'), ('memory', 'confirm'),
                    ('memory', 'reject'), ('todo', 'assign'), ('todo', 'approve'), ('todo', 'revoke'), ('rules', 'try'), ('init',), ('uninstall',)}

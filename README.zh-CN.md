@@ -106,6 +106,7 @@ agent-kit norms list                  每条规范和它的实际力度
 agent-kit propose "<改什么、为什么>"    窗口把事交给治理窗口（--kind crossseat：转给别的窗口的活）
 agent-kit seat governance             把本窗口指定为治理窗口（进入 1 档），要带用户原话
 agent-kit seat new <名字> --duty …     治理窗口先登记好再开窗口，并给出启动命令
+agent-kit seat rename <旧名> --to <新名>  治理窗口给窗口改名；它的记忆、待办、会话和记录一起跟过去
 agent-kit tell <窗口> "<内容>"         治理窗口通知某个窗口（它在下一条消息前收到）
 agent-kit transcript <窗口>           治理窗口读某个窗口说过什么（--paths：只列记录在哪）
 agent-kit inbox [show|close]          治理收件箱

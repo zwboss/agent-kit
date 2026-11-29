@@ -352,6 +352,11 @@ M = {
     'rules.try-pass': ('放行：没有规则拦它（窗口 {seat}，目录 {cwd}）。这次试跑不留记录。', 'Passes: no rule stops it (window {seat}, in {cwd}). Nothing was recorded.'),
     'rules.try-usage': ('用法：agent-kit rules try [--seat 窗口] [--cwd 目录] "<命令>" | --from 文件 | --write 路径 [--text 内容]',
                         'Usage: agent-kit rules try [--seat window] [--cwd dir] "<command>" | --from file | --write path [--text content]'),
+    'seat.rename-usage': ('用法：agent-kit seat rename <旧名字> --to <新名字>', 'Usage: agent-kit seat rename <old name> --to <new name>'),
+    'seat.renamed': ('{old} 改名为 {new}：登记、记忆、待办、通知、会话、收件、策略里的权限、后台动态和工作日志都跟着改了。',
+                     '{old} is now {new}: its registration, memory, to-dos, notices, sessions, inbox items, policy permissions, background log and journal moved with it.'),
+    'seat.rename-left': ('外部登记表还写着旧名字，请把 {files} 里的 "{old}" 改成 "{new}"；启动它的脚本（窗口名、会话文件）和规则脚本里的名字也要一起改。',
+                         'The imported registry still names the old one: change "{old}" to "{new}" in {files}; so must the launcher (window name, session files) and any rule script naming it.'),
     'rule.readonly-scope': ('只读窗口（标签 readonly）', 'a read-only window (tag readonly)'),
     # journal
     'journal.title': ('# 工作日志 {day}', '# Work log {day}'),
