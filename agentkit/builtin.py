@@ -363,8 +363,10 @@ def scope_targets(c, here):
 
 def seat_scope(e, ctx):
     from . import seats
-    if ctx.get('tier', 0) < 1 or ctx.get('governance') or not ctx.get('seat'):
+    if ctx.get('tier', 0) < 1 or not ctx.get('seat'):
         return None
+    if ctx.get('governance') and not seats.scope(ctx['seat']):
+        return None  # governance with no scope registered writes anywhere; with one it keeps to it like any window
     readonly = 'readonly' in seats.tags(ctx['seat'])  # writes nothing but its own agent-kit folder and scratch space
     scope = [] if readonly else seats.scope(ctx['seat'])
     if not scope and not readonly:

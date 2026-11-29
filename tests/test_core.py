@@ -1168,6 +1168,28 @@ class Core(Home):
         _, _, code = self.stop('ok')
         self.assertEqual(code, 0)
 
+    def test_governance_keeps_to_its_scope_once_it_has_one(self):
+        """Governance sets direction and hands work out: with a scope registered (the agent-kit data, the rules) it
+        does not do a window's work itself; without one nothing changes."""
+        from agentkit import seats, store
+        self.policy(scope_temp=['~/.claude/jobs/'])
+        self.start()
+        self.govern_here()
+        tool = self.other('tool')
+        for path, want in ((tool / 'x.py', 0), (store.path('norms.md'), 0)):
+            _, _, code = self.write(path, post=False)
+            self.assertEqual(code, want, path)
+        seats.admit(self.me(), 'governance', [], scope_=[str(store.home())])
+        for path, want in ((store.path('norms.md'), 0), (store.path('global', 'memory', 'a.md'), 0),
+                           (tool / 'x.py', 2), (self.project / 'x.py', 2)):
+            _, err, code = self.write(path, post=False)
+            self.assertEqual(code, want, (path, err))
+        _, err, code = self.bash(f'cp a.txt {tool}/a.txt')
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-seat-scope', err)
+        _, _, code = self.bash(f'agent-kit todo assign tool "fix the build" --done-when "make passes"')
+        self.assertNotEqual(code, 2)                                      # handing the work out is its job
+
     def test_a_read_only_window_and_a_registered_one_no_longer_waits(self):
         reg = self.tmp / 'windows.json'
         reader = self.other('reader')

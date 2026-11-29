@@ -141,7 +141,8 @@ of reading, so the governance window's context does not fill up with it: the dai
 and yesterday's page, it briefs you, fixes memory itself (every window's, and the facts in global memory) and
 closes the review; proposals about memory go to it too. What needs a change to the norms, the rules, the
 registry or the policy it sends to governance as one short proposal each. Governance has no daily routine
-left: it decides what arrives (proposals, new windows, mistakes to turn into rules, what needs your words).
+left: it sets direction, hands work out and decides what arrives (proposals, new windows, mistakes to turn into
+rules, what needs your words); once it has a scope registered, work outside it can only be handed out.
 The journal window's work rests on the files, so its conversation can be cleared every day. An item
 closes only by naming what it left behind. Governance reads what a window said with `agent-kit transcript
 <window>` (each harness's own conversation record), so no window is interrupted to answer. Your own
