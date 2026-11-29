@@ -1270,6 +1270,26 @@ class Core(Home):
         _, _, code = self.bash(f'plutil -convert xml1 {reader}/a.plist', 's2', reader)
         self.assertEqual(code, 2)
 
+    def test_a_scope_written_through_a_link_is_the_directory_it_names(self):
+        """A tree moved to another disk with a link left at its old place: the scope may be written either way."""
+        disk = self.other('disk')
+        real = disk / 'code'
+        real.mkdir()
+        subprocess.run(['git', 'init', '-q', str(real)], check=True)
+        subprocess.run(['git', '-C', str(real), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'x'], check=True)
+        link = self.tmp / 'home' / 'code'
+        link.symlink_to(real)
+        reg = self.tmp / 'windows.json'
+        reg.write_text(json.dumps({'lab': {'duty': 'x', 'scope': [str(link)]}}))
+        self.policy(seat_registry_import=str(reg), governance_seat='gov', scope_temp=['~/.claude/jobs/'])
+        subprocess.run(['git', '-C', str(real), 'worktree', 'add', '-q', str(disk / 'wt'), '-b', 'wt'], check=True)
+        self.start('s2', link, seat_env='lab')
+        for path, cwd, want in ((link / 'a.py', link, 0), (real / 'a.py', link, 0),             # the link or the disk
+                                (disk / 'wt' / 'b.py', disk / 'wt', 0),                           # its worktree
+                                (disk / 'other.py', link, 2)):
+            _, err, code = self.write(path, 's2', cwd, post=False)
+            self.assertEqual(code, want, (path, err))
+
     def test_governance_tries_a_rule_without_leaving_a_record(self):
         from agentkit import govern, store
         self.policy(scope_temp=['~/.claude/jobs/'])

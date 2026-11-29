@@ -376,7 +376,7 @@ def seat_scope(e, ctx):
     # certain (a redirection, cp, rm, tee, an archive unpacked, python opening for writing, the write tools) may not
     inputs = [s.rstrip('/') + '/' for s in seats.read_scope(ctx['seat'])]
     tree = seats.worktree_root(e.get('cwd', ''))
-    if tree and seats.project_root(tree) in [str(Path(x)) for x in scope]:
+    if tree and shell.absolute(seats.project_root(tree)) in [shell.absolute(x) for x in scope]:  # written either way
         allowed.append(tree.rstrip('/') + '/')  # a linked worktree of a repository in scope
     tl = e.get('tool') or {}
     if tl.get('kind') == 'write':
