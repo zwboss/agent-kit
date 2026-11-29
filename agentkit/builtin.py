@@ -436,11 +436,19 @@ def is_question(sentence):
     return bool(QUESTION.search(sentence.strip()))
 
 
+RECORDED = re.compile(r'(?:记在|记进|记入|写进)了?(?:我的|本窗口的|这个窗口的)?待办|在(?:我的|本窗口的|这个窗口的)?待办(?:里|中)|'
+                      r'\b(?:is|are|stays?|already) (?:in|on) (?:the|my|this window\'s) to-?dos?\b', re.I)
+
+
 def promise_todo(e, ctx):
     st = ctx.get('state') or {}
     reply = e.get('reply', '')
     if st.get('touched_todo') or 'agent-kit todo' in reply or re.search(r'不用记进|no to-do needed', reply, re.I):
         return None
+    if RECORDED.search(reply) and ctx.get('seat'):  # a promise of an earlier turn, said again: it is in the to-dos already
+        from . import todo
+        if todo.parse(todo.file_of(ctx['seat'])):
+            return None
     pats = config.policy().get('patterns', {})
     auto = re.compile(pats.get('auto_followup') or r'$^', re.I)
     clean = clean_reply(reply)

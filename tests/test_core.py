@@ -464,6 +464,13 @@ class Core(Home):
         self.write(f)
         _, _, code = self.stop("After the build finishes, I'll check the logs.")
         self.assertEqual(code, 0)
+        self.prompt('is it all done?')                                  # a later turn says the same promise again
+        _, _, code = self.stop("Yes. After the build finishes, I'll check the logs: that is in my to-dos, due 2030-01-01.")
+        self.assertEqual(code, 0)                                       # it is recorded already, and the reply says so
+        f.write_text('')
+        self.prompt('and now?')
+        _, _, code = self.stop("After the build finishes, I'll check the logs: that is in my to-dos.")
+        self.assertEqual(code, 2)                                       # saying so with no to-do there does not pass
 
     def test_standing_instruction_must_land_but_questions_are_not_instructions(self):
         self.start()
