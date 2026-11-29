@@ -1166,6 +1166,20 @@ class Core(Home):
         _, _, code = self.bash(f'plutil -convert xml1 {reader}/a.plist', 's2', reader)
         self.assertEqual(code, 2)
 
+    def test_test_output_piped_into_a_filter(self):
+        self.start()
+        for cmd, want in (
+                ('python3 -m pytest tests | tail -1', 2),
+                ("ssh build-box 'cd r && python3 -m unittest discover' | tail -3", 2),   # the text is what runs there
+                ('bash -c "pytest -q tests" | grep -c passed', 2),
+                ('set -o pipefail; pytest tests | tail -1', 0),
+                ('pytest tests > log 2>&1; tail -1 log', 0),
+                # words in a message are not a test run
+                ('some-tool send r1 "WSL is free now: go on and run pytest and the unittest suite there" 2>&1 | tail -3', 0),
+                ('some-tool send r1 "请接着跑 pytest，结果告诉我" | tail -3', 0)):
+            _, err, code = self.bash(cmd)
+            self.assertEqual(code, want, cmd + err)
+
     def test_a_script_quoting_an_internal_path_is_not_writing_it(self):
         self.start()
         state = '~/.agent-kit/state/journal'

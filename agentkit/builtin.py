@@ -102,6 +102,7 @@ def private_key(e, ctx):
 NOT_RUNNING = {'pgrep', 'pkill', 'grep', 'rg', 'ps', 'ls', 'cat', 'find', 'echo', 'git', 'which', 'tail', 'head', 'less',
                'sed', 'awk', 'wc', 'sort', 'jq', 'printf'}
 FILTERS = {'tail', 'head', 'grep', 'rg', 'less', 'more', 'awk', 'sed', 'cut', 'sort', 'uniq', 'wc'}
+RUNS_TEXT = shell.SHELLS | {'ssh', 'eval', 'xargs', 'docker', 'su', 'watch', 'parallel'}  # an argument of theirs is a command line
 
 
 def test_exit(e, ctx):
@@ -112,7 +113,10 @@ def test_exit(e, ctx):
     for producer, consumer in shell.pipelines(cmd):
         if producer.name in NOT_RUNNING or consumer.name not in FILTERS:
             continue
-        if tools.search(' '.join(producer.argv)):
+        words = producer.argv
+        if producer.name not in RUNS_TEXT:  # a message handed to a command names a tool without running it
+            words = [a for a in words if re.fullmatch(r'[\x21-\x7e]+', a)]
+        if tools.search(' '.join(words)):
             return t('rule.test-exit')
 
 
