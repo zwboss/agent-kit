@@ -68,7 +68,10 @@ def where(p, project):
     return '~' + p[len(home):] if p.startswith(home + '/') else p
 
 
-def temporary(p):
+def temporary(p, project=''):
+    """Scratch space (scope_temp), unless it is the window's own project (a project may live under /tmp)."""
+    if project and (str(p) + '/').startswith(project.rstrip('/') + '/'):
+        return False
     for x in config.policy().get('scope_temp') or []:
         x = str(config.expand(x))
         if x and '$' not in x and (str(p) + '/').startswith(x.rstrip('/') + '/'):
@@ -79,7 +82,7 @@ def temporary(p):
 def wrote(s, ctx, p):
     from . import memory, todo
     j = current(s, ctx)
-    if temporary(p):
+    if temporary(p, j['project']):
         return
     if memory.store_of(p) is not None:
         name = Path(p).name
