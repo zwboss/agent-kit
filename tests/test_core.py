@@ -539,8 +539,14 @@ class Core(Home):
         self.bash('git stash push -m wip', post=True)
         self.bash("git commit -m 'push the fix'", post=True)
         self.assertFalse(session.load('s1')['pushed'])
-        self.bash('git -C repo push origin main', post=True)
-        self.assertTrue(session.load('s1')['pushed'])
+        self.bash(f'git -C {self.project} push origin main', post=True)
+        self.assertFalse(session.load('s1')['pushed'])                 # no CI configured there: nothing to check
+        (self.project / '.github' / 'workflows').mkdir(parents=True)
+        (self.project / '.github' / 'workflows' / 'test.yml').write_text('on: push\n')
+        self.bash('git -C repo push --dry-run origin main', post=True)
+        self.assertFalse(session.load('s1')['pushed'])
+        self.bash(f'cd {self.project}/.github && git push origin main', post=True)
+        self.assertTrue(session.load('s1')['pushed'])                  # a repository with CI: its verdict is needed
         # a CI check in the same command as a push whose message says "failed": the verdict counts, not the word
         cmd = "git commit -qm 'a failed check shows its lines' && git push -q origin main && ci-status --wait 600 HEAD"
         for out, checked in (("abc1234 a failed check shows its lines\nabc1234 test: success  https://ci/1", True),
@@ -998,6 +1004,8 @@ class Core(Home):
         self.start()
         self.prompt('ship the fix, the token is password=hunter2x and ghp_' + 'a' * 36)
         self.write(self.project / 'src' / 'a.py')
+        (self.project / '.github' / 'workflows').mkdir(parents=True)       # a repository with CI
+        (self.project / '.github' / 'workflows' / 'test.yml').write_text('on: push\n')
         self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash', tool_input={
             'command': "git commit -qm fix && git push -q origin main && python3 -m pytest tests"},
             tool_response={'stdout': '3 passed in 0.2s', 'stderr': ''}))

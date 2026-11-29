@@ -10,6 +10,7 @@ scripts are parsed as well. Anything it cannot read safely is marked `opaque`, a
 """
 import os
 import re
+from pathlib import Path
 import shlex
 
 OPS = set('();<>|&')
@@ -466,6 +467,41 @@ def pushes(cmd):
             if not any(a in ('--dry-run', '-n') or re.fullmatch(r'-[a-zA-Z]*n[a-zA-Z]*', a) for a in args):
                 return True
     return False
+
+
+CI_FILES = ('.github/workflows/*.yml', '.github/workflows/*.yaml', '.gitlab-ci.yml', '.circleci/config.yml',
+            'azure-pipelines.yml', 'bitbucket-pipelines.yml', '.travis.yml', 'Jenkinsfile', '.buildkite/pipeline.yml')
+
+
+def repo_of(path):
+    """The working tree a path is in (the directory holding .git), or ''."""
+    p = Path(path or '.').expanduser()
+    for d in [p] + list(p.parents):
+        if (d / '.git').exists():
+            return str(d)
+    return ''
+
+
+def has_ci(root):
+    """The repository has a CI configuration in its working tree (an unknown repository counts as having one)."""
+    if not root:
+        return True
+    base = Path(root)
+    return any(next(iter(base.glob(g)), None) is not None for g in CI_FILES)
+
+
+def pushed_repos(cmd, cwd=''):
+    """The working trees each real `git push` on the line pushes from ('' when it cannot be told)."""
+    out = []
+    for c, here in walk(cmd, cwd):
+        if git_subcommand(c) != 'push':
+            continue
+        opts, _, args = git_parts(c.argv)
+        if any(a in ('--dry-run', '-n') or re.fullmatch(r'-[a-zA-Z]*n[a-zA-Z]*', a) for a in args):
+            continue
+        where = next((opts[i + 1] for i, o in enumerate(opts) if o == '-C' and i + 1 < len(opts)), '')
+        out.append(repo_of(absolute(where, here) if where else here))
+    return out
 
 
 def force_pushes(cmd):

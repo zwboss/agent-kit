@@ -114,8 +114,10 @@ def ran(s, ctx, cmd, response):
             for p in shell.touched_paths(c, here):
                 if not os.path.isdir(p):
                     wrote(s, ctx, p)
-    if shell.pushes(cmd):
+    repos = shell.pushed_repos(cmd, ctx.get('cwd', ''))
+    if repos:
         kind, j['pushed'] = 'push', True
+        j['needs_ci'] = j.get('needs_ci', False) or any(shell.has_ci(r) for r in repos)
     if testing:
         kind = 'test'
         tail = said[-3000:].replace('\\n', '\n')
@@ -339,7 +341,7 @@ def attention(rows):
             out.append(t('journal.att-test', seat=who, time=hm(r['start']), text=asked(r)))
         if r.get('ci') == 'fail':
             out.append(t('journal.att-ci', seat=who, time=hm(r['start']), text=asked(r)))
-        if r.get('pushed') and not r.get('ci'):
+        if r.get('pushed') and r.get('needs_ci', True) and not r.get('ci'):
             out.append(t('journal.att-push', seat=who, time=hm(r['start']), text=asked(r)))
     return out
 

@@ -602,8 +602,8 @@ def after_write(p, s, ctx, me, tl):
 def shell_effects(cmd, s, ctx):
     from . import shell
     pats = config.policy().get('patterns', {})
-    if shell.pushes(cmd):
-        s['pushed'], s['ci_checked'] = True, False
+    if any(shell.has_ci(r) for r in shell.pushed_repos(cmd, ctx.get('cwd', ''))):
+        s['pushed'], s['ci_checked'] = True, False  # a repository with no CI configuration has nothing to check
     if re.search(r'\bgh run (?:watch|view|list)\b|\bgh pr checks\b|\bci-status\b', cmd):
         said = json.dumps(ctx.get('response'), ensure_ascii=False) if ctx.get('response') is not None else ''
         # a CI tool's verdict, not a word anywhere in the output (a commit message printed with it may say "failed")
