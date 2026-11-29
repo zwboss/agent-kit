@@ -546,6 +546,7 @@ def mentioned_paths(c, cwd=''):
     write anything it names."""
     found = []
     text = c.raw if runs_input(c) else c.code_text_without_bodies()
+    text = re.sub(r'(?:^|(?<=\s))[A-Za-z_]\w*=\S*', ' ', text)  # VAR=value before the program: its environment
     raw = re.sub(r'\w+://\S+', ' ', text.replace(c.argv[0], ' ', 1) if c.argv else text)  # not the program, not a URL
     raw = re.sub(r'\$\([^)]*\)|`[^`]*`|[<>]\([^)]*\)', ' ', raw)  # a substitution is checked as a command of its own
     raw = re.sub(r'\S*\$\{?\w\S*', ' ', os.path.expandvars(raw))  # a word with a variable nothing resolves names no path
@@ -648,7 +649,20 @@ def touched(c, cwd=''):
     unpacked = archive_targets(c, cwd)
     if unpacked is not None:
         return unpacked + redirected, []
+    if not_written(c):
+        return redirected, []
     return redirected, mentioned_paths(c, cwd)
+
+
+def not_written(c):
+    """A program the policy says writes none of the paths in its arguments (policy "arguments_not_written": names
+    of programs or scripts, e.g. a registry tool taking --scope <dir>). Its redirections still count."""
+    from . import config
+    names = set(config.policy().get('arguments_not_written') or [])
+    if not names or c.opaque:
+        return False
+    script = next((a for a in c.argv[1:] if not a.startswith('-')), '') if INTERPRETERS.fullmatch(c.name) else ''
+    return c.name in names or (bool(script) and os.path.basename(script) in names)
 
 
 def archive_targets(c, cwd):

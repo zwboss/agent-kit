@@ -524,6 +524,11 @@ def on_after_tool(e, s, ctx):
     paths = list(tl.get('paths', [])) if tl.get('kind') == 'write' else []
     if tl.get('kind') == 'shell' and not rules.read_only(tl.get('command', '')):
         ctx['command'] = tl.get('command', '').replace('~', str(Path.home())).replace('$AGENT_KIT_HOME', str(store.home()))
+        from . import shell as _shell
+        ran = [c for c, _ in _shell.walk(tl.get('command', ''), e.get('cwd', ''))]
+        ctx['by_agent_kit'] = bool(ran) and all(c.name == 'agent-kit' and not c.opaque and not c.redirects or
+                                                _shell.simple_read_only(c) for c in ran) and \
+            any(c.name == 'agent-kit' for c in ran)
         paths += [p for p in changed_since(s.get('tool_started') or time.time(), ctx) if p not in paths]
     for p in paths:
         feedback += after_write(p, s, ctx, me, tl)
@@ -585,7 +590,8 @@ def after_write(p, s, ctx, me, tl):
                 keep(ctx, p, 'norms')
         elif store.rel(p) == 'policy.json':
             s['touched_durable'] = True
-            problems = govern.guard_policy_write(p, s.get('policy_before'))
+            # agent-kit's own commands (a rename, a grant) check their change themselves: only edits are put back
+            problems = [] if ctx.get('by_agent_kit') else govern.guard_policy_write(p, s.get('policy_before'))
             out += problems
             if not any(x.startswith(t('policy.bad-json', err='')[:12]) for x in problems):
                 keep(ctx, p, 'policy')

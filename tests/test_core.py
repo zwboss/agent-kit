@@ -1195,9 +1195,37 @@ class Core(Home):
         self.assertEqual({r['seat'] for r in journal.records(store.today())} & {'name:ops'}, set())
         code, out, _ = self.cli('seat', 'rename', 'gov', '--to', 'engine', env={'CLAUDE_CODE_SESSION_ID': 's9'})
         self.assertEqual(code, 1, out)                                      # a name that is taken
+        # the imported registry renamed first: the rename still moves everything
+        reg.write_text(json.dumps({'ops2': {'duty': 'x'}, 'lab': {'duty': 'lab'}}))
+        with store.update_json(store.path(seats.REGISTRY)) as r:
+            r['seats']['name:lab-old'] = {'duty': 'lab'}
+        todo.file_of('name:lab-old').write_text('- [ ] old work\n  waiting: user\n')
+        code, out, err = self.cli('seat', 'rename', 'lab-old', '--to', 'lab', env={'CLAUDE_CODE_SESSION_ID': 's9'})
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('old work', todo.file_of('name:lab').read_text())
         self.start('s3', self.project, seat_env='lab')
         _, err, code = self.bash('agent-kit seat rename engine --to x', 's3')
         self.assertEqual(code, 2)                                          # governance's command
+
+    def test_an_agent_kit_command_changing_the_policy_is_not_put_back(self):
+        from agentkit import store
+        self.start()
+        self.govern_here()
+        self.policy(permissions={'ops': ['ops']})
+        store.commit('policy', 'test', [store.path('policy.json')])
+        # a governance command moves a permission; the hook sees policy.json changed after it
+        data = store.read_json(store.path('policy.json'))
+        data['permissions'] = {'ops': ['engine']}
+        store.write_json(store.path('policy.json'), data)
+        self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash', tool_input={'command': 'agent-kit seat rename ops --to engine'},
+                                            tool_response={'stdout': 'done', 'stderr': ''}))
+        self.assertEqual(store.read_json(store.path('policy.json'))['permissions'], {'ops': ['engine']})
+        # an edit by hand is still put back without the user's grant
+        data['permissions'] = {'ops': ['someone']}
+        store.write_json(store.path('policy.json'), data)
+        self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash', tool_input={
+            'command': f"sed -i '' 's/engine/someone/' {store.path('policy.json')}"}, tool_response={'stdout': '', 'stderr': ''}))
+        self.assertNotEqual(store.read_json(store.path('policy.json'))['permissions'], {'ops': ['someone']})
 
     def test_governance_keeps_to_its_scope_once_it_has_one(self):
         """Governance sets direction and hands work out: with a scope registered (the agent-kit data, the rules) it
@@ -1387,7 +1415,10 @@ class Core(Home):
                 (f"cd {self.project} && python3 - <<'EOF'\nopen('{lab}/n.md', 'w').write('x')\nEOF", 0),
                 # a here-document a program reads as data names no path it writes; one a shell runs does
                 (f"cd {lab} && some-cli register --json - <<'EOF'\n{{\"scope\": [\"{self.project}/data\"]}}\nEOF", 0),
-                (f"cd {lab} && bash <<'EOF'\nrm -rf {self.project}/data\nEOF", 2)):
+                (f"cd {lab} && bash <<'EOF'\nrm -rf {self.project}/data\nEOF", 2),
+                (f'TMUX_TMPDIR={self.project}/state some-launcher ls', 0),         # its environment, not a target
+                (f'python3 {lab}/registry.py register x --scope {self.project}/data', 2),
+                (f'python3 {lab}/registry.py register x --scope {self.project}/data > {self.project}/o', 2)):
             _, err, code = self.bash(cmd, 's2', lab)
             self.assertEqual(code, want, (cmd, err))
         for cmd, want in (                                                  # run from a directory outside the scope
@@ -1403,6 +1434,11 @@ class Core(Home):
                 ('./simulate --tape $NOT_SET_ANYWHERE/x', 0),               # nothing resolves it: no path to judge
                 (f'./simulate --tape {self.project}/o/x', 2)):
             _, err, code = self.bash(cmd, 's2', self.project)
+            self.assertEqual(code, want, (cmd, err))
+        self.policy(arguments_not_written=['registry.py'])                   # a tool whose arguments are not targets
+        for cmd, want in ((f'python3 {lab}/registry.py register x --scope {self.project}/data', 0),
+                          (f'python3 {lab}/registry.py register x --scope {self.project}/data > {self.project}/o', 2)):
+            _, err, code = self.bash(cmd, 's2', lab)
             self.assertEqual(code, want, (cmd, err))
         code, out, _ = self.cli('doctor')
         self.assertIn(f'scope: {lab}; inputs read from: {models}', out)

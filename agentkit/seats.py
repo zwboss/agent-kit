@@ -246,13 +246,16 @@ def rename(old, new):
     if not (old.startswith('name:') and new.startswith('name:')) or old == new:
         raise ValueError('rename takes two window names')
     reg = registry()
-    if new in reg['seats'] or memory.seat_home(new).exists() and any(memory.seat_home(new).iterdir()) and \
-            set(p.name for p in memory.seat_home(new).iterdir()) != {'seat.json'}:
+    home = store.path('seats', memory.seat_key(new))
+    own_data = home.exists() and {p.name for p in home.iterdir()} - {'seat.json'}
+    imported = reg['seats'].get(new, {}).get('by') == 'import'  # the imported registry was changed first: fine
+    if own_data or (new in reg['seats'] and not imported):
         raise ValueError(f'{label(new)} is already a window')
     with store.update_json(store.path(REGISTRY)) as r:
         for part in ('seats', 'pending'):
             if old in r.setdefault(part, {}):
-                r[part][new] = r[part].pop(old)
+                entry = r[part].pop(old)
+                r[part].setdefault(new, entry)
         if r.get('governance') == old:
             r['governance'] = new
     src = store.path('seats', memory.seat_key(old))
