@@ -209,7 +209,7 @@ M = {
     'todo.approved-n': ("共批准 {n} 条。", "{n} approved."),
     'adopt.todos-undone': ("{seat} 有 {n} 条迁过来的待办没写怎样算做完（verify / due / waiting 至少一项），请补上：", "{seat}: {n} adopted to-do(s) say neither verify, due nor waiting; add one:"),
     'init.data-exists': ("数据目录 {home} 已存在（上次安装于 {at}，全局记忆 {mem} 条，{seats} 个窗口），沿用其中的内容。", "The data directory {home} exists already (installed {at}, {mem} global memory entries, {seats} windows): it is used as it is."),
-    'doctor.size-exempt': ("不限（策略 norms_size_exempt）", "no budget (policy norms_size_exempt)"),
+    'doctor.norms-fixed': ("不检查（内容由别处固定，策略 norms_fixed）", "not checked (its text is fixed elsewhere, policy norms_fixed)"),
     'todo.list-id': ("以上 {n} 条，清单编号 {id}。把这份清单原样给用户看，用户同意后运行 agent-kit todo approve --pending {id} --quote \"<用户原话>\"。", "{n} command(s) above, list id {id}. Show the user this list as it is; once they agree: agent-kit todo approve --pending {id} --quote \"<their words>\"."),
     'todo.need-list-id': ("要带清单编号：先运行 agent-kit todo pending，把清单给用户看，再用 --pending <编号> 批准那一份。", "Name the list: run agent-kit todo pending, show the user the list, then approve that one with --pending <id>."),
     'todo.list-changed': ("待批准的清单在给用户看之后变了（有新增或减少），这次一条也没批。重新运行 agent-kit todo pending，把新清单给用户看。", "The pending list changed after the user saw it (a command added or gone): nothing was approved. Run agent-kit todo pending again and show the user the new list."),

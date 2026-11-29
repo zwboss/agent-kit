@@ -922,14 +922,20 @@ class Core(Home):
         rows = [r for r in todo.check_all() if r['title'] == 'measure again']
         self.assertEqual(rows[0]['state'], 'invalid')                  # and never run
 
-    def test_a_norm_file_fixed_elsewhere_has_no_size_budget(self):
+    def test_a_norm_file_fixed_elsewhere_is_not_checked(self):
         self.start()
         from agentkit import norms
         big = self.project / 'AGENTS.md'
-        big.write_text('# Contract\n' + '- a line of the contract\n' * 300)
-        self.assertTrue(any('over the limit' in x for x in norms.problems(big, 'project')))
-        self.policy(norms_size_exempt=[str(big)])
-        self.assertEqual([x for x in norms.problems(big, 'project') if 'over the limit' in x], [])
+        big.write_text('# Contract\n- agreed on 2031-02-03, see commit 0123abcd\n' + '- a line of the contract\n' * 300)
+        found = norms.problems(big, 'project')
+        self.assertTrue(any('over the limit' in x for x in found) and len(found) > 1)   # too big, a date in it
+        code, out, _ = self.cli('norms', 'check')
+        self.assertEqual(code, 1, out)
+        self.policy(norms_fixed=[str(big)])
+        self.assertEqual(norms.problems(big, 'project'), [])              # nobody here can change it: nothing to report
+        code, out, _ = self.cli('norms', 'check')
+        self.assertEqual((code, out.strip()), (0, ''))
+        self.assertIn('not checked', self.cli('doctor')[1])
 
     def test_the_daily_review_says_text_only_norms_once_and_shows_failing_checks(self):
         self.start()
