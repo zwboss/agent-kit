@@ -220,6 +220,9 @@ M = {
     'todo.verify-not-command': ("{f}:{line}：verify 要写一条只读命令，不是一句说明；说不出命令就用 due 或 waiting。", "{f}:{line}: verify must be a read-only command, not a sentence; without one, use due or waiting."),
     'doctor.scope': ("范围：{dirs}", "scope: {dirs}"),
     'doctor.no-scope': ("范围：不限", "scope: any"),
+    'doctor.read-scope': ("；输入目录（只读）：{dirs}", "; inputs read from: {dirs}"),
+    'seat.read-scope': (' 本窗口可以把这些范围外的目录当输入用（让程序去读，不能往里写）：{dirs}。',
+                        ' This window may take inputs from these directories outside its scope (a program reads them; nothing is written there): {dirs}.'),
     'init.uninstalled': ('已卸载插件和定时任务；数据还在 {home}（要删就自己删）。', 'Plugin and schedule removed; your data stays in {home} (delete it yourself if you want).'),
     # cli
     'cli.description': ('agent-kit：规则从纠错里长出来，记忆保持干净，待办每天核对。', 'agent-kit: rules that grow from corrections, clean memory, to-dos checked daily.'),

@@ -562,36 +562,71 @@ KNOWN_ARGS = WRITERS_LAST | WRITERS_ALL | {'dd'}  # commands whose written paths
 def touched_paths(c, cwd=''):
     """The paths a simple command may change: for the commands whose arguments are known (cp, mv, rm, tee, sed -i...)
     their targets (and a move's sources, which disappear), for anything else every path it names."""
+    sure, named = touched(c, cwd)
+    return sure + named
+
+
+def touched(c, cwd=''):
+    """(the paths a simple command certainly writes, the paths it names and may write). The first: redirections,
+    the targets of commands whose arguments are known, what python code opens for writing, a repository git
+    changes, where an inline script runs. The second: every path named by a program whose arguments are not
+    known, which may just as well be its input."""
     redirected = [absolute(t, cwd) for op, t in c.redirects if '>' in op and t not in ('/dev/null', '/dev/stderr', '/dev/stdout')
                   and not (op.endswith('&') and t.isdigit())]
     if python_reads_only(c) or all(re.fullmatch(r'\w+=.*', a) for a in c.argv) or c.name in ('export', 'local', 'declare',
                                                                                             'readonly', 'unset'):
-        return redirected  # reading code, a variable assignment: nothing written but by redirection
+        return redirected, []  # reading code, a variable assignment: nothing written but by redirection
     if c.name == 'git':
-        return write_targets(c, cwd) + redirected  # its repository; a commit message is text
+        return write_targets(c, cwd) + redirected, []  # its repository; a commit message is text
     named = python_targets(c, cwd)
     if named is not None:
-        return named + redirected
+        return named + redirected, []
     if inline_script(c) and not any(a.startswith('-i') for a in c.argv):
-        return [absolute('.', cwd)] + redirected  # where it runs: the paths in its text are not told apart
+        return [absolute('.', cwd)] + redirected, []  # where it runs: the paths in its text are not told apart
     if c.name in READ_COMMANDS and c.name != 'sort':
-        return redirected  # cat, echo, grep... write only where redirected; heredoc text is data, a substitution is its own command
+        return redirected, []  # cat, echo, grep... write only where redirected; heredoc text is data, a substitution is its own command
     if c.opaque:
-        return mentioned_paths(c, cwd) + redirected
+        return redirected, mentioned_paths(c, cwd)
     if c.name == 'sort':
-        return [absolute(c.argv[i + 1], cwd) for i, a in enumerate(c.argv[:-1]) if a == '-o'] + redirected
+        return [absolute(c.argv[i + 1], cwd) for i, a in enumerate(c.argv[:-1]) if a == '-o'] + redirected, []
     if c.name in ('sed', 'awk', 'gawk') and not any(a.startswith(('-i', '--in-place')) for a in c.argv):
         program = ' '.join(c.argv[1:])
         if not re.search(r'(?:^|[;{\s])w\s+\S|print[f]?\b[^;}]*>\s*\S|system\s*\(|\|\s*"', program):
-            return redirected  # a filter: no w command, no print > file, no system()
+            return redirected, []  # a filter: no w command, no print > file, no system()
     if c.name in WRITERS_LAST | WRITERS_ALL | {'dd', 'sed', 'perl'}:
         out = write_targets(c, cwd)
         if c.name == 'mv':
             out += [absolute(a, cwd) for a in c.argv[1:] if not a.startswith('-')]
         if c.name in ('sed', 'perl') and not out:
-            out = mentioned_paths(c, cwd)
-        return out + redirected
-    return mentioned_paths(c, cwd) + redirected
+            return redirected, mentioned_paths(c, cwd)
+        return out + redirected, []
+    unpacked = archive_targets(c, cwd)
+    if unpacked is not None:
+        return unpacked + redirected, []
+    return redirected, mentioned_paths(c, cwd)
+
+
+def archive_targets(c, cwd):
+    """Where tar and unzip write: the directory they unpack into, the archive they create; [] when they only
+    list. None: not one of them."""
+    a = c.argv[1:]
+    if c.name in ('tar', 'bsdtar', 'gtar'):
+        flags = ''.join(x.lstrip('-') for i, x in enumerate(a) if not x.startswith('--') and (x.startswith('-') or i == 0))
+        dirs = [a[i + 1] for i, x in enumerate(a[:-1]) if x in ('-C', '--directory')] + \
+            [x.split('=', 1)[1] for x in a if x.startswith('--directory=')]
+        if 'x' in flags or '--extract' in a or '--get' in a:
+            return [absolute(d, cwd) for d in dirs or ['.']]
+        if 'c' in flags or 'r' in flags or 'u' in flags or '--create' in a:
+            files = [a[i + 1] for i, x in enumerate(a[:-1]) if x == '--file' or (not x.startswith('--') and
+                     (x.startswith('-') or i == 0) and x.endswith('f'))] + [x.split('=', 1)[1] for x in a if x.startswith('--file=')]
+            return [absolute(f, cwd) for f in files if f != '-']
+        return []
+    if c.name == 'unzip':
+        if any(re.fullmatch(r'-[a-zA-Z]*[ltpZv][a-zA-Z]*', x) for x in a):
+            return []
+        dirs = [a[i + 1] for i, x in enumerate(a[:-1]) if x == '-d']
+        return [absolute(d, cwd) for d in dirs or ['.']]
+    return None
 
 
 SHELL_BUILTINS = {'cd', 'test', '[', '[[', 'true', 'false', 'echo', 'printf', 'command', 'type', 'exit', 'export',

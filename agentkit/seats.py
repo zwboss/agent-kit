@@ -26,7 +26,7 @@ def registry():
     r.setdefault('governance', '')
     r.setdefault('seats', {})
     r.setdefault('pending', {})
-    # A registry the user already keeps elsewhere ({name: {duty, research|tags, scope}}) is read in as named
+    # A registry the user already keeps elsewhere ({name: {duty, research|tags, scope, read_scope}}) is read in as named
     # seats, so an existing tool can stay the place where seats are registered (policy "seat_registry_import").
     # For the windows it names it is the truth: a duty or scope changed there applies at once.
     src = config.policy().get('seat_registry_import') or ''
@@ -36,7 +36,8 @@ def registry():
                 tags = list(v.get('tags') or []) + (['research'] if v.get('research') else [])
                 seat = r['seats'].setdefault(f'name:{name}', {'since': v.get('since', ''), 'by': 'import'})
                 r['pending'].pop(f'name:{name}', None)  # registered there: no longer waiting here
-                seat.update(duty=v.get('duty', ''), tags=tags, scope=[str(config.expand(x)) for x in v.get('scope') or []])
+                seat.update(duty=v.get('duty', ''), tags=tags, scope=[str(config.expand(x)) for x in v.get('scope') or []],
+                            read_scope=[str(config.expand(x)) for x in v.get('read_scope') or []])
     return r
 
 
@@ -201,7 +202,13 @@ def scope(seat):
     return list(registry()['seats'].get(seat, {}).get('scope') or [])
 
 
-def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_=None):
+def read_scope(seat):
+    """Directories outside its scope a seat takes inputs from: a program may be pointed at a path there, nothing
+    may be written there."""
+    return list(registry()['seats'].get(seat, {}).get('read_scope') or [])
+
+
+def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_=None, read_scope_=None):
     with store.update_json(store.path(REGISTRY)) as r:
         r.setdefault('seats', {})
         r.setdefault('pending', {})
@@ -210,6 +217,8 @@ def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_
                      since=entry.get('since', store.today()), by=by)
         if scope_ is not None:
             entry['scope'] = [str(config.expand(x)) for x in scope_ if x]
+        if read_scope_ is not None:
+            entry['read_scope'] = [str(config.expand(x)) for x in read_scope_ if x]
         if session_id:
             entry.setdefault('sessions', [])
             if session_id not in entry['sessions']:

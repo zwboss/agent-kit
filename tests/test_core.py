@@ -1217,8 +1217,29 @@ class Core(Home):
         reg.write_text(json.dumps({'lab': {'duty': 'research and notes', 'scope': [str(lab), str(ops)]}, 'ops': {'duty': 'x'}}))
         self.assertEqual(seats.scope('name:lab'), [str(lab), str(ops)])  # the registry is the truth, changes and all
         self.assertEqual(seats.duty('name:lab'), 'research and notes')
-        reg.write_text(json.dumps({'lab': {'duty': 'research', 'scope': [str(lab)]}, 'ops': {'duty': 'x'}}))
-        self.start('s2', lab, seat_env='lab')
+        models = self.other('models')                                     # another window's output this one reads
+        reg.write_text(json.dumps({'lab': {'duty': 'research', 'scope': [str(lab)], 'read_scope': [str(models)]},
+                                   'ops': {'duty': 'x'}}))
+        self.assertEqual(seats.read_scope('name:lab'), [str(models)])
+        out, _, _ = self.start('s2', lab, seat_env='lab')
+        self.assertIn(str(models), out)                                   # it is told where it may take inputs from
+        for cmd, want in (
+                (f'E={models}; B=$E/bin/simulate; C=$E/cache/2023; $B describe --cache $C; '
+                 f'$B run --cache $C --cache-sha auto --tape results-a-2023 --threads 12', 0),   # a program reads its input there
+                (f'{models}/bin/simulate run --cache {models}/cache --out {lab}/out', 0),
+                (f'{models}/bin/simulate run --cache {self.project}/cache', 2),           # not an input directory
+                (f'{lab}/venv/bin/python {lab}/check.py {models}/results/2023-all {lab}/replay', 0),   # a script's inputs
+                (f'python3 {lab}/check.py {models}/results {self.project}/replay', 2),
+                (f'cp x {models}/y', 2), (f'echo 1 > {models}/y', 2), (f'E={models}; cp x $E/y', 2),   # a certain write
+                (f'E={models}; echo 1 > $E/y', 2), (f'rm -rf {models}/cache', 2), (f'tar -xf a.tar -C {models}', 2),
+                (f'tar -tf {models}/a.tar', 0), (f'tar -xf {models}/a.tar', 0), (f'unzip -o {models}/a.zip -d {models}', 2),
+                (f"python3 - <<'EOF'\nopen('{models}/y', 'w').write('x')\nEOF", 2)):
+            _, err, code = self.bash(cmd, 's2', lab)
+            self.assertEqual(code, want, (cmd, err))
+        _, _, code = self.write(models / 'y.txt', 's2', lab, post=False)
+        self.assertEqual(code, 2)
+        code, out, _ = self.cli('seat', 'list')
+        self.assertIn(f'read_scope={models}', out)
         _, err, code = self.write(self.project / 'x.py', 's2', lab, post=False)
         self.assertEqual(code, 2)
         self.assertIn('ask governance to widen', err)                    # it says who can widen it
@@ -1267,7 +1288,7 @@ class Core(Home):
             _, err, code = self.bash(cmd, 's2', self.project)
             self.assertEqual(code, want, (cmd, err))
         code, out, _ = self.cli('doctor')
-        self.assertIn(f'scope: {lab}', out)
+        self.assertIn(f'scope: {lab}; inputs read from: {models}', out)
         self.assertIn('scope: any', out)
 
     def test_a_revert_is_a_command_that_reverts(self):

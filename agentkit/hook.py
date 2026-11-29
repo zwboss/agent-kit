@@ -121,8 +121,9 @@ def seat_line(ctx, status):
         return t('seat.pending-line', seat=seats.label(me), gov=seats.label(seats.governance()) if seats.governance() else '-')
     others = '; '.join(f"{seats.label(k)}: {v.get('duty') or t('seat.no-duty')}" for k, v in sorted(reg['seats'].items()) if k != me)
     role = t('seat.role-governance') if ctx['governance'] else t('seat.role-work')
+    reads = seats.read_scope(me)
     return t('seat.line', seat=seats.label(me), role=role, duty=seats.duty(me) or t('seat.no-duty'),
-             others=others or '-', gov=seats.label(seats.governance()))
+             others=others or '-', gov=seats.label(seats.governance())) + (t('seat.read-scope', dirs=', '.join(reads)) if reads else '')
 
 
 def memory_line(ctx, harness):

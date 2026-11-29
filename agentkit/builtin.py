@@ -344,21 +344,21 @@ BUILDERS = {'cmake': ('-B', '--build'), 'ninja': ('-C',), 'make': ('-C',), 'gmak
 
 
 def scope_targets(c, here):
-    """Where a command writes, as the scope check sees it. agent-kit and agy-ask write only their own state, ssh
-    only through a redirection here;
-    codex-task writes where a work run is pointed (a read-only run, a review or a Gemini run writes nothing)."""
+    """(where a command certainly writes, the paths it names and may write), as the scope check sees it.
+    agent-kit and agy-ask write only their own state, ssh only through a redirection here; codex-task writes
+    where a work run is pointed (a read-only run, a review or a Gemini run writes nothing)."""
     if c.name in ('agent-kit', 'agy-ask', 'ssh') or c.name in (config.policy().get('remote_commands') or []):
-        return redirect_targets(c, here)  # ssh and the like run their words over there; here only a redirection writes
+        return redirect_targets(c, here), []  # ssh and the like run their words over there; here only a redirection writes
     if c.name in BUILDERS:  # a build writes its build directory: -B / -C, else where it runs
         a = c.argv[1:]
         dirs = [a[i + 1] for i, x in enumerate(a[:-1]) if x in BUILDERS[c.name]]
-        return [shell.absolute(d, here) for d in dirs or ['.']] + redirect_targets(c, here)
+        return [shell.absolute(d, here) for d in dirs or ['.']] + redirect_targets(c, here), []
     if c.name == 'codex-task':
         a = c.argv[1:]
         if a[:1] == ['start'] and not ({'--readonly', 'review', 'gemini'} & set(a)) and '--cwd' in a[:-1]:
-            return [shell.absolute(a[a.index('--cwd') + 1], here)] + redirect_targets(c, here)
-        return redirect_targets(c, here)
-    return shell.touched_paths(c, here)
+            return [shell.absolute(a[a.index('--cwd') + 1], here)] + redirect_targets(c, here), []
+        return redirect_targets(c, here), []
+    return shell.touched(c, here)
 
 
 def seat_scope(e, ctx):
@@ -370,6 +370,9 @@ def seat_scope(e, ctx):
     if not scope and not readonly:
         return None  # no scope registered: no scope check
     allowed = [s.rstrip('/') + '/' for s in scope] + scope_allowed(ctx)
+    # inputs: a program whose arguments are not known may name a path there (it reads it); a write that is
+    # certain (a redirection, cp, rm, tee, an archive unpacked, python opening for writing, the write tools) may not
+    inputs = [s.rstrip('/') + '/' for s in seats.read_scope(ctx['seat'])]
     tree = seats.worktree_root(e.get('cwd', ''))
     if tree and seats.project_root(tree) in [str(Path(x)) for x in scope]:
         allowed.append(tree.rstrip('/') + '/')  # a linked worktree of a repository in scope
@@ -381,7 +384,9 @@ def seat_scope(e, ctx):
         for c, here in shell.walk(tl.get('command', ''), e.get('cwd', '')):
             if c.remote or shell.simple_read_only(c, extra_reads()):
                 continue  # a path on another machine is not in this machine's scope
-            outside += [p for p in scope_targets(c, here) if p and not under(p, allowed)]
+            sure, named = scope_targets(c, here)
+            outside += [p for p in sure if p and not under(p, allowed)]
+            outside += [p for p in named if p and not under(p, allowed) and not under(p, inputs)]
     else:
         return None
     if outside:

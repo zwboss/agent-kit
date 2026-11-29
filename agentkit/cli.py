@@ -202,7 +202,8 @@ def cmd_seat(a):
         print(t('seat.list-head', gov=seats.label(seats.governance()) if seats.governance() else '-', tier=seats.tier()))
         for s_, v in sorted(reg['seats'].items()):
             print(f"- {seats.label(s_)} [{s_}] {v.get('duty') or t('seat.no-duty')} {v.get('tags') or ''} "
-                  f"{('scope=' + ','.join(v['scope'])) if v.get('scope') else ''} ({v.get('by')}, {v.get('since')})")
+                  f"{('scope=' + ','.join(v['scope'])) if v.get('scope') else ''} "
+                  f"{('read_scope=' + ','.join(v['read_scope'])) if v.get('read_scope') else ''} ({v.get('by')}, {v.get('since')})")
         for s_, v in sorted(reg.get('pending', {}).items()):
             print(f"- {seats.label(s_)} [{s_}] {t('seat.pending')}: {v.get('asked') or '-'}")
         return 0
@@ -235,14 +236,16 @@ def cmd_seat(a):
         return 1
     seat = resolve_seat(a.seat or '')
     scope = [x for x in (a.scope or '').split(',') if x] or None
+    reads = [x for x in (a.read_scope or '').split(',') if x] or None
     if a.action == 'admit':
         if scope is None and seat.startswith('dir:'):
             scope = [seat[4:]]
         seats.admit(seat, a.duty or '', [x for x in (a.tags or '').split(',') if x], by='governance', scope_=scope,
-                    session_id=pending_session(seat))
+                    read_scope_=reads, session_id=pending_session(seat))
         govern_close_admit(seat)
     elif a.action == 'new':  # governance opens a window with its duty set before it starts
-        seats.admit(seat, a.duty or '', [x for x in (a.tags or '').split(',') if x], by='governance', scope_=scope)
+        seats.admit(seat, a.duty or '', [x for x in (a.tags or '').split(',') if x], by='governance', scope_=scope,
+                    read_scope_=reads)
         name = seat.partition(':')[2]
         print(t('seat.start-command', cmd=f'AGENT_KIT_SEAT={json.dumps(name, ensure_ascii=False)} {a.harness or "claude"}'))
     elif a.action == 'approve':  # the user admits a waiting seat directly while governance is away
@@ -257,7 +260,7 @@ def cmd_seat(a):
         if g:
             todo.reassign(seat, g)
     elif a.action == 'duty':
-        seats.admit(seat, a.duty or '', None, by='governance', scope_=scope)
+        seats.admit(seat, a.duty or '', None, by='governance', scope_=scope, read_scope_=reads)
     print(t('cli.done'))
     return 0
 
@@ -555,6 +558,7 @@ def main(argv=None):
     p.add_argument('--duty')
     p.add_argument('--tags')
     p.add_argument('--scope')
+    p.add_argument('--read-scope', dest='read_scope', help='directories outside the scope it takes inputs from')
     p.add_argument('--harness')
     p.add_argument('--quote', default='')
     p = sub.add_parser('grant')

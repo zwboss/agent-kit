@@ -79,7 +79,8 @@ def lines(cwd=None):
             ok = bool(at) and stamp >= since
             scope = seats.scope(seat)
             out.append(f"  {'OK' if ok else '..'} {seats.label(seat):28} {stamp or '-':19} "
-                       + (t('doctor.scope', dirs=', '.join(scope)) if scope else t('doctor.no-scope')))
+                       + (t('doctor.scope', dirs=', '.join(scope)) if scope else t('doctor.no-scope'))
+                       + (t('doctor.read-scope', dirs=', '.join(seats.read_scope(seat))) if seats.read_scope(seat) else ''))
     out.append('')
     out.append(t('doctor.sessions'))
     for s in recent_sessions():
