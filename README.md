@@ -128,7 +128,7 @@ end-of-turn checks remind instead of sending the agent back. Tier 1: you name a 
 in that window; it runs `agent-kit seat governance`). It lands norms and global memory and runs the daily
 review (when the governance window is a project directory rather than a named window, only the session you
 named governs; another window opened in that project is a work window); a new window confirms its duty with you once, and governance can open windows with their duty and
-scope set first (`agent-kit seat new`); a window with a scope cannot write outside it (temporary and the harness's own working folders aside; what runs on another machine over `ssh` is not judged against this one). Tier 2 (`"strict": true`): windows not yet admitted are read-only
+scope set first (`agent-kit seat new`); a window with a scope cannot write outside it, and one tagged `readonly` writes nowhere (no scope means no scope check) (temporary and the harness's own working folders aside; what runs on another machine over `ssh` is not judged against this one). Tier 2 (`"strict": true`): windows not yet admitted are read-only
 (asking and messaging still work), and you can name windows that alone hold a permission.
 
 **The governance inbox.** Code files anything that needs judgment: new windows, proposed rules,

@@ -210,8 +210,9 @@ def shell_touches(cmd, guarded, cwd, skip=None, also=None):
             named = shell.touched_paths(c, here)
         for p in named:
             hits += under(p, guarded) + ([also(p)] if also and also(p) else [])
-        if (skip and skip(c) and not c.opaque) or (c.name in shell.KNOWN_ARGS and not c.opaque) or shell.python_reads_only(c):
-            continue  # the paths such a command changes are known: a path it only reads is fine
+        if (skip and skip(c) and not c.opaque) or (c.name in shell.KNOWN_ARGS and not c.opaque) or \
+                shell.python_reads_only(c) or shell.python_writes_known(c):
+            continue  # the paths such a command changes are known: a path it only reads or quotes is fine
         h = str(store.home())
         for g in guarded:  # a guarded path written with ~ or $HOME inside quotes or a script
             short = g.rstrip('/').replace(str(Path.home()), '~')
@@ -317,9 +318,10 @@ def seat_scope(e, ctx):
     from . import seats
     if ctx.get('tier', 0) < 1 or ctx.get('governance') or not ctx.get('seat'):
         return None
-    scope = seats.scope(ctx['seat'])
-    if not scope:
-        return None
+    readonly = 'readonly' in seats.tags(ctx['seat'])  # writes nothing but its own agent-kit folder and scratch space
+    scope = [] if readonly else seats.scope(ctx['seat'])
+    if not scope and not readonly:
+        return None  # no scope registered: no scope check
     allowed = [s.rstrip('/') + '/' for s in scope] + scope_allowed(ctx)
     tree = seats.worktree_root(e.get('cwd', ''))
     if tree and seats.project_root(tree) in [str(Path(x)) for x in scope]:
@@ -336,7 +338,7 @@ def seat_scope(e, ctx):
     else:
         return None
     if outside:
-        return t('rule.seat-scope', path=outside[0], scope=', '.join(scope))
+        return t('rule.seat-scope', path=outside[0], scope=', '.join(scope) or t('rule.readonly-scope'))
 
 
 # ------------------------------------------------------------ strict tier: read-only until admitted

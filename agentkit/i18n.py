@@ -347,6 +347,7 @@ M = {
     'review.lookback-cmd': ('全部见 agent-kit journal --since {since}（下面每个窗口只列一部分）', 'All of them: agent-kit journal --since {since} (a part of each window below)'),
     'review.lookback-journal': ('上次巡检以来 {n} 轮，回看交给 {seat}（它把该落成记忆、规范或规则的用 agent-kit propose 交过来）',
                                 '{n} turns since the last review; {seat} does the look-back (what should become memory, norms or rules comes here through agent-kit propose)'),
+    'rule.readonly-scope': ('只读窗口（标签 readonly）', 'a read-only window (tag readonly)'),
     # journal
     'journal.title': ('# 工作日志 {day}', '# Work log {day}'),
     'journal.totals': ('{seats} 个窗口 · {turns} 轮（未正常结束 {open}）· 改 {files} 个文件 · 提交 {commits} · 推送 {pushes} · 拦截 {blocks} · 纠错 {errors}',

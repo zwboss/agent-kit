@@ -638,6 +638,27 @@ def python_targets(c, cwd):
     return [absolute(m, cwd) for m in dict.fromkeys(found)] or [absolute('.', cwd)]
 
 
+PY_WITH = re.compile(r'open\(\s*' + LIT + WMODE + r"""[^)]*\)\s+as\s+(\w+)""")
+
+
+def python_writes_known(c):
+    """True when every place the python code writes names its target (a literal, or a variable set to one),
+    so the paths python_targets gives are all it writes. A write through anything else (a computed path,
+    json.dump into a handle, a subprocess) leaves it unknown."""
+    code = python_code(c)
+    if code is None:
+        return False
+    rest = code
+    for rx in (PY_OPEN, PY_PATH, PY_FIRST, PY_SECOND):
+        rest = re.sub(rx.pattern.replace(LIT, r"""[rbf]{0,2}['"][^'"\n]+['"]"""), ' ', rest)
+    for handle in PY_WITH.findall(code):
+        rest = re.sub(r'\b' + re.escape(handle[1]) + r'\.write(?:lines)?\(', ' ', rest)
+    for var, _ in PY_VAR.findall(code):
+        rest = re.sub(r'open\(\s*' + re.escape(var) + WMODE, ' ', rest)
+        rest = re.sub(r'(?:\b' + re.escape(var) + r'|Path\(\s*' + re.escape(var) + r'\s*\))' + PATH_WRITE, ' ', rest)
+    return not PY_WRITES.search(rest)
+
+
 def inline_script(c):
     """Another interpreter running code given on its command line (-e, or a heredoc): what it writes is not
     told by the words in it."""

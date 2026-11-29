@@ -1094,6 +1094,37 @@ class Core(Home):
         _, _, code = self.stop('ok')
         self.assertEqual(code, 0)
 
+    def test_a_read_only_window_and_a_registered_one_no_longer_waits(self):
+        reg = self.tmp / 'windows.json'
+        reader = self.other('reader')
+        reg.write_text(json.dumps({'reader': {'duty': 'reads the journal', 'tags': ['journal', 'readonly']}}))
+        self.policy(seat_registry_import=str(reg), governance_seat='gov', scope_temp=['~/.claude/jobs/'])
+        from agentkit import seats, store
+        with store.update_json(store.path(seats.REGISTRY)) as r:
+            r.setdefault('pending', {})['name:reader'] = {'since': 'x'}   # it was waiting before it was registered
+        self.assertNotIn('name:reader', seats.registry()['pending'])
+        self.start('s2', reader, seat_env='reader')
+        _, err, code = self.write(reader / 'x.md', 's2', reader, post=False)
+        self.assertEqual(code, 2)                                          # an empty scope is no scope; readonly is
+        self.assertIn('read-only window', err)
+        _, _, code = self.write(self.tmp / 'home' / '.claude' / 'jobs' / 'a.txt', 's2', reader, post=False)
+        self.assertEqual(code, 0)
+        _, _, code = self.bash('agent-kit journal --detail', 's2', reader)
+        self.assertEqual(code, 0)
+
+    def test_a_script_quoting_an_internal_path_is_not_writing_it(self):
+        self.start()
+        state = '~/.agent-kit/state/journal'
+        for cmd, want in (
+                (f"python3 - <<'EOF'\nfrom pathlib import Path\np = Path('src/x.py'); s = p.read_text()\n"
+                 f"p.write_text(s.replace('a', '{state}'))\nEOF", 0),          # every write names its target
+                (f"python3 - <<'EOF'\nwith open('notes.md', 'w') as f:\n    f.write('see {state}')\nEOF", 0),
+                (f"python3 - <<'EOF'\nfrom pathlib import Path\nimport os\np = Path(os.path.expanduser('{state}/x'))\np.write_text('')\nEOF", 2),  # a target it cannot tell
+                (f"python3 - <<'EOF'\nimport json\njson.dump({{}}, open(make('{state}'), 'w'))\nEOF", 2),
+                (f'readlink -f $(which agent-kit); ls {state}', 0)):               # a substitution earlier on the line
+            _, err, code = self.bash(cmd)
+            self.assertEqual(code, want, cmd + err)
+
     def test_an_imported_registry_gives_each_window_its_scope(self):
         import os
         reg = self.tmp / 'windows.json'

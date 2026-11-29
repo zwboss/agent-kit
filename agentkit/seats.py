@@ -35,6 +35,7 @@ def registry():
             if isinstance(v, dict):
                 tags = list(v.get('tags') or []) + (['research'] if v.get('research') else [])
                 seat = r['seats'].setdefault(f'name:{name}', {'since': v.get('since', ''), 'by': 'import'})
+                r['pending'].pop(f'name:{name}', None)  # registered there: no longer waiting here
                 seat.update(duty=v.get('duty', ''), tags=tags, scope=[str(config.expand(x)) for x in v.get('scope') or []])
     return r
 
@@ -195,7 +196,8 @@ def duty(seat):
 
 
 def scope(seat):
-    """Directories a seat writes in (set when it is registered; empty = no scope check)."""
+    """Directories a seat writes in (set when it is registered; empty = no scope check; a seat that writes
+    nowhere has the tag `readonly`)."""
     return list(registry()['seats'].get(seat, {}).get('scope') or [])
 
 
