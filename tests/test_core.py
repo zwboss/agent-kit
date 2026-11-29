@@ -1293,6 +1293,9 @@ class Core(Home):
                 (f'codex-task start --task t --new --engine gemini --cwd {self.project} --prompt-file q.md', 0),
                 (f'codex-task start --task t --new --cwd {self.project} --prompt-file q.md', 2),  # a work run there writes there
                 (f'git -C {self.project} commit -m "fix"', 2),
+                (f'git -C {self.project} worktree add -q -b topic {lab}/.worktrees/topic main', 0),   # the directory it makes
+                (f'git -C {lab} worktree add -b topic {self.project}/wt main', 2),
+                (f'cd {self.project} && git worktree remove {lab}/.worktrees/topic', 0),
                 (f'git -C {lab} commit -m "see https://example.com/{self.project}"', 0),   # a message is text
                 (f"cd {lab} && python3 - <<'EOF'\nimport pandas as pd\nx = a/b.W\nprint(x)\nEOF", 0),  # reading code
                 (f"cd {lab} && python3 - <<'EOF'\nopen('{self.project}/x.txt', 'w').write('x')\nEOF", 2),

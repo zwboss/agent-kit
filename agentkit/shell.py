@@ -753,8 +753,19 @@ def write_targets(c, cwd=''):
     if name == 'dd':
         return [absolute(a[3:], cwd) for a in c.argv if a.startswith('of=')]
     if name == 'git':
-        opts, sub, _ = git_parts(c.argv)
+        opts, sub, rest = git_parts(c.argv)
         if not git_read_only(c.argv):
-            where = next((opts[i + 1] for i, o in enumerate(opts) if o == '-C' and i + 1 < len(opts)), '')
-            return [absolute(where or '.', cwd)]
+            where = absolute(next((opts[i + 1] for i, o in enumerate(opts) if o == '-C' and i + 1 < len(opts)), '') or '.', cwd)
+            if sub == 'worktree' and rest[:1] and rest[0] in ('add', 'remove', 'move'):
+                # the directory it makes or takes away is what changes; the repository only records it
+                words, skip = [], False
+                for a in rest[1:]:
+                    if skip or a.startswith('-'):
+                        skip = not skip and a in ('-b', '-B', '--reason')
+                        continue
+                    words.append(a)
+                made = words[:2] if rest[0] == 'move' else words[:1]
+                if made:
+                    return [absolute(w, where) for w in made]
+            return [where]
     return []
