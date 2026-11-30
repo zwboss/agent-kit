@@ -489,6 +489,9 @@ def simple_read_only(c, extra=()):
     if name == 'plutil':
         return bool({'-p', '-lint', '-help'} & set(w)) and not \
             {'-convert', '-insert', '-replace', '-remove', '-extract', '-o', '-create'} & set(w)
+    if name == 'defaults':  # macOS settings: read, read-type, domains, find; `-currentHost` / `-host h` come first
+        args = [a for i, a in enumerate(w[1:], 1) if not a.startswith('-') and w[i - 1] != '-host']
+        return bool(args) and args[0] in ('read', 'read-type', 'domains', 'find', 'help')
     if name == 'case':
         return False
     if name == 'agent-kit':

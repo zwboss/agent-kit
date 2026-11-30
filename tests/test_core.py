@@ -1408,11 +1408,15 @@ class Core(Home):
         self.assertIn('read-only window', err)
         _, _, code = self.write(self.tmp / 'home' / '.claude' / 'jobs' / 'a.txt', 's2', reader, post=False)
         self.assertEqual(code, 0)
-        for cmd in ('agent-kit journal --detail', 'plutil -p ~/Library/LaunchAgents/x.plist', 'plutil -lint a.plist'):
+        for cmd in ('agent-kit journal --detail', 'plutil -p ~/Library/LaunchAgents/x.plist', 'plutil -lint a.plist',
+                    'defaults read /Applications/Some.app/Contents/Info.plist CFBundleIdentifier',
+                    'defaults -currentHost read com.example.app', 'defaults domains'):
             _, err, code = self.bash(cmd, 's2', reader)
             self.assertEqual(code, 0, cmd + err)
-        _, _, code = self.bash(f'plutil -convert xml1 {reader}/a.plist', 's2', reader)
-        self.assertEqual(code, 2)
+        for cmd in (f'plutil -convert xml1 {reader}/a.plist', f'defaults write {reader}/a.plist key -bool true',
+                    f'defaults export com.example.app {reader}/a.plist', f'defaults -host read write {reader}/a.plist k v'):
+            _, _, code = self.bash(cmd, 's2', reader)
+            self.assertEqual(code, 2, cmd)
 
     def test_a_scope_written_through_a_link_is_the_directory_it_names(self):
         """A tree moved to another disk with a link left at its old place: the scope may be written either way."""
