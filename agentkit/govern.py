@@ -458,14 +458,15 @@ QUESTION = re.compile(r'[?？]|(?:要不要|是否|可以吗|能否|能不能)|'
                       re.I)
 
 
-def user_said(quote, seat=None, minutes=30, action=None, session=None):
+def user_said(quote, seat=None, minutes=30, action=None, session=None, *, transcript=None):
     """True when `quote` is the user's own words: at least MIN_QUOTE characters, found in a user message or
     question answer of `session` (when known) or of `seat`'s sessions from the last `minutes`, and, with
-    `action`, saying that action without negating it ("don't pause" is no consent to pause)."""
-    return bool(quote_source(quote, seat, minutes, action, session))
+    `action`, saying that action without negating it ("don't pause" is no consent to pause).
+    First-time governance supplies the native record as a (harness, path) pair."""
+    return bool(quote_source(quote, seat, minutes, action, session, transcript=transcript))
 
 
-def quote_source(quote, seat=None, minutes=30, action=None, session=None):
+def quote_source(quote, seat=None, minutes=30, action=None, session=None, *, transcript=None):
     """Identify the recent user message that supplied the quote."""
     quote = (quote or '').strip().strip('"\'“”')
     # “单窗口” is also a complete answer when selecting a level.
@@ -473,10 +474,16 @@ def quote_source(quote, seat=None, minutes=30, action=None, session=None):
         return None
     if action and not re.search(ACTION_WORDS[action], quote, re.I):
         return None
-    fresh = time.time() - minutes * 60
+    now = time.time()
+    fresh = now - minutes * 60
     d = store.state('sessions')
     matches = []
-    for f in d.glob('*.json') if d.exists() else []:
+    if transcript is not None:
+        from . import transcripts
+        harness, path = transcript
+        matches.extend((stamp, session, text) for stamp, text in transcripts.bootstrap_prompts(harness, path, session)
+                       if fresh < stamp <= now and quote in text)
+    for f in d.glob('*.json') if transcript is None and d.exists() else []:
         s = store.read_json(f, {})
         if session is not None and s.get('sid') != session:
             continue

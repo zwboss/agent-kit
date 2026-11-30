@@ -25,8 +25,8 @@ def resolve_seat(text):
     return f'name:{text}'
 
 
-SESSION_ENV = ('CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'ANTIGRAVITY_CONVERSATION_ID',
-               'AGENT_KIT_SESSION')
+SESSION_ENV = {'CLAUDE_CODE_SESSION_ID': 'claude', 'CODEX_THREAD_ID': 'codex', 'CODEX_SESSION_ID': 'codex',
+               'ANTIGRAVITY_CONVERSATION_ID': 'antigravity', 'AGENT_KIT_SESSION': ''}
 AGENT_ENV = (*SESSION_ENV, 'CLAUDECODE', 'CODEX_CI', 'CODEX_SANDBOX', 'ANTIGRAVITY_AGENT',
              'ANTIGRAVITY_LS_ADDRESS', 'AGENT_KIT_EPHEMERAL')
 
@@ -40,7 +40,7 @@ def harness_context():
 
 
 def caller_seat():
-    """A harness session's identity comes only from its hook state."""
+    """A harness session's identity comes only from its saved session state."""
     from . import session
     sid = caller_session()
     if sid:
@@ -238,7 +238,35 @@ def cmd_error(a):
     return 0
 
 
-def cmd_seat(a):
+def cmd_bootstrap_governance(a, sid):
+    from . import session, transcripts
+
+    cwd = os.getcwd()
+    identity = {}
+    seat = seats.identify({'session': sid, 'cwd': cwd}, identity)
+    if not seat:
+        raise ValueError('no registered seat for this harness session')
+    harness = next(h for var, h in SESSION_ENV.items() if os.environ.get(var))
+    path = transcripts.bootstrap_path(harness, sid)
+    if not govern.user_said(a.quote, seat, action='governance', session=sid, transcript=(harness, path)):
+        print(t('cli.need-user-quote', action=t('action.governance')))
+        return 1
+
+    with session.lock(sid):
+        if caller_seat():  # A hook registered this session while the command was starting.
+            return cmd_seat(a)
+        state = session.load(sid)
+        if state.get('seat') or state.get('ephemeral'):
+            raise ValueError('no registered seat for this harness session')
+        store.ensure_repo()
+        seats.set_governance(seat, session_id=sid, name=a.name, actor=(seat, sid), bootstrap=True)
+        state.update(identity, sid=sid, harness=harness, cwd=cwd, transcript=str(path))
+        session.save(sid, state)
+    print(t('seat.governance-set', seat=seats.label(seat)))
+    return 0
+
+
+def cmd_seat(a, bootstrap=False):
     actor = caller()
     me, sid = actor
     if a.adopt is not None and (a.action not in ('new', 'admit') or not a.lead):
@@ -272,6 +300,8 @@ def cmd_seat(a):
         print(t('cli.done'))
         return 0
     if a.action == 'governance':
+        if bootstrap:
+            return cmd_bootstrap_governance(a, sid)
         if a.clear:
             terminal = human()
             if not terminal and not govern.user_said(a.quote, me, action='clear-governance', session=sid or None):
@@ -926,19 +956,24 @@ def run(argv=None):
                'todo': ('list', 'lint', 'check'), 'inbox': (None, 'list', 'show'), 'error': (None, 'list'), 'seat': (None, 'list'),
                'activity': None, 'watch': None, 'journal': None, 'transcript': None, 'init': None, 'setup': None, 'uninstall': None}
     reg = seats.registry()
+    governed = bool(seats.governance_of(reg)) or seats.strict()
     reading_only = a.cmd in reading and (reading[a.cmd] is None or getattr(a, 'action', None) in reading[a.cmd])
     needs_session = (not reading_only or a.cmd in ('daily', 'journal', 'activity', 'watch', 'transcript', 'uninstall')
                      or a.cmd in ('setup', 'todo', 'rules') and a.action in ('done', 'skipped', 'pending', 'check', 'test')
                      or a.cmd == 'init' and not (a.plan or a.dry_run))
-    if needs_session and harness_context() and not caller_seat():
-        raise ValueError('no registered seat for this harness session')
+    bootstrap = False
+    if needs_session and harness_context() and (governed or a.cmd not in ('init', 'setup')) and not caller_seat():
+        bootstrap = (not governed and a.cmd == 'seat' and a.action == 'governance'
+                     and not a.clear and not a.seat and bool(caller_session()))
+        if not bootstrap:
+            raise ValueError('no registered seat for this harness session')
     if a.cmd == 'daily' and harness_context():
         seats._require(caller(), 'hierarchy', reg=reg)
     if a.cmd in ('init', 'uninstall') and needs_session and seats.governance_of(reg):
         actor = caller()
         if harness_context():
             seats._require(actor, 'govern', reg=reg)
-    if not reading_only:
+    if not reading_only and not bootstrap:
         store.ensure_repo()  # only commands that write create the data directory
     if a.cmd == 'init':
         return cmd_init(a)
@@ -964,7 +999,7 @@ def run(argv=None):
             a.text = a.id or ''
         return cmd_error(a)
     if a.cmd == 'seat':
-        return cmd_seat(a)
+        return cmd_seat(a, bootstrap)
     if a.cmd in ('activity', 'watch'):
         return cmd_activity(a)
     if a.cmd == 'grant':

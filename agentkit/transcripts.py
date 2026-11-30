@@ -9,6 +9,7 @@ prints the latest user and assistant messages of the window's recent sessions (C
 import json
 import os
 import re
+from datetime import datetime
 from pathlib import Path
 
 from . import seats, store
@@ -77,6 +78,66 @@ def text_of(content):
         return '\n'.join(str(x.get('text', '')) for x in content if isinstance(x, dict) and
                          x.get('type') in ('text', 'input_text', 'output_text'))
     return ''
+
+
+def bootstrap_path(harness, sid):
+    """Locate the native session record before a hook has reported its path."""
+    if not re.fullmatch(r'[a-zA-Z0-9_-]+', sid):
+        return None
+    if harness == 'antigravity':
+        root = Path.home() / '.gemini' / 'antigravity' / 'brain'
+        pattern = f'{sid}/.system_generated/logs/transcript_full.jsonl'
+    elif harness == 'claude':
+        root = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude') / 'projects'
+        pattern = f'*/{sid}.jsonl'
+    elif harness == 'codex':
+        root = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'sessions'
+        pattern = f'*/*/*/rollout-*-{sid}.jsonl'
+    else:
+        return None
+    matches = [p for p in root.glob(pattern) if p.is_file() and p.resolve() == root.resolve() / p.relative_to(root)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _bootstrap_user_text(row, harness, sid):
+    if harness == 'antigravity' and row.get('type') == 'USER_INPUT' and row.get('source') == 'USER_EXPLICIT':
+        return re.sub(r'^\s*<USER_REQUEST>\s*|\s*</USER_REQUEST>\s*$', '', text_of(row.get('content')))
+    if harness == 'claude' and row.get('type') == 'user' and row.get('sessionId') == sid:
+        if not (row.get('isMeta') or row.get('isSidechain') or 'toolUseResult' in row):
+            return text_of((row.get('message') or {}).get('content'))
+    if harness == 'codex' and row.get('type') == 'event_msg':
+        payload = row.get('payload') or {}
+        if payload.get('type') == 'user_message':
+            return text_of(payload.get('message'))
+        item = payload.get('item') or {}
+        if payload.get('type') == 'item_completed' and payload.get('thread_id') == sid and item.get('type') == 'UserMessage':
+            return text_of(item.get('content'))
+    return ''
+
+
+def bootstrap_prompts(harness, path, sid):
+    """Yield timestamped user prompts from the exact session, excluding assistant and tool output."""
+    if path is None:
+        return
+    try:
+        with path.open(errors='replace') as f:
+            if harness == 'codex':
+                header = json.loads(f.readline())
+                if header.get('type') != 'session_meta' or (header.get('payload') or {}).get('id') != sid:
+                    return
+            for line in f:
+                try:
+                    row = json.loads(line)
+                    text = _bootstrap_user_text(row, harness, sid).strip()
+                    if text and not text.startswith('<'):
+                        stamp = row.get('created_at' if harness == 'antigravity' else 'timestamp', '')
+                        date = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+                        if date.tzinfo is not None:
+                            yield date.timestamp(), text
+                except (AttributeError, TypeError, ValueError, OverflowError):
+                    continue
+    except (OSError, AttributeError, ValueError):
+        return
 
 
 def messages(path):

@@ -1,6 +1,9 @@
 """The installer in a throwaway HOME: what it asks, what it writes, and how it takes over existing files."""
 import json
+import os
+import shutil
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from helpers import Home
@@ -51,6 +54,154 @@ class Install(Home):
         self.assertTrue(state['updated'])
         self.assertIn('agent-kit setup', out[-1])
         self.assertIn('agent-kit setup --skip', out[-1])
+
+    def test_fresh_init_and_setup_from_unregistered_harnesses(self):
+        from agentkit import seats, store
+
+        bin_dir = self.tmp / 'bin'
+        bin_dir.mkdir()
+        # Exercise the installer without installing a real plugin or scheduler job.
+        for name in ('codex', 'launchctl', 'systemctl', 'crontab'):
+            (bin_dir / name).symlink_to(shutil.which('true'))
+        for var in ('ANTIGRAVITY_CONVERSATION_ID', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID'):
+            with self.subTest(harness=var):
+                home = self.tmp / var
+                home.mkdir()
+                data = home / '.agent-kit'
+                sid = 'fresh-session'
+                env = {var: sid, 'HOME': str(home), 'AGENT_KIT_HOME': str(data),
+                       'PATH': str(bin_dir) + os.pathsep + os.environ['PATH']}
+                code, out, err = self.cli('init', '--plan', env=env)
+                self.assertEqual(code, 0, out + err)
+                self.assertFalse(data.exists())
+                code, out, err = self.cli('init', '--yes', '--harness', 'antigravity,codex',
+                                          '--manage', '--daily', '08:00', env=env)
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(store.read_json(data / 'config.json')['daily'], '08:00')
+                self.assertFalse((data / seats.REGISTRY).exists())
+                self.assertFalse((data / 'state' / 'sessions').exists())
+                for flag, expected in (('--done', 'done'), ('--skip', 'skipped'), ('--reset', 'pending')):
+                    code, out, err = self.cli('setup', flag, '--json', env=env)
+                    self.assertEqual(code, 0, out + err)
+                    self.assertEqual(json.loads(out)['status'], expected)
+                self.assertFalse((data / seats.REGISTRY).exists())
+                self.assertFalse((data / 'state' / 'sessions').exists())
+
+    def test_first_governance_uses_actual_session_transcript_before_hooks(self):
+        from agentkit import seats, session
+
+        sid = 'first-governance'
+        quote = '把这个窗口设为总控窗口'
+        args = ('seat', 'governance', '--name', 'CEO', '--quote', quote)
+        env = {'ANTIGRAVITY_CONVERSATION_ID': sid}
+        code, out, err = self.cli('init', '--yes', '--harness', 'antigravity', '--daily', 'none', env=env)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(seats.registry()['seats'], {})
+        self.assertFalse(session._file(sid).exists())
+
+        transcript = self.home().parent / '.gemini' / 'antigravity' / 'brain' / sid / (
+            '.system_generated/logs/transcript_full.jsonl')
+        transcript.parent.mkdir(parents=True)
+        now = datetime.now(timezone.utc)
+        user_row = {'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'content': '<USER_REQUEST>' + quote + '</USER_REQUEST>',
+                    'created_at': now.isoformat()}
+        stale_row = dict(user_row, created_at=(now - timedelta(hours=1)).isoformat())
+        model_row = dict(user_row, type='PLANNER_RESPONSE', source='MODEL')
+        transcript.write_text('\n'.join(map(json.dumps, (stale_row, model_row))) + '\n')
+        code, out, err = self.cli(*args, env=env)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('quote', out)
+        transcript.write_text(json.dumps(dict(user_row, content='不要' + quote)) + '\n')
+        code, out, err = self.cli(*args, env=env)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('quote', out)
+        transcript.write_text(json.dumps(user_row) + '\n')
+        code, out, err = self.cli(*args, env={'ANTIGRAVITY_CONVERSATION_ID': 'unknown'})
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('quote', out)
+        for invalid in ({'CLAUDECODE': '1'}, dict(env, AGENT_KIT_EPHEMERAL='1')):
+            code, out, err = self.cli(*args, env=invalid)
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('no registered seat', err)
+        self.assertFalse(session._file(sid).exists())
+        self.assertFalse(session._file('unknown').exists())
+        self.assertEqual(seats.registry()['seats'], {})
+
+        code, out, err = self.cli(*args, env=env)
+        self.assertEqual(code, 0, out + err)
+        seat = f'dir:{self.project.resolve()}'
+        reg = seats.registry()
+        self.assertEqual((reg['governance'], reg['governance_sessions']), (seat, [sid]))
+        self.assertEqual(reg['seats'][seat]['name'], 'CEO')
+        state = session.load(sid)
+        self.assertEqual((state['sid'], state['seat']), (sid, seat))
+        code, out, err = self.cli('seat', 'list', env=env)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('CEO', out)
+        code, out, err = self.cli('seat', 'new', 'ranklist-lead', '--lead', '--name', '榜单主管', env=env)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(seats.registry()['seats']['name:ranklist-lead']['name'], '榜单主管')
+        code, out, err = self.cli('setup', '--done', env=env)
+        self.assertEqual(code, 0, out + err)
+
+    def test_first_governance_reads_codex_and_claude_user_records(self):
+        from agentkit import session
+
+        sid = 'named-session'
+        quote = 'Set this as the governance seat'
+        args = ('seat', 'governance', '--quote', quote)
+        stamp = datetime.now(timezone.utc).isoformat()
+        for var, relative, prefix, untrusted, user in (
+                ('CODEX_THREAD_ID', f'.codex/sessions/2026/11/30/rollout-fixture-{sid}.jsonl',
+                 [{'type': 'session_meta', 'payload': {'id': sid}}],
+                 {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                                                       'content': [{'type': 'input_text', 'text': quote}]}},
+                 {'type': 'event_msg', 'payload': {'type': 'item_completed', 'thread_id': sid,
+                                                   'item': {'type': 'UserMessage', 'content': [{'type': 'text', 'text': quote}]}}}),
+                ('CLAUDE_CODE_SESSION_ID', f'.claude/projects/-fixture/{sid}.jsonl', [],
+                 {'type': 'user', 'sessionId': sid, 'isMeta': True, 'message': {'content': quote}},
+                 {'type': 'user', 'sessionId': sid, 'message': {'content': quote}})):
+            with self.subTest(harness=var):
+                home = self.tmp / var
+                path = home / relative
+                path.parent.mkdir(parents=True)
+                env = {var: sid, 'HOME': str(home), 'AGENT_KIT_HOME': str(home / '.agent-kit'),
+                       'AGENT_KIT_SEAT': 'control', 'CLAUDE_CONFIG_DIR': ''}
+                rows = prefix + [dict(untrusted, timestamp=stamp)]
+                path.write_text('\n'.join(map(json.dumps, rows)) + '\n')
+                code, out, err = self.cli(*args, env=env)
+                self.assertEqual(code, 1, out + err)
+                self.assertFalse((home / '.agent-kit').exists())
+                with path.open('a') as f:
+                    f.write(json.dumps(dict(user, timestamp=stamp)) + '\n')
+                code, out, err = self.cli(*args, env=env)
+                self.assertEqual(code, 0, out + err)
+                data = home / '.agent-kit'
+                self.assertEqual(json.loads((data / 'seats.json').read_text())['governance'], 'name:control')
+                state = json.loads((data / 'state' / 'sessions' / session._file(sid).name).read_text())
+                self.assertEqual(state['seat'], 'name:control')
+
+    def test_bootstrap_keeps_other_unauthenticated_commands_closed(self):
+        from agentkit import seats
+
+        cmds = (('init', '--yes'), ('setup', '--done'), ('setup', '--skip'), ('setup', '--reset'),
+                ('seat', 'governance', '--quote', 'Set this as the governance seat'))
+        always_closed = (('uninstall',), ('daily',), ('journal',), ('activity',), ('watch',),
+                         ('transcript', 'CEO'), ('seat', 'new', 'spoof', '--lead'))
+        for mode in ('tier0', 'strict-only', 'tier1', 'tier2'):
+            if mode == 'strict-only':
+                self.policy(strict=True)
+            elif mode == 'tier1':
+                self.policy(strict=False)
+                seats.set_governance('name:control')
+            elif mode == 'tier2':
+                self.policy(strict=True)
+            for env in ({'ANTIGRAVITY_CONVERSATION_ID': 'unknown'}, {'CLAUDECODE': '1'}):
+                for args in always_closed + (cmds if mode != 'tier0' else ()):
+                    with self.subTest(mode=mode, env=env, args=args):
+                        code, out, err = self.cli(*args, env=env)
+                        self.assertEqual(code, 1, out + err)
+                        self.assertIn('no registered seat', err)
 
     def test_setup_reads_an_uninstalled_home_without_creating_it(self):
         code, out, err = self.cli('setup')

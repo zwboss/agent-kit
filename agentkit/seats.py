@@ -947,10 +947,12 @@ def rename(old, new, *, actor=None):
     return left
 
 
-def set_governance(seat, by='user', session_id='', name=None, *, actor=None):
+def set_governance(seat, by='user', session_id='', name=None, *, actor=None, bootstrap=False):
     """The user selects the governance seat (tier 1 from now on). For a project directory, the session that
     asked is recorded: another window opened in the same project is a work window."""
     with _edit() as (r, current):
+        if bootstrap and (governance_of(current) or strict()):
+            raise ValueError('no registered seat for this harness session')
         if governance_of(current):
             _require(actor, 'hierarchy', reg=current)
         if policy_governance() and policy_governance() != seat:
