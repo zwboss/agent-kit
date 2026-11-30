@@ -5,13 +5,14 @@ requires naming what it left behind (a registered seat, a rule with tests, a nor
 to-do, or a written reason), so nothing is closed by forgetting it.
 """
 import json
+import hashlib
 import re
 import shlex
 import subprocess
 import time
 from pathlib import Path
 
-from . import config, redact, store
+from . import config, redact, seats, store
 from .i18n import t
 
 INBOX = ('governance', 'inbox.json')
@@ -39,24 +40,44 @@ def inbox():
     return d
 
 
-def add(kind, text, seat='', project='', ref='', dedupe=''):
+def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', target=None, origin=None):
     """New inbox item; with `dedupe`, an open item with the same key is reused instead."""
+    reg = seats.registry()
+    origin = seats.domain(seat, session, reg) if origin is None else origin
+    requested = target or ('domain' if origin else 'global')
+    if kind in REVIEW_KINDS or (not origin and target is None and kind == 'proposal' and text.startswith('[memory]')):
+        route = 'review'
+    elif kind in ('proposal', 'error', 'admit', 'crossseat', 'escalate', 'confirm') and requested == 'domain' and seats.lead_of(origin, reg):
+        route = origin
+    else:
+        route = 'governance'
     with store.update_json(store.path(*INBOX)) as d:
         d.setdefault('next', 1)
         d.setdefault('items', [])
+        if ref.startswith('E-'):
+            errors = store.read_json(store.path(*ERRORS), {}).get('items', [])
+            key = next((e.get('key', '') for e in errors if e['id'] == ref), '')
+            matching = [e for e in errors if key and e.get('key') == key]
+            if repeated_error_is_global(key, origin, matching):
+                route, requested = 'governance', 'global'
+                escalate_errors(d, matching, key)
         if dedupe:
             for it in d['items']:
-                if it['status'] == 'open' and it.get('dedupe') == dedupe:
+                if it['status'] == 'open' and it.get('dedupe') == dedupe and it.get('origin_domain', '') == origin and (
+                        not it.get('requested_scope') or it['requested_scope'] == requested):
                     it['count'] = it.get('count', 1) + 1
                     it['text'] = text[:1500]
                     return it['id']
         iid = f"I-{d['next']:04d}"
         d['next'] += 1
         d['items'].append(dict(id=iid, kind=kind, text=text[:1500], seat=seat, project=project, ref=ref, dedupe=dedupe,
-                               created=store.now(), created_unix=time.time(), status='open', blocking=kind in BLOCKING))
+                               created=store.now(), created_unix=time.time(), status='open', blocking=kind in BLOCKING,
+                               origin_domain=origin, requested_scope=requested, handler=route))
     store.commit(f'inbox: {iid} {kind}', 'agent-kit', [store.path(*INBOX), store.path(*ERRORS)])
-    if kind in BLOCKING or kind == 'daily-review':
-        notify(t('inbox.notify', id=iid, kind=kind, text=text[:200]))
+    if kind in BLOCKING or kind == 'daily-review' and not seats.reviewer(reg):
+        receiver = (seats.reviewer(reg) if route == 'review' else seats.lead_of(route, reg)) or seats.governance_of(reg)
+        if receiver:
+            push(receiver, t('inbox.notify', id=iid, kind=kind, text=text[:200]))
     return iid
 
 
@@ -89,14 +110,16 @@ def check_left(item, left, note):
     return ''
 
 
-def close(iid, left, note='', who='governance'):
+def close(iid, left, note='', who='governance', *, actor=None):
     with store.update_json(store.path(*INBOX)) as d:
         it = next((x for x in d.get('items', []) if x['id'] == iid), None)
-        if not it:
+        if not it or not allowed(actor, it, 'inbox_handle'):
             return t('inbox.no-item', id=iid)
         if it['status'] != 'open':
             return t('inbox.closed-already', id=iid)
-        err = check_left(it, left, note)
+        if actor is not None and it['kind'] == 'confirm' and it.get('origin_domain'):
+            return t('confirm.use-command')
+        err = evidence_scope(actor, it, left) or check_left(it, left, note)
         if err:
             return err
         it.update(status='closed', left=left, note=note, closed=store.now(), by=who)
@@ -105,10 +128,63 @@ def close(iid, left, note='', who='governance'):
         done = dict(it)
     store.commit(f'inbox: close {iid} ({left})', who, [store.path(*INBOX), store.path(*ERRORS)])
     if done.get('seat') and done['kind'] in ('proposal', 'crossseat', 'error', 'escalate'):
-        from . import seats
-        if not seats.is_governance(done['seat']):
-            tell(done['seat'], t('seatbox.closed', id=iid, kind=done['kind'], left=left, note=note[:200]), ref=iid)
+        lead = seats.lead_domain(*actor) if actor else ''
+        if not seats.is_governance(done['seat']) and (not lead or
+                seats.authorize(*actor, 'tell', done['seat'])):
+            tell(done['seat'], t('seatbox.closed', id=iid, kind=done['kind'], left=left, note=note[:200]),
+                 ref=iid, actor=actor if lead else None)
     return ''
+
+
+def evidence_scope(actor, item, left):
+    if actor is None or seats.authorize(*actor, 'govern'):
+        return ''
+    from . import memory, todo
+    kind, _, ref = left.partition(':')
+    domain = seats.lead_domain(*actor)
+    if kind in ('reason', 'done', 'relayed'):
+        return ''
+    if kind == 'seat':
+        if domain and seats.authorize(*actor, 'manage_child', ref) and ref == item.get('ref'):
+            return ''
+    elif kind in ('memory', 'norm', 'todo'):
+        p = Path(ref.split('#', 1)[0]).expanduser().resolve()
+        if domain:
+            if kind == 'norm' and p == memory.domain_norms_file(domain).resolve():
+                return ''
+            if kind == 'memory' and p.is_relative_to(memory.domain_dir(domain).resolve()):
+                return ''
+            if kind == 'todo':
+                reg = seats.registry()
+                for seat in reg['seats']:
+                    if seats.authorize(*actor, 'assign', seat, reg=reg):
+                        target = todo.file_of(seat, create=False)
+                        if p == target.resolve():
+                            store.managed_path(target, target.parent)
+                            return ''
+        elif kind == 'memory' and p.parent in {d.resolve() for d in memory.all_stores()}:
+            if p.is_file() and not memory.triggered(memory.parse(p)[0]):
+                return ''
+    return 'inbox evidence is outside the handler’s scope'
+
+
+def escalate(iid, note, *, actor):
+    if not note.strip():
+        return 'escalation needs a reason'
+    with store.update_json(store.path(*INBOX)) as d:
+        it = next((x for x in d.get('items', []) if x['id'] == iid), None)
+        if not it or not allowed(actor, it, 'inbox_escalate'):
+            return t('inbox.no-item', id=iid)
+        if it['status'] != 'open':
+            return t('inbox.closed-already', id=iid)
+        _escalate(it, note, actor[0])
+    store.commit(f'inbox: escalate {iid}', actor[0], [store.path(*INBOX)])
+    return ''
+
+
+def _escalate(item, note, who):
+    item.setdefault('history', []).append(dict(handler=item.get('handler'), note=note, by=who, at=store.now()))
+    item['handler'] = 'governance'
 
 
 def prune_inbox(days=90, tier0_days=30):
@@ -138,23 +214,30 @@ def notify(text):
 
 def seatbox(seat):
     from .memory import seat_home
-    return seat_home(seat) / 'inbox.json'
+    home = seat_home(seat)
+    return store.managed_path(home / 'inbox.json', home)
 
 
 REVIEW_KINDS = ('daily-review', 'digest')  # the journal seat's, when one is registered
 
 
-def items_for(seat, governance):
-    """The open inbox items a seat works on: the daily review and the digest go to the journal seat when one
-    is registered, everything else (and those two without one) to governance."""
-    from . import journal
-    reader = journal.reporter()
-    items = open_items()
-    if reader and seat == reader:
-        return [x for x in items if for_review(x)]
-    if not governance:
-        return []
-    return [x for x in items if not reader or not for_review(x)]
+def handler(item, reg=None):
+    route = item.get('handler') or ('review' if for_review(item) else 'governance')
+    if route not in ('review', 'governance') and not seats.lead_of(route, reg):
+        return 'governance'
+    return route
+
+
+def allowed(actor, item, action='inbox_read', reg=None):
+    reg = seats.registry() if reg is None else reg
+    return seats.authorize_actor(actor, action, dict(item, handler=handler(item, reg)), reg=reg)
+
+
+def items_for(seat, session_id):
+    reg = seats.registry()
+    # Older internal callers passed a governance flag. It is never used as authority.
+    sid = session_id if isinstance(session_id, str) else None if session_id else ''
+    return [it for it in open_items() if allowed((seat, sid), it, 'inbox_queue', reg)]
 
 
 def for_review(item):
@@ -162,30 +245,47 @@ def for_review(item):
     return item['kind'] in REVIEW_KINDS or (item['kind'] == 'proposal' and item.get('text', '').startswith('[memory]'))
 
 
-def tell(seat, text, ref=''):
+def tell(seat, text, ref='', *, actor=None):
     """A line for a seat, shown in its context at its next message (never typed into its window)."""
     from . import activity
-    with store.update_json(seatbox(seat)) as d:
+    reg = seats.registry()
+    seats._require(actor, 'tell', seat, reg=reg)
+    global_notice = actor is None or seats.authorize_actor(actor, 'hierarchy', reg=reg) or not seats.governance_of(reg)
+    bound = reg['seats'].get(seat, {}).get('lead_sessions', [])
+    domain_id, epoch = seats.membership(seat, next(iter(bound), ''), reg)
+    p = seatbox(seat)
+    with store.update_json(p, within=p.parent) as d:
         d.setdefault('next', 1)
         d.setdefault('items', [])
         mid = f"N-{d['next']:04d}"
         d['next'] += 1
         d['items'].append(dict(id=mid, kind='notice', text=text[:1500], ref=ref, created=store.now(),
-                               created_unix=time.time(), delivered=False))
-    activity.log(seat, 'notice', text[:300])
+                               created_unix=time.time(), delivered=False, global_notice=global_notice,
+                               domain=domain_id, domain_epoch=epoch))
+    activity.log(seat, 'notice', text[:300], membership=(domain_id, epoch))
     return mid
 
 
-def deliver(seat, limit=2000):
+def deliver(seat, limit=2000, *, format_messages=None, session_id=''):
     """Undelivered notices for a seat, as many as fit in `limit` characters; only those are marked delivered."""
     out, used = [], 0
     p = seatbox(seat)
     if not p.exists():
         return out
-    with store.update_json(p) as d:
+    with store.update_json(p, within=p.parent) as d:
+        reg = seats.registry()
+        membership = seats.membership(seat, session_id, reg)
+        bound = reg['seats'].get(seat, {}).get('lead_sessions', [])
+        current = seats.membership(seat, next(iter(bound), session_id), reg)
+        legacy = not seats.has_domains(reg)
+        d['items'] = [it for it in d.get('items', []) if it.get('global_notice') or
+                      ('domain' not in it and legacy) or (it.get('domain'), it.get('domain_epoch')) == current]
         for it in d.get('items', []):
-            if it.get('delivered'):
+            if it.get('delivered') or (not it.get('global_notice') and 'domain' in it and
+                                       (it['domain'], it.get('domain_epoch')) != membership):
                 continue
+            if format_messages and len(format_messages(out + [it])) > limit:
+                break
             if out and used + len(it['text']) > limit:
                 break
             it['delivered'] = True
@@ -211,14 +311,16 @@ def push(seat, text):
 
 # ------------------------------------------------------------ errors
 
-def record_error(source, seat, project, said='', context='', key=''):
+def record_error(source, seat, project, said='', context='', key='', *, session=''):
     """A mistake signal. Returns the error id. Repeats of a landed mistake open an escalation."""
+    origin = seats.domain(seat, session)
     with store.update_json(store.path(*ERRORS)) as d:
         d.setdefault('next', 1)
         d.setdefault('items', [])
         if key:
             for it in d['items']:
-                if it.get('key') == key and it.get('seat') == seat and it['at'][:10] == store.today() and it['status'] == 'open':
+                if it.get('key') == key and it.get('seat') == seat and it.get('domain', '') == origin and (
+                        it['at'][:10] == store.today() and it['status'] == 'open'):
                     it['count'] = it.get('count', 1) + 1
                     return it['id']
         eid = f"E-{d['next']:04d}"
@@ -226,13 +328,13 @@ def record_error(source, seat, project, said='', context='', key=''):
         landed = [it for it in d['items'] if key and it.get('key') == key and it['status'] == 'landed']
         said, context = redact.clean(said, 600), redact.clean(context, 800)  # errors.json is kept in git
         d['items'].append(dict(id=eid, source=source, seat=seat, project=project, key=key, said=said,
-                               context=context, at=store.now(), status='open', count=1))
+                               context=context, at=store.now(), status='open', count=1, domain=origin))
     if landed:
         add('escalate', t('error.escalate', key=key, n=len(landed) + 1, layer=landed[-1].get('landed_as', '')),
-            seat, project, ref=eid, dedupe=f'escalate:{key}')
+            seat, project, ref=eid, dedupe=f'escalate:{key}', origin=origin)
     else:
         add('error', t('error.new', source=source, said=said[:300] or context[:300]), seat, project, ref=eid,
-            dedupe=f'error:{source}:{key}:{seat}' if key else '')
+            dedupe=f'error:{source}:{key}:{seat}' if key else '', origin=origin)
     return eid
 
 
@@ -247,19 +349,56 @@ def land_error(eid, left):
                     it['key'] = Path(ref).stem
 
 
-def classify(eid, key):
+def repeated_error_is_global(key, origin, matching):
+    from . import memory
+    rule = False
+    if key and Path(key).name == key:
+        note = memory.global_dir() / (key + '.md')
+        rule = key.startswith(('AK-', 'PK-')) or store.path('rules', key + '.py').is_file() or (
+            note.is_file() and memory.triggered(memory.parse(note)[0]))
+    return bool(key and (rule or len({origin, *(x.get('domain', '') for x in matching)} - {''}) > 1))
+
+
+def escalate_errors(inbox_data, matching, key):
+    refs = {r['id'] for r in matching}
+    for item in inbox_data.get('items', []):
+        if item['status'] == 'open' and item.get('ref') in refs and item.get('handler') != 'governance':
+            _escalate(item, f'global or cross-domain error: {key}', 'agent-kit')
+
+
+def route_repeated_error(key, origin, matching):
+    global_scope = repeated_error_is_global(key, origin, matching)
+    if global_scope and matching:
+        with store.update_json(store.path(*INBOX)) as d:
+            escalate_errors(d, matching, key)
+    return global_scope
+
+
+def error_visible(actor, eid, action='inbox_read'):
+    reg = seats.registry()
+    items = [it for it in inbox()['items'] if it.get('ref') == eid]
+    if not items:
+        return seats.authorize_actor(actor, 'govern', reg=reg)
+    return any(allowed(actor, it, action, reg) for it in items)
+
+
+def classify(eid, key, *, actor=None):
     """Give a mistake its kind (normally the id of the rule that covers it). Returns repeat count."""
     with store.update_json(store.path(*ERRORS)) as d:
         items = d.get('items', [])
         it = next((x for x in items if x['id'] == eid), None)
-        if not it:
+        if not it or not error_visible(actor, eid, 'inbox_handle'):
             return -1
         it['key'] = key
-        repeats = [x for x in items if x is not it and x.get('key') == key and x['status'] == 'landed']
+        matching = [x for x in items if x is not it and x.get('key') == key]
+        repeats = [x for x in matching if x['status'] == 'landed']
+    origin = it.get('domain', '')
+    global_repeat = route_repeated_error(key, origin, matching + [it])
     if repeats:
         add('escalate', t('error.escalate', key=key, n=len(repeats) + 1, layer=repeats[-1].get('landed_as', '')),
-            it['seat'], it['project'], ref=eid, dedupe=f'escalate:{key}')
-    return len(repeats)
+            it['seat'], it['project'], ref=eid, dedupe=f'escalate:{key}', origin=origin,
+            target='global' if global_repeat else None)
+    return sum(error_visible(actor, x['id']) for x in repeats) if actor and seats.lead_domain(*actor) else len(repeats)
 
 
 def prune_errors():
@@ -280,40 +419,79 @@ ACTION_WORDS = {
     'resume': r'恢复|打开|开启|重新启用|\b(?:resume|on|enable)\b',
     'approve': r'批准|同意|允许|可以|通过|没问题|\b(?:approve|allow|yes|ok|okay|go ahead)\b',
     'confirm': r'确认|同意|可以|就这样|生效|\b(?:confirm|yes|ok|okay|agreed)\b',
+    'reject': r'拒绝|驳回|否决|删除|\b(?:reject|decline|discard|remove|delete)\b',
     'governance': r'总控|治理|\bgovern',
     'grant': r'同意|可以|允许|批准|改|\b(?:yes|ok|allow|approve|change)\b',
 }
 MIN_QUOTE = 6
 
 
-NEGATION = r'不要|别|不用|不需要|先不|暂不|不想|不能|\b(?:don\'?t|do not|not|never|no need)\b'
+NEGATION = (r'不要|别|不用|不需要|先不|暂不|不想|不能|不确认|不同意|不批准|不拒绝'
+            r'|(?<![\w-])(?:don[’\']?t|can[’\']t|cannot|do not|not|never|no need)(?![\w-])')
+APPROVAL_ACTIONS = {'confirm', 'reject', 'governance', 'approve'}
+QUESTION = re.compile(r'[?？][\s"\'”’」』]*$|(?:要不要|是否|可以吗|能否|能不能)|'
+                      r'(?:吗|么|呢)[。.]?\s*$|'
+                      r'^\s*["\'“‘]*(?:(?:should|can|could|shall|would|may|will|do|did|are|is)\s+(?:we|i|you|it)\b)',
+                      re.I)
 
 
 def user_said(quote, seat=None, minutes=30, action=None, session=None):
     """True when `quote` is the user's own words: at least MIN_QUOTE characters, found in a user message or
     question answer of `session` (when known) or of `seat`'s sessions from the last `minutes`, and, with
     `action`, saying that action without negating it ("don't pause" is no consent to pause)."""
+    return bool(quote_source(quote, seat, minutes, action, session))
+
+
+def quote_source(quote, seat=None, minutes=30, action=None, session=None):
+    """Identify the recent user message that supplied the quote."""
     quote = (quote or '').strip().strip('"\'“”')
     if len(quote) < MIN_QUOTE:
-        return False
-    if action:
-        m = re.search(ACTION_WORDS[action], quote, re.I)
-        if not m or re.search(NEGATION, quote[max(0, m.start() - 12):m.start()], re.I):
-            return False
+        return None
+    if action and not re.search(ACTION_WORDS[action], quote, re.I):
+        return None
     fresh = time.time() - minutes * 60
     d = store.state('sessions')
+    matches = []
     for f in d.glob('*.json') if d.exists() else []:
         s = store.read_json(f, {})
         if session is not None and s.get('sid') != session:
             continue
         if seat is not None and s.get('seat') != seat:
             continue
-        said = [x['text'] for x in s.get('prompts', []) if x.get('t', 0) > fresh]
-        said += [s.get('prompt', '')] if s.get('turn_start', 0) > fresh else []
-        said += [a['text'] for a in s.get('answers', []) if a.get('t', 0) > fresh]
-        if any(quote in x for x in said):
-            return True
-    return False
+        said = [*s.get('prompts', []), *s.get('answers', [])]
+        said = [x for x in said if x.get('full') or len(x['text']) != 2000]  # old entries at the cutoff may be truncated
+        prompt, stamp = s.get('prompt', ''), s.get('turn_start', 0)
+        if stamp > fresh and not any(x.get('t', 0) >= stamp and x['text'] == prompt for x in s.get('prompts', [])):
+            said.append({'t': stamp, 'text': prompt})
+        matches.extend((x['t'], s.get('sid', ''), x['text']) for x in said if x.get('t', 0) > fresh and quote in x['text'])
+    if not matches:
+        return None
+    stamp, sid, text = max(matches)
+    if (action and re.search(NEGATION, text, re.I)) or (action in APPROVAL_ACTIONS and QUESTION.search(text)):
+        return None
+    token = hashlib.sha256(json.dumps([stamp, text], ensure_ascii=False).encode()).hexdigest()
+    return sid, token, text
+
+
+def rule_named(text, *names):
+    """Match a rule ID or filename stem without accepting a longer rule name as the target."""
+    return any(re.search(r'(?<![\w:-])' + re.escape(name) + r'(?![\w-])', text, re.I) for name in names)
+
+
+def consume_rule_quote(source, domain, name, digest, action):
+    """Bind a user message to one operation on this rule, even after its content changes."""
+    sid, token, _ = source
+    key = json.dumps([sid, domain, name, token], ensure_ascii=False)
+    with store.update_json(store.state('quotes-used.json')) as used:
+        approvals = used.setdefault('rule_approvals', {})
+        now = time.time()
+        for old in list(approvals):
+            if approvals[old]['used_at'] < now - 1800:
+                del approvals[old]
+        if key in approvals:
+            return False
+        approvals[key] = {'digest': digest, 'action': action, 'used_at': now}
+    return True
 
 
 def grant(quote, seat):
@@ -332,7 +510,7 @@ def granted():
     return g.get('until', 0) > time.time()
 
 
-# ------------------------------------------------------------ new global rules wait for the user (policy confirm_new_rules)
+# ------------------------------------------------------------ new rules wait for the user (policy confirm_new_rules)
 
 CONFIRMED = ('governance', 'confirmed.json')
 
@@ -351,20 +529,32 @@ def confirm(name, digest, quote):
 
 
 def confirm_needed(path):
-    """After a global rule was written: with policy "confirm_new_rules" it runs as a trial until the user
+    """After a rule was written: with policy "confirm_new_rules" it runs as a trial until the user
     confirms this exact version (`agent-kit memory confirm <name> --quote "<the user's words>"`)."""
     from . import memory, rules
-    if not config.policy().get('confirm_new_rules'):
-        return []
     p = Path(path)
-    fm, body = memory.parse(p) if p.exists() else (None, '')
-    if not memory.triggered(fm) or fm.get('action', 'remind') not in ('block', 'remind'):
+    domain = memory.rule_domain(p)
+    try:
+        spec = memory.read_rule(p) if p.is_file() else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        spec = None
+    digest = rules.content_digest(spec) if spec else ''
+    if domain:
+        key = memory.rule_key(p.stem, domain)
+        saved = store.read_json(store.path(*CONFIRMED), {}).get(key)
+        if saved and saved != digest:
+            with store.update_json(store.path(*CONFIRMED)) as d:
+                if d.get(key) == saved:
+                    d.pop(key)
+            store.commit(f'rules: {key} changed', 'agent-kit', [store.path(*CONFIRMED)])
+    if not spec or not config.policy().get('confirm_new_rules') or spec['action'] not in ('block', 'remind'):
         return []
-    spec = memory.spec_of(fm, body, p)
-    if confirmed(spec['id'], rules.content_digest(spec)):
+    key = spec['id']
+    overrides = config.policy().get('rule_overrides') or {}
+    if confirmed(key, digest) or (overrides.get(key) or {}).get('action') == 'off':
         return []
-    add('confirm', t('confirm.new', name=spec['id']), ref=spec['id'], dedupe=f"confirm:{spec['id']}")
-    return [t('confirm.held', name=spec['id'])]
+    add('confirm', t('confirm.new', name=key), ref=key, dedupe=f"confirm:{key}", origin=domain)
+    return [t('confirm.held', name=key)]
 
 
 def protected_part(pol):

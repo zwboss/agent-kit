@@ -25,31 +25,36 @@ def resolve_seat(text):
     return f'name:{text}'
 
 
-SESSION_ENV = ('CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'AGENT_KIT_SESSION')
-AGENT_ENV = ('CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_CI', 'CODEX_SANDBOX',
-             'ANTIGRAVITY_AGENT', 'AGENT_KIT_EPHEMERAL')
+SESSION_ENV = ('CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'ANTIGRAVITY_CONVERSATION_ID',
+               'AGENT_KIT_SESSION')
+AGENT_ENV = (*SESSION_ENV, 'CLAUDECODE', 'CODEX_CI', 'CODEX_SANDBOX', 'ANTIGRAVITY_AGENT',
+             'ANTIGRAVITY_LS_ADDRESS', 'AGENT_KIT_EPHEMERAL')
 
 
 def caller_session():
     return next((os.environ[v] for v in SESSION_ENV if os.environ.get(v)), '')
 
 
+def harness_context():
+    return any(v in os.environ for v in AGENT_ENV)
+
+
 def caller_seat():
-    """The seat of the session running this command: the one its hooks fixed, else its launcher's name, else
-    its project directory."""
+    """A harness session's identity comes only from its hook state."""
     from . import session
     sid = caller_session()
     if sid:
-        fixed = session.load(sid).get('seat')
-        if fixed:
-            return fixed
+        state = session.load(sid)
+        return state.get('seat', '') if state.get('sid') == sid and not state.get('ephemeral') else ''
+    if harness_context() or seats.ephemeral({'cwd': os.getcwd()}):
+        return ''
     name = seats.seat_name(sid)
     return f'name:{name}' if name else f'dir:{seats.project_root(os.getcwd())}'
 
 
 def human():
     """The user at a terminal: a terminal on both ends, no agent harness around it, and an explicit yes."""
-    if not (sys.stdin.isatty() and sys.stdout.isatty()) or any(os.environ.get(v) for v in AGENT_ENV):
+    if harness_context() or not (sys.stdin.isatty() and sys.stdout.isatty()):
         return False
     try:
         return input(t('cli.confirm-human') + ' ').strip().lower() in ('y', 'yes', '是', '确认')
@@ -79,7 +84,15 @@ def consent_once(action, quote):
 
 
 def governs(seat):
-    return seats.tier() == 0 or seats.is_governance(seat, caller_session() or None)
+    return seats.authorize(seat, caller_session(), 'govern')
+
+
+def caller():
+    return caller_seat(), caller_session()
+
+
+def history_actor():
+    return caller() if harness_context() else None
 
 
 def cmd_init(a):
@@ -131,39 +144,64 @@ def cmd_init(a):
 
 
 def cmd_off(a, on=False):
-    me = caller_seat()
-    if a.all and not human() and not governs(me):
-        print(t('cli.need-governance'))
-        return 1
-    if not consent('resume' if on else 'pause', a.quote):
+    me, sid = caller()
+    l1 = seats.authorize(me, sid, 'hierarchy')
+    terminal = False
+    if not l1 and (a.all or not sid and seats.governance()):
+        terminal = human()
+        if not terminal:
+            print(t('cli.need-governance'))
+            return 1
+    if not terminal and not consent('resume' if on else 'pause', a.quote):
         print(t('cli.need-user-quote', action=t('action.resume' if on else 'action.pause')))
         return 1
+    project_control = l1 or not sid
+    key = 'projects' if project_control else 'sessions'
+    root = seats.project_root(os.getcwd()) if project_control else sid
     with store.update_json(store.state('paused.json')) as p:
         p.setdefault('projects', [])
         p.setdefault('sessions', [])
-        root = seats.project_root(os.getcwd())
         if a.all:
             p['all'] = not on
             if on:
                 p['projects'] = []
+                p['sessions'] = []
         elif on:
-            p['projects'] = [x for x in p['projects'] if x != root]
-        elif root not in p['projects']:
-            p['projects'].append(root)
-    print(t('cli.on' if on else 'cli.off', scope='all' if a.all else seats.project_root(os.getcwd())))
+            p[key] = [x for x in p[key] if x != root]
+        else:
+            if root not in p[key]:
+                p[key].append(root)
+    print(t('cli.on' if on else 'cli.off', scope='all' if a.all else root))
     return 0
 
 
 def cmd_propose(a):
+    me, sid = caller()
+    origin = seats.domain(me, sid)
+    kind_name = a.kind or ('proposal' if origin else 'rule')
     kind = 'crossseat' if a.kind == 'crossseat' else 'proposal'
-    iid = govern.add(kind, f'[{a.kind}] {a.text}', caller_seat(), seats.project_root(os.getcwd()))
+    target = a.target
+    if target == 'domain' and not origin:
+        raise ValueError('this session has no domain')
+    if kind == 'crossseat':
+        peer = resolve_seat(a.seat) if a.seat else ''
+        if (peer and (not origin or seats.registry()['seats'].get(peer, {}).get('parent_domain') != origin)
+                or not peer and target != 'domain'):
+            target = 'global'
+    elif a.kind in ('rule', 'policy') or (a.kind == 'norm' and a.target != 'domain'):
+        target = 'global'
+    iid = govern.add(kind, f'[{kind_name}] {a.text}', me, seats.project_root(os.getcwd()), session=sid,
+                     target=target, ref=peer if kind == 'crossseat' else '')
     print(t('cli.proposed', id=iid))
     return 0
 
 
 def cmd_inbox(a):
+    actor = caller()
     if a.action == 'list' or not a.action:
         items = govern.open_items() if not a.all else govern.inbox()['items']
+        reg = seats.registry()
+        items = [it for it in items if govern.allowed(actor, it, reg=reg)]
         for it in items:
             print(f"{it['id']} [{it['kind']}]{' !' if it.get('blocking') else ''} {it['status']} {it['created'][:16]} "
                   f"{seats.label(it['seat']) if it.get('seat') else '-'}: {it['text'][:160]}")
@@ -171,37 +209,45 @@ def cmd_inbox(a):
             print(t('cli.inbox-empty'))
         return 0
     if a.action == 'show':
-        it = next((x for x in govern.inbox()['items'] if x['id'] == a.id), None)
+        it = next((x for x in govern.inbox()['items'] if x['id'] == a.id and govern.allowed(actor, x)), None)
         print(json.dumps(it, ensure_ascii=False, indent=1) if it else t('inbox.no-item', id=a.id))
         return 0 if it else 1
-    if a.action == 'close':
-        err = govern.close(a.id, a.left or '', a.note or '')
-        print(err or t('cli.closed', id=a.id))
+    if a.action in ('close', 'escalate'):
+        err = (govern.close(a.id, a.left or '', a.note or '', who=actor[0], actor=actor) if a.action == 'close' else
+               govern.escalate(a.id, a.note or '', actor=actor))
+        print(err or (t('cli.closed', id=a.id) if a.action == 'close' else t('cli.done')))
         return 1 if err else 0
     return 2
 
 
 def cmd_error(a):
+    actor = caller()
     if a.action == 'report':
-        eid = govern.record_error('reported', caller_seat(), seats.project_root(os.getcwd()), context=a.text)
+        eid = govern.record_error('reported', actor[0], seats.project_root(os.getcwd()), context=a.text, session=actor[1])
         print(eid)
         return 0
     if a.action == 'classify':
-        n = govern.classify(a.id, a.key)
+        n = govern.classify(a.id, a.key, actor=actor)
         print(t('cli.classified', id=a.id, key=a.key, n=n) if n >= 0 else t('inbox.no-item', id=a.id))
         return 0 if n >= 0 else 1
     for it in store.read_json(store.path(*govern.ERRORS), {}).get('items', [])[-40:]:
+        if not govern.error_visible(actor, it['id']):
+            continue
         print(f"{it['id']} {it['status']:7} {it['source']:15} {it.get('key', '') or '-':20} {it['at'][:16]} "
               f"{(it.get('said') or it.get('context') or '')[:100]}")
     return 0
 
 
 def cmd_seat(a):
-    me = caller_seat()
+    actor = caller()
+    me, sid = actor
     if a.action in (None, 'list'):
         reg = seats.registry()
         gov = seats.governance()
         print(t('seat.list-head', gov=seats.label(gov, reg['seats']) if gov else '-', tier=seats.tier()))
+        if a.tree:
+            seat_tree(reg, gov)
+            return 0
         for s_, v in sorted(reg['seats'].items()):
             print(f"- {seats.label(s_, reg['seats'])} [{s_}] {v.get('duty') or t('seat.no-duty')} {v.get('tags') or ''} "
                   f"{('scope=' + ','.join(v['scope'])) if v.get('scope') else ''} "
@@ -218,55 +264,65 @@ def cmd_seat(a):
             seats.admit(me, duty, None, by='user')
         else:
             govern.add('admit', t('seat.duty-proposed', seat=seats.label(me), duty=duty), me, seats.project_root(os.getcwd()),
-                       ref=me, dedupe=f'admit:{me}')
+                       ref=me, dedupe=f'admit:{me}', session=sid)
         print(t('cli.done'))
         return 0
     if a.action == 'governance':  # the user names the governance seat: tier 1 from now on
         seat = resolve_seat(a.seat) if a.seat else me
         if not human():
-            if seats.governance() and not seats.is_governance(me, caller_session() or None):
-                print(t('cli.need-governance'))
-                return 1
+            if seats.governance():
+                seats._require(actor, 'hierarchy')
             if not govern.user_said(a.quote, me, action='governance', session=caller_session() or None):
                 print(t('cli.need-user-quote', action=t('action.governance')))
                 return 1
-        seats.set_governance(seat, session_id=caller_session() if seat == me else '', name=a.name)
+        seats.set_governance(seat, session_id=sid if seat == me else '', name=a.name, actor=actor)
         print(t('seat.governance-set', seat=seats.label(seat)))
         return 0
-    if not human() and not governs(me):
-        print(t('cli.need-governance'))
-        return 1
     ref = a.seat or ''
+    if not ref:
+        raise ValueError('this seat command requires a seat ID')
     seat = f"name:{ref.removeprefix('name:')}" if a.action == 'new' else resolve_seat(ref)
-    scope = [x for x in (a.scope or '').split(',') if x] or None
-    reads = [x for x in (a.read_scope or '').split(',') if x] or None
-    if a.action == 'admit':
-        if scope is None and seat.startswith('dir:') and (a.name is None or seat not in seats.registry()['seats']):
+    scope = None if a.scope is None else [x for x in a.scope.split(',') if x]
+    reads = None if a.read_scope is None else [x for x in a.read_scope.split(',') if x]
+    parent = seats.KEEP_PARENT if a.parent is None else parent_seat(a.parent)
+    if a.action in ('admit', 'new'):
+        if scope is None and a.action == 'admit' and seat.startswith('dir:') and parent is seats.KEEP_PARENT and (
+                not a.lead and not seats.lead_domain(*actor) and
+                not any(seats.registry()['seats'].get(seat, {}).get(k) for k in ('parent_domain', 'leads_domain')) and
+                (a.name is None or seat not in seats.registry()['seats'])):
             scope = [seat[4:]]
-        tags = None if a.name is not None and a.tags is None else [x for x in (a.tags or '').split(',') if x]
-        seats.admit(seat, a.duty or '', tags, by='governance', scope_=scope, read_scope_=reads,
-                    session_id=pending_session(seat), name=a.name)
-        govern_close_admit(seat)
-    elif a.action == 'new':  # governance opens a window with its duty set before it starts
-        seats.admit(seat, a.duty or '', [x for x in (a.tags or '').split(',') if x], by='governance', scope_=scope,
-                    read_scope_=reads, name=a.name)
-        name = seat.partition(':')[2]
-        quoted_name = shlex.quote(name)
-        if quoted_name == name:
-            quoted_name = f'"{name}"'
-        print(t('seat.start-command', cmd=f'AGENT_KIT_SEAT={quoted_name} {shlex.quote(a.harness or "claude")}'))
+        tags = None if a.tags is None else [x for x in a.tags.split(',') if x]
+        if a.replace and not a.lead:
+            raise ValueError('--replace requires --lead')
+        if a.session and (not a.lead or not seat.startswith('dir:')):
+            raise ValueError('--session must identify a known session of the directory lead')
+        seats.admit(seat, a.duty or '', tags, by=me, scope_=scope, read_scope_=reads,
+                    session_id=a.session or '', name=a.name, actor=actor, lead=a.lead, parent=parent,
+                    replace=resolve_seat(a.replace) if a.replace else '')
+        if a.action == 'admit':
+            govern_close_admit(seat, actor)
+        else:
+            name = seat.partition(':')[2]
+            quoted_name = shlex.quote(name)
+            if quoted_name == name:
+                quoted_name = f'"{name}"'
+            print(t('seat.start-command', cmd=f'AGENT_KIT_SEAT={quoted_name} {shlex.quote(a.harness or "claude")}'))
     elif a.action == 'approve':  # the user admits a waiting seat directly while governance is away
-        if not consent('approve', a.quote, me):
+        user_at_terminal = not governs(me) and human()
+        if not user_at_terminal:
+            seats._require(actor, 'govern')
+        if not user_at_terminal and not consent('approve', a.quote, me):
             print(t('cli.need-user-quote', action=t('action.approve')))
             return 1
-        seats.admit(seat, a.duty or '', [], by='user', scope_=scope, session_id=pending_session(seat))
-        govern_close_admit(seat)
+        approval_actor = None if user_at_terminal else actor
+        seats.admit(seat, a.duty or '', by='user', scope_=scope, actor=approval_actor)
+        govern_close_admit(seat, approval_actor)
     elif a.action == 'rename':  # agent-kit seat rename <old> --to <new>
         if not a.to:
             print(t('seat.rename-usage'))
             return 1
         try:
-            left = seats.rename(seat, resolve_seat(a.to) if ':' in a.to else f'name:{a.to}')
+            left = seats.rename(seat, resolve_seat(a.to) if ':' in a.to else f'name:{a.to}', actor=actor)
         except ValueError as error:
             print(error)
             return 1
@@ -274,25 +330,44 @@ def cmd_seat(a):
         if left:
             print(t('seat.rename-left', files=', '.join(left), old=seat[5:], new=a.to))
     elif a.action == 'drop':
-        seats.drop(seat)
+        seats.drop(seat, parent_seat(a.reassign) if a.reassign else seats.KEEP_PARENT, actor=actor)
         g = seats.governance()
         if g:
             todo.reassign(seat, g)
     elif a.action == 'duty':
-        seats.admit(seat, a.duty or '', None, by='governance', scope_=scope, read_scope_=reads)
+        seats.admit(seat, a.duty or '', by=me, scope_=scope, read_scope_=reads, actor=actor, name=a.name)
+    elif a.action == 'move':
+        if parent is seats.KEEP_PARENT:
+            raise ValueError('seat move requires --parent')
+        seats.move(seat, parent, actor=actor)
     print(t('cli.done'))
     return 0
 
 
-def pending_session(seat):
-    """The session that asked to be admitted (strict tier without inherit_dir_sessions admits that session)."""
-    return (seats.registry().get('pending', {}).get(seat) or {}).get('session', '')
+def parent_seat(value):
+    return value if value == 'governance' else resolve_seat(value)
 
 
-def govern_close_admit(seat):
+def seat_tree(reg, gov):
+    entries = reg['seats']
+    print(seats.label(gov, entries) + ' [L1]' if gov else 'Seats')
+    for seat, entry in sorted(entries.items()):
+        if seat == gov or entry.get('parent_domain'):
+            continue
+        domain = entry.get('leads_domain')
+        print(f'  - {seats.label(seat, entries)} [{seat}]' + (f' [L2 · {domain}]' if domain else ''))
+        if domain:
+            for child, info in sorted(entries.items()):
+                if info.get('parent_domain') == domain:
+                    print(f'    - {seats.label(child, entries)} [{child}] [L3]')
+
+
+def govern_close_admit(seat, actor):
+    if seat in seats.registry()['pending']:
+        return
     for it in govern.open_items():
         if it['kind'] in ('admit', 'admit-review') and it.get('ref') == seat:
-            govern.close(it['id'], f'seat:{seat}', 'admitted')
+            govern.close(it['id'], f'seat:{seat}', 'admitted', who=actor[0] if actor else 'user', actor=actor)
 
 
 def dump(rows, as_json):
@@ -301,19 +376,44 @@ def dump(rows, as_json):
     return 0
 
 
+def select_domain(selector, actor):
+    if not selector:
+        return seats.domain(*actor)
+    reg = seats.registry()
+    if seats.lead_of(selector, reg):
+        return selector
+    domain = reg['seats'].get(resolve_seat(selector), {}).get('leads_domain')
+    if not domain:
+        raise ValueError(f'{selector}: no active domain')
+    return domain
+
+
 def cmd_memory(a):
+    actor = caller()
+    domain = '' if a.globally else select_domain(a.domain, actor)
     if a.action == 'list':
-        if a.all:
+        if a.domain is not None:
+            if domain:
+                seats._require(actor, 'domain_read', domain)
+            dirs = [memory.domain_dir(domain)] if domain else []
+        elif a.all:
+            seats._require(actor, 'memory_review')
             dirs = memory.all_stores()
+            if governs(actor[0]):
+                dirs += [memory.domain_dir(v['leads_domain']) for v in seats.registry()['seats'].values()
+                         if v.get('leads_domain')]
         elif a.globally:
             dirs = [memory.global_dir()]
         else:
-            seat = resolve_seat(a.seat) if a.seat else caller_seat()
-            dirs = [memory.global_dir(), memory.seat_dir(seat)]
+            seat = resolve_seat(a.seat) if a.seat else actor[0]
+            if seat != actor[0]:
+                seats._require(actor, 'memory_review')
+            dirs = memory.stores(seat, domain)
         rows = []
         for d in dirs:
             for r in memory.summary(d):
-                r['store'] = 'global' if memory.is_global(d) else seats.label(memory.seat_of_home(d.parent))
+                r['store'] = ('global' if memory.is_global(d) else
+                              memory.domain_of(d) or seats.label(memory.seat_of_home(d.parent)))
                 rows.append(r)
         if a.json:
             return dump(rows, True)
@@ -323,7 +423,10 @@ def cmd_memory(a):
             print(f"{r['store']:>14} {r['name']:28} {tag:16} {when:20} used {r['last_used'][:10] or '-':10} {r['description'][:70]}")
         return 0
     if a.action == 'promote':
+        seats._require(actor, 'memory_review')
         for f in a.names:
+            if memory.domain_of(f) and not governs(actor[0]):
+                raise ValueError('domain memory can be promoted only by governance')
             dst = memory.promote(f)
             print(dst)
             store.commit('memory: promote to global', 'governance', [f, dst, Path(f).expanduser().with_suffix(''), dst.with_suffix(''),
@@ -331,31 +434,83 @@ def cmd_memory(a):
                                                                     memory.global_dir() / 'MEMORY.md'])
         return 0
     if a.action in ('confirm', 'reject'):
-        if not consent('confirm', a.quote):
-            print(t('cli.need-user-quote', action=t('action.confirm')))
+        if a.domain is not None and not domain:
+            raise ValueError('this session has no domain')
+        if domain:
+            seats._require(actor, 'domain_write', domain)
+        else:
+            seats._require(actor, 'govern')
+        terminal = human() if not actor[1] else False
+        source = govern.quote_source(a.quote, actor[0], action=a.action, session=actor[1] or None)
+        if not terminal and (not source or domain and not actor[1]):
+            print(t('cli.need-user-quote', action=t(f'action.{a.action}')))
             return 1
-        from . import rules as rules_mod
-        done = []
+        directory = memory.domain_dir(domain) if domain else memory.global_dir()
+        store.managed_path(directory / 'MEMORY.md', directory)
+        if not a.names:
+            raise ValueError(f'memory {a.action} requires a rule name')
+        selected = {}
         for name in a.names:
-            p = memory.global_dir() / f'{memory.safe(name)}.md'
-            if not p.exists():
-                print(t('inbox.no-item', id=name))
+            p = directory / f'{memory.safe(Path(name).stem if name.endswith(".md") else name)}.md'
+            store.managed_path(p, directory)
+            if not p.is_file():
+                raise ValueError(t('inbox.no-item', id=name))
+            spec = memory.read_rule(p)
+            if spec is None:
+                raise ValueError(f'{name}: not a declarative rule')
+            if not terminal and not govern.rule_named(source[2], spec['id'], p.stem):
+                raise ValueError(t('cli.quote-rule-name', rule=p.stem))
+            selected[p] = spec
+        done = []
+        replayed = False
+        for p, spec in selected.items():
+            digest = rules.content_digest(spec)
+            if not terminal and not govern.consume_rule_quote(source, domain, p.stem, digest, a.action):
+                print(t('cli.quote-used'))
+                replayed = True
                 continue
             if a.action == 'reject':
                 p.unlink()
+                if domain:
+                    govern.confirm_needed(p)
                 for it in govern.open_items():
-                    if it['kind'] == 'confirm' and it.get('ref') == name:
+                    if it['kind'] == 'confirm' and it.get('ref') == spec['id']:
                         govern.close(it['id'], 'done', f'rejected by the user: {a.quote[:100]}')
             else:
-                fm, body = memory.parse(p)
-                govern.confirm(name, rules_mod.content_digest(memory.spec_of(fm, body, p)), a.quote)
+                govern.confirm(spec['id'], digest, a.quote)
             done.append(p)
-        memory.index(memory.global_dir())
-        store.commit(f'memory: {a.action} {", ".join(a.names)}', 'user', done + [memory.global_dir() / 'MEMORY.md'])
+        memory.index(directory)
+        store.commit(f'memory: {a.action} {", ".join(a.names)}', 'user', done + [directory / 'MEMORY.md'])
         print(t('cli.done'))
-        return 0
+        return int(replayed)
     code = 0
-    for d in (memory.all_stores() if not a.dir else [config.expand(a.dir)]):
+    if a.domain is not None or a.dir:
+        dirs = ([memory.domain_dir(domain)] if domain else []) if a.domain is not None else [config.expand(a.dir)]
+        if a.domain is not None and domain:
+            seats._require(actor, 'domain_read', domain)
+    elif seats.authorize(*actor, 'memory_review'):
+        dirs = memory.all_stores()
+    else:
+        dirs = memory.stores(actor[0], domain)
+        if a.action == 'index':
+            dirs.remove(memory.global_dir())
+            if domain and not seats.authorize(*actor, 'domain_write', domain):
+                dirs.remove(memory.domain_dir(domain))
+    for d in dirs:
+        if a.action == 'index':
+            seats_for_dir = (memory.seat_of_home(d.parent) == actor[0] and d.resolve() ==
+                             (store.home().resolve() / 'seats' / memory.seat_key(actor[0]) / 'memory'))
+            d_domain = memory.domain_of(d)
+            if d_domain:
+                seats._require(actor, 'domain_write', d_domain)
+                if d.resolve() != store.home().resolve() / 'domains' / d_domain / 'memory':
+                    raise ValueError('index requires the domain memory directory')
+            elif not seats_for_dir:
+                seats._require(actor, 'memory_review')
+        elif a.dir and d.resolve() not in {p.resolve() for p in memory.stores(actor[0], domain)}:
+            seats._require(actor, 'memory_review')
+            if memory.domain_of(d):
+                seats._require(actor, 'domain_read', memory.domain_of(d))
         if a.action == 'index':
             memory.index(d)
         errors, warnings = memory.lint(d)
@@ -365,11 +520,16 @@ def cmd_memory(a):
         for x in warnings:
             print(f'WARN  {d.parent.name}: {x}')
     if a.action == 'index':
-        store.commit('memory: index', 'agent-kit', [d / 'MEMORY.md' for d in memory.all_stores()])
+        store.commit('memory: index', 'agent-kit', [d / 'MEMORY.md' for d in dirs])
     return code
 
 
 def cmd_todo(a):
+    observer = history_actor()
+    reg = seats.registry()
+    targets = None if seats.authorize_actor(observer, 'hierarchy', reg=reg) else [
+        seat for seat in sorted(set(reg['seats']) | {observer[0]})
+        if seats.authorize_actor(observer, 'todo_read', seat, reg=reg)]
     if a.action == 'approve':  # the user approves verify commands for the unattended daily run
         if not human() and not governs(caller_seat()):
             print(t('cli.need-governance'))
@@ -393,6 +553,7 @@ def cmd_todo(a):
         print(t('todo.approved-n', n=len(cmds)))
         return 0
     if a.action == 'pending':
+        seats._require(observer, 'govern', reg=reg)
         now = todo.pending()
         for c in now:
             print(f'- {c}')
@@ -406,15 +567,21 @@ def cmd_todo(a):
         return 0
     if a.action == 'assign':
         seat = resolve_seat(a.seat)
+        seats._require(caller(), 'assign', seat)
         todo.add(seat, a.text, a.done_when or 'waiting: user')
         print(t('cli.done'))
         return 0
     if a.action == 'check':
-        for r in todo.check_all():
+        if a.seat:
+            seat = resolve_seat(a.seat)
+            seats._require(observer, 'todo_read', seat, reg=reg)
+            targets = [seat]
+        for r in todo.check_all(targets):
             print(f"[{r['state']}] {seats.label(r['seat'])}: {r['title']} ({r['output']})")
         return 0
     if a.action == 'list':
         seat = resolve_seat(a.seat) if a.seat else caller_seat()
+        seats._require(observer, 'todo_read', seat, reg=reg)
         rows = todo.mine(seat)
         if a.json:
             return dump(rows, True)
@@ -422,7 +589,8 @@ def cmd_todo(a):
             print(f"- {r['title']}  ({r.get('verify') and 'verify' or r.get('due') or r.get('waiting') and 'waiting' or '-'})")
         return 0
     code = 0
-    for f in todo.all_files():
+    for f in todo.all_files() if targets is None else (todo.file_of(seat, create=False) for seat in targets):
+        store.managed_path(f, f.parent)
         for x in todo.lint(f):
             print('ERROR ' + x)
             code = 1
@@ -431,6 +599,7 @@ def cmd_todo(a):
 
 def cmd_norms(a):
     if a.action == 'render':
+        seats._require(caller(), 'govern')
         print('\n'.join(norms.render(config.config().get('harnesses') or [])) or t('cli.nothing'))
         return 0
     root = seats.project_root(os.getcwd())
@@ -457,13 +626,17 @@ def cmd_rules_try(argv):
     ap = argparse.ArgumentParser(prog='agent-kit rules try')
     ap.add_argument('command', nargs='?', help='the command line to judge')
     ap.add_argument('--seat', help='the window it would come from (default: this one)')
+    ap.add_argument('--session', help='test a particular session of a directory seat')
     ap.add_argument('--cwd', help='the directory it would run in')
     ap.add_argument('--write', help='a file written with the write tool, in place of a command')
     ap.add_argument('--text', help='what is written to it')
     ap.add_argument('--from', dest='source', help='a file holding the command line (text a rule would stop on the way in)')
     ap.add_argument('--harness')
     a = ap.parse_intermixed_args(argv)
-    if not human() and not governs(caller_seat()):
+    actor = caller()
+    seat = resolve_seat(a.seat) if a.seat else actor[0]
+    sid = rule_target_session(seat, actor, explicit_seat=bool(a.seat), session_id=a.session)
+    if not seats.authorize(*actor, 'try_rules', (seat, sid)) and not human():
         print(t('cli.need-governance'))
         return 1
     from . import hook
@@ -471,10 +644,9 @@ def cmd_rules_try(argv):
     if not command and not a.write:
         print(t('rules.try-usage'))
         return 1
-    seat = resolve_seat(a.seat) if a.seat else caller_seat()
     cwd = os.path.abspath(os.path.expanduser(a.cwd or os.getcwd()))
     blocks, reminders, trials = hook.judge(seat, cwd, command=command, write=a.write or '', text=a.text or '',
-                                           harness=a.harness or 'claude')
+                                           harness=a.harness or 'claude', session_id=sid)
     for kind, rows in (('block', blocks), ('remind', reminders), ('trial', trials)):
         for rule, msg in rows:
             print(f'{kind:6} {rule}: {msg}')
@@ -483,16 +655,31 @@ def cmd_rules_try(argv):
     return 2 if blocks else 0
 
 
+def rule_target_session(seat, actor, *, explicit_seat=False, session_id=None):
+    if session_id is not None:
+        return session_id
+    if not explicit_seat:
+        return actor[1]
+    reg = seats.registry()
+    bound = reg['seats'].get(seat, {}).get('lead_sessions', [])
+    if seat == seats.governance_of(reg) and seat.startswith('dir:'):
+        bound = reg.get('governance_sessions', [])
+    return next(iter(bound), actor[1] if seat == actor[0] else '')
+
+
 def cmd_rules(a):
+    catalog = rules.all_rules(domains=rules.visible_domains(history_actor()))
     if a.action == 'test':
-        fails = rules.self_test()
+        fails = rules.self_test(catalog)
+        actor = caller()
+        rules.record_domain_health(catalog, fails, lambda domain: seats.authorize(*actor, 'domain_write', domain))
         for r, e, ex in fails:
             print(f'FAIL {r} want={e} {ex}')
         print(t('doctor.selftest', n=len(fails)))
         return 1 if fails else 0
     from .daily import rule_hits
     hits = rule_hits()
-    for r in rules.all_rules():
+    for r in catalog:
         print(f'{r.id:26} {r.action:7} {r.source:16} hits(90d)={hits.get(r.id, 0):<4} {", ".join(sorted(r.on))}')
     return 0
 
@@ -500,6 +687,7 @@ def cmd_rules(a):
 def cmd_import_memory(a):
     """Copy notes from another directory into global memory or a seat's memory (governance tool)."""
     from . import install
+    seats._require(caller(), 'govern')
     src = config.expand(a.src)
     target = memory.seat_dir(resolve_seat(a.seat)) if a.seat else memory.global_dir()
     n, _ = install.import_notes(src, target, f'imported on {store.today()} from {src}')
@@ -510,15 +698,19 @@ def cmd_import_memory(a):
 
 def cmd_activity(a):
     from . import activity
+    actor = history_actor()
+    reg = seats.registry()
     if a.session:  # the pane beside the chat names its session
         from . import session as session_mod
         seat = session_mod.load(a.session).get('seat') or caller_seat()
     else:
         seat = resolve_seat(a.seat) if a.seat else (None if a.all else caller_seat())
+    if seat:
+        seats._require(actor, 'history_target', seat, reg=reg)
     if a.cmd == 'watch':
-        return activity.watch(seat)
+        return activity.watch(seat, actor=history_actor)
     since = time.time() - (a.days or 2) * 86400
-    rows = activity.rows(seat, since)
+    rows = [r for r in activity.rows(seat, since) if activity.visible(r, actor, reg)]
     for r in rows[-(a.limit or 60):]:
         print(activity.fmt(r))
     if not rows:
@@ -530,42 +722,51 @@ def cmd_journal(a):
     """A day's page (today by default), every window's for the user and for governance and the journal seat,
     a window's own otherwise. --since: the turns written since then, the look-back's view."""
     from . import journal
-    me = caller_seat() if caller_session() else ''
+    actor = history_actor()
     seat = resolve_seat(a.seat) if a.seat else None
-    if me and not (seats.is_governance(me, caller_session()) or 'journal' in seats.tags(me)):
-        if seat and seat != me:
-            print(t('journal.own-only'))
-            return 1
-        seat = me
+    if seat and not seats.authorize_actor(actor, 'history_target', seat):
+        print(t('journal.own-only'))
+        return 1
     if a.since:
         ts = time.mktime(time.strptime(a.since[:19], '%Y-%m-%dT%H:%M:%S' if 'T' in a.since else '%Y-%m-%d'))
-        rows = journal.since(ts, seat)
         if a.json:
-            print('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows))
+            print('\n'.join(json.dumps(r, ensure_ascii=False) for r in journal.since(ts, seat, actor=actor)))
         else:
-            print('\n'.join(journal.lookback(ts, per_seat=10 ** 6)) or t('journal.none', day=a.since))
+            print('\n'.join(journal.lookback(ts, per_seat=10 ** 6, seat=seat, actor=actor)) or t('journal.none', day=a.since))
         return 0
     day = {'today': store.today(), 'yesterday': journal.days_back(2)[1]}.get(a.day or 'today', a.day)
+    time.strptime(day, '%Y-%m-%d')
     if a.json:
-        print('\n'.join(json.dumps(r, ensure_ascii=False) for r in journal.turns(day, seat)))
+        print('\n'.join(json.dumps(r, ensure_ascii=False) for r in journal.turns(day, seat, actor=actor)))
     else:
-        print(journal.render(day, seat, detail=a.detail), end='')
+        print(journal.render(day, seat, detail=a.detail, actor=actor), end='')
     return 0
 
 
 def cmd_tell(a):
-    print(govern.tell(resolve_seat(a.seat), a.text))
+    print(govern.tell(resolve_seat(a.seat), a.text, actor=caller()))
     return 0
 
 
 def cmd_transcript(a):
     from . import transcripts
-    text = transcripts.render(resolve_seat(a.seat), tail=a.tail, paths_only=a.paths)
+    seat = resolve_seat(a.seat)
+    actor = history_actor()
+    seats._require(actor, 'history_target', seat)
+    text = transcripts.render(seat, tail=a.tail, paths_only=a.paths, actor=actor)
     print(text or t('transcript.none'))
     return 0 if text else 1
 
 
 def main(argv=None):
+    try:
+        return run(argv)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+
+def run(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ['hook']:
         harness = argv[argv.index('--harness') + 1] if '--harness' in argv else 'claude'
@@ -600,9 +801,11 @@ def main(argv=None):
         p.add_argument('--quote', default='')
     p = sub.add_parser('propose')
     p.add_argument('text')
-    p.add_argument('--kind', default='rule', choices=['rule', 'norm', 'skill', 'memory', 'crossseat'])
+    p.add_argument('--kind', choices=['rule', 'norm', 'policy', 'skill', 'memory', 'crossseat'])
+    p.add_argument('--target', choices=['global', 'domain'])
+    p.add_argument('--seat', help='recipient of a crossseat proposal')
     p = sub.add_parser('inbox')
-    p.add_argument('action', nargs='?', choices=['list', 'show', 'close'])
+    p.add_argument('action', nargs='?', choices=['list', 'show', 'close', 'escalate'])
     p.add_argument('id', nargs='?')
     p.add_argument('--left')
     p.add_argument('--note')
@@ -614,12 +817,18 @@ def main(argv=None):
     p.add_argument('--text', default='')
     p = sub.add_parser('seat')
     p.add_argument('action', nargs='?', choices=['list', 'admit', 'approve', 'drop', 'duty', 'governance', 'new', 'propose-duty',
-                                                 'rename'])
+                                                 'rename', 'move'])
     p.add_argument('seat', nargs='?')
     p.add_argument('--name', help=t('seat.name-help'))
     p.add_argument('--duty')
     p.add_argument('--tags')
-    p.add_argument('--scope')
+    p.add_argument('--scope', help='writable directories; recommended for a domain lead')
+    p.add_argument('--lead', action='store_true')
+    p.add_argument('--parent')
+    p.add_argument('--reassign', help='drop: move the lead’s children to this lead or governance')
+    p.add_argument('--replace', help='with --lead: take over this lead’s existing domain')
+    p.add_argument('--session', help='with --lead: identify the directory session to appoint')
+    p.add_argument('--tree', action='store_true')
     p.add_argument('--read-scope', dest='read_scope', help='directories outside the scope it takes inputs from')
     p.add_argument('--to', help='rename: the new name')
     p.add_argument('--harness')
@@ -631,7 +840,10 @@ def main(argv=None):
     p.add_argument('names', nargs='*')
     p.add_argument('--dir')
     p.add_argument('--seat')
-    p.add_argument('--global', dest='globally', action='store_true')
+    mem_scope = p.add_mutually_exclusive_group()
+    mem_scope.add_argument('--global', dest='globally', action='store_true')
+    mem_scope.add_argument('--domain', nargs='?', const='', metavar='DOMAIN_OR_LEAD',
+                           help='use this domain’s shared memory, defaulting to the current domain')
     p.add_argument('--all', action='store_true')
     p.add_argument('--json', action='store_true')
     p.add_argument('--quote', default='')
@@ -681,10 +893,26 @@ def main(argv=None):
     if a.cmd == 'version':
         print(__version__)
         return 0
+    if a.cmd in ('doctor', 'status'):
+        from . import doctor
+        return doctor.main(actor=history_actor())
     reading = {'doctor': None, 'status': None, 'rules': None, 'norms': ('list', 'check'), 'memory': ('list', 'lint'),
                'todo': ('list', 'lint', 'check'), 'inbox': (None, 'list', 'show'), 'error': (None, 'list'), 'seat': (None, 'list'),
-               'activity': None, 'watch': None, 'journal': None, 'init': None, 'setup': None, 'uninstall': None}
-    if a.cmd not in reading or (reading[a.cmd] is not None and getattr(a, 'action', None) not in reading[a.cmd]):
+               'activity': None, 'watch': None, 'journal': None, 'transcript': None, 'init': None, 'setup': None, 'uninstall': None}
+    reg = seats.registry()
+    reading_only = a.cmd in reading and (reading[a.cmd] is None or getattr(a, 'action', None) in reading[a.cmd])
+    needs_session = (not reading_only or a.cmd in ('daily', 'journal', 'activity', 'watch', 'transcript', 'uninstall')
+                     or a.cmd in ('setup', 'todo', 'rules') and a.action in ('done', 'skipped', 'pending', 'check', 'test')
+                     or a.cmd == 'init' and not (a.plan or a.dry_run))
+    if needs_session and harness_context() and not caller_seat():
+        raise ValueError('no registered seat for this harness session')
+    if a.cmd == 'daily' and harness_context():
+        seats._require(caller(), 'hierarchy', reg=reg)
+    if a.cmd in ('init', 'uninstall') and needs_session and seats.governance_of(reg):
+        actor = caller()
+        if harness_context():
+            seats._require(actor, 'govern', reg=reg)
+    if not reading_only:
         store.ensure_repo()  # only commands that write create the data directory
     if a.cmd == 'init':
         return cmd_init(a)
@@ -695,9 +923,6 @@ def main(argv=None):
         from . import install
         print('\n'.join(install.uninstall()))
         return 0
-    if a.cmd in ('doctor', 'status'):
-        from . import doctor
-        return doctor.main()
     if a.cmd == 'daily':
         from . import daily
         print(daily.run())
@@ -717,6 +942,7 @@ def main(argv=None):
     if a.cmd in ('activity', 'watch'):
         return cmd_activity(a)
     if a.cmd == 'grant':
+        seats._require(caller(), 'govern')
         err = govern.grant(a.quote, caller_seat())
         print(err or t('cli.granted'))
         return 1 if err else 0

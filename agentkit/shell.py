@@ -8,6 +8,7 @@ its raw text (heredoc bodies included, so a path mentioned only inside a heredoc
 scripts are parsed as well. Anything it cannot read safely is marked `opaque`, and checks treat opaque as
 "may do anything".
 """
+import glob
 import os
 import re
 from pathlib import Path
@@ -24,8 +25,9 @@ DATA_READERS = {'cat', 'tee'}  # a here-document they are given is text they cop
 
 
 class Cmd:
-    def __init__(self, argv, redirects, sep, raw, opaque=False, bodies=()):
+    def __init__(self, argv, redirects, sep, raw, opaque=False, bodies=(), original=None):
         self.argv, self.redirects, self.sep, self.raw, self.opaque = argv, redirects, sep, raw, opaque
+        self.original = argv if original is None else original
         self.bodies = list(bodies)  # its here-documents
         self.remote = ''  # the host, for a command an ssh line runs there
 
@@ -246,7 +248,7 @@ def commands(cmd, depth=0):
     def flush(sep):
         if argv or redirects:
             raw = ' '.join(argv + [t for _, t in redirects] + extra)
-            out.append(Cmd(_unwrap(list(argv)), list(redirects), sep, raw, SUBST in raw, extra))
+            out.append(Cmd(_unwrap(list(argv)), list(redirects), sep, raw, SUBST in raw, extra, argv))
 
     while i < len(tokens):
         tok = tokens[i]
@@ -275,6 +277,9 @@ def commands(cmd, depth=0):
                 j = next((k for k, a in enumerate(c.argv) if k and re.fullmatch(r'-\w*c\w*', a)), None)
                 if j is not None and j + 1 < len(c.argv):
                     out += commands(c.argv[j + 1], depth + 1)
+                elif len(c.argv) == 1 or c.argv[1:] == ['-s']:
+                    for body in c.bodies:
+                        out += commands(body, depth + 1)
             elif c.name == 'eval' and len(c.argv) > 1:
                 out += commands(' '.join(c.argv[1:]), depth + 1)
             elif c.name == 'ssh':
@@ -336,6 +341,38 @@ def git_parts(argv):
     return opts, (argv[i] if i < len(argv) else ''), argv[i + 1:]
 
 
+def git_locations(c, cwd=''):
+    """Git's effective working directory and any explicit repository or work tree."""
+    opts, _, _ = git_parts(c.argv)
+    here = absolute('.', cwd)
+    paths = []
+    i = 0
+    while i < len(opts):
+        option, _, value = opts[i].partition('=')
+        i += 1
+        if option in GIT_VALUE_OPTIONS and '=' not in opts[i - 1] and i < len(opts):
+            value = opts[i]
+            i += 1
+        if value and option == '-C':
+            here = absolute(value, here) or here
+        elif value and option in ('--git-dir', '--work-tree'):
+            paths.append(value)
+    for name in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR'):
+        paths.extend(re.findall(r'(?:^|\s)' + name + r'=([^\s]+)', c.raw.split(c.argv[0], 1)[0]))
+    out = [here] + [absolute(p, here) for p in paths]
+    for path in out[:]:
+        repo = repo_of(path) if path else ''
+        gitfile = Path(repo) / '.git' if repo else None
+        if gitfile and gitfile.is_file():
+            try:
+                target = gitfile.read_text().partition('gitdir: ')[2].strip()
+            except OSError:
+                continue
+            if target:
+                out.append(absolute(target, repo))
+    return [p for p in out if p]
+
+
 def git_read_only(argv):
     opts, sub, args = git_parts(argv)
     if any(o == '-c' or o.startswith(('-c', '--config-env', '--exec-path')) for o in opts):
@@ -354,8 +391,14 @@ def git_read_only(argv):
         return False
     if sub == 'tag' and (args and not set(args) <= {'-l', '--list', '-n'} and not any(a in ('-l', '--list') for a in args)):
         return False
-    if sub == 'config' and not any(a in ('--get', '--get-all', '--list', '-l', '--get-regexp', 'get', 'list') for a in args):
-        return False
+    if sub == 'config':
+        if any(a.startswith(('--add', '--replace-all', '--unset', '--rename-section', '--remove-section', '--edit'))
+               or a == '-e' for a in args):
+            return False
+        legacy_read = any(a in ('--get', '--get-all', '--list', '-l', '--get-regexp', '--get-urlmatch') for a in args)
+        modern_read = next((a for a in args if not a.startswith('-')), '') in ('get', 'list')
+        if not legacy_read and not modern_read:
+            return False
     if sub == 'worktree' and args[:1] != ['list']:
         return False
     if sub == 'stash' and args[:1] not in (['list'], ['show']):
@@ -542,6 +585,29 @@ def words(cmd):
         return cmd.split()
 
 
+def changes_environment(c, names):
+    """A wrapper or shell builtin changes identity inherited by a command."""
+    if c.name in ('export', 'unset', 'local', 'declare', 'typeset', 'readonly'):
+        prefix = c.argv[1:]
+    elif c.argv and c.argv[0] in c.original:
+        prefix = c.original[:c.original.index(c.argv[0])]
+    else:
+        prefix = c.original
+    text = ' '.join(prefix)
+    return any(re.search(r'(?<![\w-])' + name + r'(?![\w-])', text) for name in names) or (
+        re.search(r'\benv\b.*(?:\s-i\b|\s--ignore-environment\b|\s-\s)', text) is not None)
+
+
+def glob_paths(path):
+    """Existing targets of a shell glob. Literal paths are handled by the caller."""
+    return glob.iglob(path) if glob.has_magic(path) else ()
+
+
+FILE_READERS = {'cat', 'head', 'tail', 'less', 'more', 'ls', 'find', 'rg', 'ag', 'ack', 'grep', 'egrep',
+                'fgrep', 'tree', 'du', 'stat', 'file'}
+DEFAULT_READ_CWD = {'ls', 'find', 'rg', 'ag', 'ack', 'tree', 'du'}
+
+
 def mentioned_paths(c, cwd=''):
     """Paths a simple command names (its arguments with a slash or a dot-name, and redirection targets; not the
     program itself), made absolute against `cwd`. Heredoc text counts too: a script fed to python or a shell may
@@ -559,9 +625,88 @@ def mentioned_paths(c, cwd=''):
         re.findall(r'[~\w./-]*/[\w.@+-]+(?:/[\w.@+-]*)*', raw)
     for w in tokens:
         for part in re.split(r'[=:,]', w) if not w.startswith('/') else [w]:
-            if '/' in part or re.fullmatch(r'\.?[\w-]+\.(?:md|json|py|toml|ya?ml|txt|sh)', part):
+            if '/' in part or re.fullmatch(r'\.?[\w-]+\.(?:md|jsonl?|py|toml|ya?ml|txt|sh)', part):
                 found.append(absolute(part, cwd))
     return [p for p in dict.fromkeys(found) if p]
+
+
+def read_paths(c, cwd):
+    paths = mentioned_paths(c, cwd)
+    if c.name in FILE_READERS:
+        for word in c.argv[1:]:
+            if not word.startswith('-') and '://' not in word:
+                p = absolute(word, cwd)
+                if p and (word in ('.', '..', '~', 'domains', 'seats')
+                          or '/' in word or glob.has_magic(word) or os.path.exists(p)):
+                    paths.append(p)
+    if not paths and c.name in DEFAULT_READ_CWD:
+        paths.append(absolute('.', cwd))
+    return list(dict.fromkeys(paths))
+
+
+def recursive_reader(c):
+    args = c.argv[1:]
+    if c.name in ('rg', 'ag', 'ack', 'find', 'tree', 'du', 'tar', 'rsync'):
+        return True
+    if c.name not in ('grep', 'egrep', 'fgrep', 'ls', 'cp', 'scp', 'zip'):
+        return False
+    recursive = 'R' if c.name == 'ls' else '[rR]'
+    return any(a == '--recursive' or re.fullmatch(r'-[a-zA-Z]*' + recursive + r'[a-zA-Z]*', a) for a in args)
+
+
+def search_roots(c, cwd, named):
+    """Where a recursive search walks. Search patterns and filters are not directory operands."""
+    if c.name == 'find':
+        roots = []
+        for word in c.argv[1:]:
+            if not roots and word in ('-H', '-L', '-P', '-O0', '-O1', '-O2', '-O3'):
+                continue
+            if word.startswith('-') or word in ('!', '(', ')'):
+                break
+            roots.append(absolute(word, cwd))
+        return roots or [cwd]
+    if c.name not in ('rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack'):
+        return named or [cwd]
+
+    pattern_flags = {'-e', '--regexp', '-f', '--file'}
+    value_flags = pattern_flags | {
+        '-g', '--glob', '--iglob', '--include', '--exclude', '--exclude-dir', '--exclude-from',
+        '-t', '-T', '--type', '--type-not', '--type-add', '--type-clear', '--ignore-file', '--max-depth',
+        '-A', '-B', '-C', '-m', '-j', '--after-context', '--before-context', '--context', '--max-count',
+        '--threads', '--max-filesize', '--color', '--encoding', '--replace', '-r', '--pre', '--pre-glob',
+    }
+    operands = []
+    has_pattern = False
+    options = True
+    args = iter(c.argv[1:])
+    for arg in args:
+        if options and arg == '--':
+            options = False
+        elif options and arg.startswith('-') and arg != '-':
+            flag, assignment, _ = arg.partition('=')
+            if flag in pattern_flags or flag in ('--files', '--type-list') or flag.startswith(('-e', '-f')) and not flag.startswith('--'):
+                has_pattern = True
+            if not assignment and flag in value_flags and not (flag == '-r' and c.name in ('grep', 'egrep', 'fgrep')):
+                next(args, None)
+        else:
+            operands.append(arg)
+    roots = operands if has_pattern else operands[1:]
+    return [p for arg in roots if arg != '-' for p in [absolute(arg, cwd)] if p] if roots else [cwd]
+
+
+def recursive_follows_links(c):
+    args = c.argv[1:]
+    if c.name in ('grep', 'egrep', 'fgrep'):
+        flag, long_flag = 'R', '--dereference-recursive'
+    elif c.name == 'tar':
+        flag, long_flag = 'h', '--dereference'
+    elif c.name == 'find' and '-follow' in args:
+        return True
+    elif c.name in ('rg', 'find', 'ls', 'du', 'cp', 'rsync'):
+        flag, long_flag = 'L', '--follow' if c.name == 'rg' else '--dereference'
+    else:
+        return False
+    return any(a == long_flag or re.fullmatch(r'-[a-zA-Z]*' + flag + r'[a-zA-Z]*', a) for a in args)
 
 
 def absolute(p, cwd=''):
@@ -838,7 +983,7 @@ def write_targets(c, cwd=''):
     if name == 'git':
         opts, sub, rest = git_parts(c.argv)
         if not git_read_only(c.argv):
-            where = absolute(next((opts[i + 1] for i, o in enumerate(opts) if o == '-C' and i + 1 < len(opts)), '') or '.', cwd)
+            where = git_locations(c, cwd)[0]
             if sub == 'worktree' and rest[:1] and rest[0] in ('add', 'remove', 'move'):
                 # the directory it makes or takes away is what changes; the repository only records it, unless a
                 # branch there is reset (-B) or a worktree is named by its last segment, not by a path

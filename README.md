@@ -10,7 +10,7 @@ Codex and Antigravity, with one shared memory.
   text. Everything else grows from your requests and corrections.
 - **Norms** (what to always or never do) live in one file and are rendered into each harness's own
   instruction file, so they come back after compaction by themselves.
-- **Memory** has two layers: each window keeps its own, and a governance window curates global memory that
+- **Memory** can be private to a window, shared within a domain, or global. A governance window curates global memory that
   holds everywhere, including the rules. One fact per file, checked on every write (format, size, no
   secrets, where it came from and *what would make it wrong*), indexed and committed to git. agent-kit
   replaces the harnesses' own memory (it switches off Claude Code's auto memory, with your yes, and puts it
@@ -59,11 +59,13 @@ Then:
 - `agent-kit doctor` shows each harness's hooks and how long they take, every rule and how it takes effect,
   what each recent session was given, and how much of each size budget is used.
 
-Run `agent-kit setup` to check hook heartbeats. Single-window use (Tier 0) is recommended when starting out.
-In Tier 1, the governance window sets norms and rules and registers other windows and their scopes.
-Work windows handle coding, analysis, writing docs, and other project tasks.
+Run `agent-kit setup` to check hook heartbeats and choose up to three levels.
 
-After choosing a governance window, the recommended next step is to register a memory-review window
+- **1 level** is the recommended starting point (Tier 0). Each window keeps its own memory and to-dos.
+- **2 levels** put work windows directly under a governance window, which sets norms, rules, and scopes.
+- **3 levels** add leads such as “Ranklist Lead” and “Agent Lead”. Work windows may also report directly to governance.
+
+With two or three levels, we recommend one global memory-review window
 (tag `journal`). It reads the daily logs, gives you a short brief, tidies stale or conflicting memory, and
 sends short norm and rule proposals to the governance window. You can clear its conversation daily
 because it works from files. You can also defer setup and leave the daily review with the governance window.
@@ -81,6 +83,11 @@ or any names you like. The window ID in `agent-kit seat list` is the reference t
   (add `--harness codex` for Codex). The first argument sets the launch name.
 - To change an existing window's display name, run
   `agent-kit seat admit <window-id> --name "<new display name>"` from governance.
+- To start a domain, governance runs `agent-kit seat new ranklist-lead --lead --name "Ranklist Lead"` or
+  `agent-kit seat admit <window> --lead`. Add an optional `--scope <directories>` to limit writes.
+  Register work with `seat new <window> --parent <lead>` or `seat admit <window> --parent <lead>`.
+  Governance can move a registered work window with `seat move <window> --parent <lead|governance>`.
+  See the hierarchy with `agent-kit seat list --tree`.
 
 For a guided walkthrough, use `/agent-kit:setup` in Claude Code or ask your agent to guide you. To skip the guide, run `agent-kit setup --skip`.
 
@@ -115,7 +122,9 @@ Per harness, without `init`:
 
 ## How it works
 
-Three layers, highest first; on a conflict the higher one wins and governance fixes the lower one.
+Context takes this order: global and project norms, domain norms, global memory, domain memory,
+window memory, then to-dos. A lead manages its domain's `norms.md` and `memory/` under
+`~/.agent-kit/domains/<id>/`. Lead and work windows in the domain can use `agent-kit memory list --domain` to see shared entries.
 
 | | Norms | Global memory | Window memory |
 |---|---|---|---|
@@ -125,9 +134,11 @@ Three layers, highest first; on a conflict the higher one wins and governance fi
 | Shows up | loaded by the harness itself, in full | the index next to the norms; entries with a trigger when it fires, as a reminder or a block | that window's index, at start and after compaction |
 | Kept true by | daily review: what enforces each norm, text-only norms when that set changes | daily review: expired, failed verify, rules that never fire, rules waiting for your OK | daily review: expired, rule-like lines, facts several windows share (promoted to global) |
 
-**Rules are global memory with a trigger.** One Markdown file each, Hookify-style: `when` (an event plus a
+**Declarative rules live in global or domain memory.** One Markdown file each, Hookify-style: `when` (an event plus a
 regex, conditions or paths), `action` (`remind` or `block`), the three registry fields, examples that must
-block or pass, and the message as the body. A rule names the norm it enforces (`norm: Never force-push`),
+block or pass, and the message as the body. Domain rules apply only to their lead and work seats, alongside
+built-in and global rules. Governance can turn off a domain rule with `action: off` or a policy
+`rule_overrides` entry keyed by `<domain-id>:<rule>`. A rule names the norm it enforces (`norm: Never force-push`),
 so `agent-kit norms list` shows each norm's real strength without ids cluttering the norms. Built-in rules
 hold for anyone (never skip commit hooks, never force-push, never print private keys, never hide a test's
 exit code behind a pipe, never edit a running shell script in place, agent-kit's own state changes only
@@ -200,23 +211,26 @@ conversation and keep what matters, after you pick), `/agent-kit:todo`, `/agent-
 agent-kit doctor                      hooks and timings, rules per harness, sessions, what enforces each norm, budgets
 agent-kit activity [--all]            what happened in the background for this window (watch: follow it live)
 agent-kit journal [day] [--detail]    the work log of a day (today; yesterday; YYYY-MM-DD); --since: the turns since then
-agent-kit memory list [--all|--json]  memory with status: expiry, last use
+agent-kit memory list [--domain]     shared domain memory, with expiry and last use
 agent-kit memory promote <file>       move a window's entry into global memory (governance)
-agent-kit memory confirm <name>       let a trial rule take effect, with the user's words (--quote)
+agent-kit memory confirm <name> --quote "…"  confirm the current version (governance can add --domain <domain-or-lead>)
 agent-kit norms list                  each norm and its real strength
-agent-kit propose "<what and why>"    a window hands something to governance (--kind crossseat: work for another window)
+agent-kit propose "<what and why>"    propose to the domain lead, or use --target global for governance
 agent-kit seat governance             set this window's role to governance (tier 1), with the user's words
 agent-kit seat new <launch-name> --duty …  register a new window and print its launch command (optional --name)
 agent-kit seat admit <window> --name …    set the display name of a registered window
+agent-kit seat list --tree           show the governance, domain, and work seats
+agent-kit seat move <window> --parent <lead|governance>  move a registered work window
 agent-kit seat rename <old> --to <new>  governance renames a window; its memory, to-dos, sessions and records move with it
 agent-kit tell <window> "<text>"      governance tells a window (it hears before its next message)
 agent-kit transcript <window>         governance reads what a window said (--paths: only where the records are)
-agent-kit inbox [show|close]          the governance inbox
+agent-kit inbox [show|close]          view or handle authorized items
+agent-kit inbox escalate <id> --note "…"  send a domain item to governance with its original ID
 agent-kit todo [list|check|approve]   to-dos; approve lets a verify command run in the daily check
 agent-kit rules [list|test]           rules with hits, and their self-test
-agent-kit rules try --seat <w> "<cmd>"  governance: what the rules say to a command (or --write <path>) from a window; nothing recorded
+agent-kit rules try --seat <w> "<cmd>"  evaluate a command or --write <path> using that window's rules
 agent-kit daily                       what the scheduled job runs
-agent-kit off / on                    pause or resume for this project (the user's words are required when an agent runs it)
+agent-kit off / on                    pause or resume the current session (governance can pause a project or use --all)
 agent-kit uninstall                   remove the shells it installed and the schedule, put settings.json back; your data stays
 ```
 

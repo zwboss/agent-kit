@@ -13,12 +13,21 @@ from . import store
 FILE = ('activity.jsonl',)
 
 
-def log(seat, kind, text):
+def log(seat, kind, text, *, membership=None):
+    from . import seats
+    domain, epoch = membership if membership is not None else seats.membership(seat or '')
     try:
         store.append_line(store.state(*FILE), json.dumps({'t': store.now(), 'unix': time.time(), 'seat': seat or '',
+                                                           'domain': domain, 'domain_epoch': epoch,
                                                            'kind': kind, 'text': str(text)[:400]}, ensure_ascii=False))
     except OSError:
         pass
+
+
+def visible(r, actor, reg):
+    from . import seats
+    return seats.authorize_actor(actor, 'history', (r.get('seat', ''), r.get('domain', ''),
+                                                    r.get('domain_epoch', '')), reg=reg)
 
 
 def rows(seat=None, since=0.0):
@@ -69,7 +78,7 @@ def fmt(r):
     return f"{r['t'][5:16]} {who:>16} {r['kind']:13} {r['text']}"
 
 
-def watch(seat=None, interval=1.0):
+def watch(seat=None, interval=1.0, *, actor=None):
     """Follow the activity file like `tail -f` (Ctrl-C to stop)."""
     f = store.state(*FILE)
     pos = f.stat().st_size if f.exists() else 0
@@ -84,12 +93,15 @@ def watch(seat=None, interval=1.0):
                     fh.seek(pos)
                     chunk = fh.read()
                     pos = fh.tell()
+                from . import seats
+                viewer = actor() if actor else None
+                reg = seats.registry() if viewer else None
                 for line in chunk.splitlines():
                     try:
                         r = json.loads(line)
                     except ValueError:
                         continue
-                    if seat is None or r.get('seat') in (seat, ''):
+                    if (seat is None or r.get('seat') in (seat, '')) and visible(r, viewer, reg):
                         print(fmt(r), flush=True)
             time.sleep(interval)
     except KeyboardInterrupt:

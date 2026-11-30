@@ -1,6 +1,6 @@
 ---
 name: agent-kit
-description: How to work under agent-kit — the norms, the two layers of memory (global and per window), to-dos, proposing to governance, what governance does in the background, and the governance window's daily review. Use when agent-kit messages appear, when the user states a standing instruction, corrects you or confirms an approach, when you are the governance window, or when the user asks to install or configure agent-kit.
+description: How to work under agent-kit with norms, global and domain memory, window memory, to-dos, proposals, and daily review. Use when agent-kit messages appear, when the user states a standing instruction, corrects you or confirms an approach, when you are the governance window, or when the user asks to install or configure agent-kit.
 ---
 
 # Working under agent-kit
@@ -13,10 +13,12 @@ lower one:
    agent-kit block, with the index of global memory below it) and the project's `AGENTS.md` / `CLAUDE.md`.
    Read in full. A norm carries no rule ids; a rule names the norm it enforces, and `agent-kit norms list`
    shows what each norm really has behind it (block, remind, trial, external, text).
-2. **Global memory**: `~/.agent-kit/global/memory/`, curated by the governance window, true for every
+2. **Domain norms**: `~/.agent-kit/domains/<id>/norms.md` applies to the lead and the domain's work seats.
+3. **Global memory**: `~/.agent-kit/global/memory/`, curated by the governance window, true for every
    window. An entry with a trigger and an action is a rule.
-3. **This window's memory**: `~/.agent-kit/seats/<this window>/memory/`, its own facts.
-4. **To-dos**: `~/.agent-kit/seats/<this window>/todo.md`.
+4. **Domain memory**: `~/.agent-kit/domains/<id>/memory/` holds shared facts and declarative rules for the domain.
+5. **This window's memory**: `~/.agent-kit/seats/<this window>/memory/`, its own facts.
+6. **To-dos**: `~/.agent-kit/seats/<this window>/todo.md`.
 
 Everything starts from one norm: what the user asks once, and every mistake made once, becomes something
 they never have to mention again; what a program can check is left to the program, only what needs
@@ -48,10 +50,12 @@ Apply it to every release, including hotfixes.
 an entry may say `verify: <command>`, `expires: YYYY-MM-DD` or `evidence: <path>`. Frontmatter takes
 `# comments` after a value, but examples stay clearer without them.
 
-A window writes only its own memory. Anything that should hold for every window goes to governance:
-`agent-kit propose "<what, the user's words, why>"`.
+A work window writes its own memory and proposes changes to shared facts or rules with
+`agent-kit propose "<what, the user's words, why>"`. Domain proposals go to the lead by default.
+Use `--target global` for governance. Leads can escalate an inbox item with
+`agent-kit inbox escalate <id> --note "<reason>"`.
 
-## Global entries that act (governance window)
+## Declarative rules
 
 ```markdown
 ---
@@ -72,6 +76,11 @@ examples: {"block": ["git push -f"], "pass": ["git push --force-with-lease"]}
 ---
 Do not force-push; use --force-with-lease, or ask the user.
 ```
+
+Governance writes global rules. A domain lead can use this format in its domain's shared memory to add
+constraints for that domain. Built-in and global rules still apply. When `confirm_new_rules` is enabled,
+confirm from the lead's session with `agent-kit memory confirm <rule> --quote "<the user's exact words>"`.
+Governance can select a domain with `--domain <domain-or-lead>` or disable a rule with `action: off`.
 
 `when.event` is shell, write, reply, prompt or all; besides `pattern` a rule may use `unless`, `paths`
 (globs; for shell commands the paths a command names count) or `conditions: [{field, operator, pattern}]`.
@@ -115,6 +124,7 @@ line at the end of a turn when config `show_background` is on.
 What each window did is in the journal, written by the hooks at the end of every turn (nothing to write
 yourself): `agent-kit journal` (today; `yesterday`, a date, `--detail`, `--since <time>`). A work window
 reads its own; governance and a window tagged `journal` read every window's.
+The domain lead can read the journal entries and transcripts produced in that domain by its current work seats.
 
 ## The memory-review window (tag `journal`)
 
@@ -193,16 +203,15 @@ keep what matters, after the user picks), `/agent-kit:todo`, `/agent-kit:review`
    fails, the install undoes itself: report what failed.
 4. Tell the user what was installed; open Claude Code windows use it from their next action; Codex needs one
    trust of the hooks (`/hooks`). Verify commands of imported to-dos wait for one approval by the user.
-5. When the user is ready, run `agent-kit setup --json` to check the installation, hook heartbeats and
-   current tier. Ask one question at a time with the harness's question tool. At Tier 0, offer single-window
-   use first (recommended when starting out), then multi-window governance. Explain that the governance
-   window sets norms and rules and registers windows and their scopes. Coding, analysis, and writing docs
-   belong to work windows. If the user chooses Tier 1, ask which window should govern and what to call it.
+5. When the user is ready, run `agent-kit setup --json` to check installation, hook heartbeats and the
+   current number of levels. Ask one question at a time. Offer 1 level (single-window use, recommended to
+   start), 2 levels (governance and work windows), or 3 levels (governance, domain leads, and work windows).
+   For 2 or 3 levels, ask which window should govern and what to call it.
    Suggest “CEO” or “Control” (“总控窗口” in Chinese). The user can choose any name or keep the existing
    one. Have them confirm the role in that window, for example “Make this the governance window” or
    “把这个窗口设为总控窗口”, and run
    `agent-kit seat governance --name "<chosen name>" --quote "<their exact words>"`. Omit `--name` to
-   keep the existing name. Once Tier 1 is enabled, run `agent-kit setup --json` again. If `journal` is empty,
+   keep the existing name. Once governance is active, run `agent-kit setup --json` again. If `journal` is empty,
    offer these options in order:
 
    1. **Set up a memory-review window (recommended).** It reads daily logs, gives the user a short brief,
@@ -225,8 +234,15 @@ keep what matters, after the user picks), `/agent-kit:todo`, `/agent-kit:review`
    A display name applies to any registered window. Change it with
    `agent-kit seat admit <window-id> --name "<new display name>"`. Keep using the window ID in commands.
 
+   For 3 levels, appoint a lead from governance with `agent-kit seat new ranklist-lead --lead --name "榜单主管"`
+   or `agent-kit seat admit <window> --lead --name "Agent 主管"`. Offer `--scope <directories>` as an
+   optional write limit. Register a work window below the lead with `seat new <work> --parent <lead>`.
+   Governance can move a registered window with `seat move <work> --parent <lead|governance>`.
+   Use `seat list --tree` to check the hierarchy. One global `journal` window serves all domains.
+
    If they want to stop the guide at any point, run `agent-kit setup --skip`.
 6. Check the selected setup with `agent-kit doctor`, then run `agent-kit setup --done`. The user can view
    progress anytime with `agent-kit setup` or mark the guide pending again with `agent-kit setup --reset`.
 
-`agent-kit off --quote "<user's words>"` pauses agent-kit for the project; only on the user's request.
+`agent-kit off --quote "<user's words>"` pauses the current work session. The governance seat can pause
+the current project or use `--all`. Run it on the user's request.

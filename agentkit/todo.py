@@ -24,9 +24,10 @@ ITEM = re.compile(r'^- \[ \] (.+)$')
 FIELD = re.compile(r'^\s+(verify|open-if|due|waiting):\s*(.*)$')
 
 
-def file_of(seat):
-    from .memory import seat_home
-    return seat_home(seat) / 'todo.md'
+def file_of(seat, *, create=True):
+    from .memory import seat_home, seat_key
+    home = seat_home(seat) if create else store.path('seats', seat_key(seat))
+    return home / 'todo.md'
 
 
 def is_todo_file(path):
@@ -87,15 +88,18 @@ def lint(path):
 
 
 def mine(seat):
-    return parse(file_of(seat))
+    f = file_of(seat, create=False)
+    return parse(store.managed_path(f, f.parent))
 
 
 def add(seat, title, done_when):
     """Append an item to a seat's file (governance, for cross-seat work). done_when: 'verify: ...' etc."""
     f = file_of(seat)
+    store.managed_path(f, f.parent)
     with store.locked(f):
         text = f.read_text() if f.exists() else ''
-        store.write_text(f, text.rstrip('\n') + ('\n' if text.strip() else '') + f'- [ ] {title}\n  {done_when}\n')
+        store.write_text(f, text.rstrip('\n') + ('\n' if text.strip() else '') + f'- [ ] {title}\n  {done_when}\n',
+                         within=f.parent)
     store.commit(f'todo: {f.parent.name} (added by governance)', 'governance', [f])
 
 
@@ -171,14 +175,18 @@ def run_verify(cmd, seat):
         return -1, '(timeout)'
 
 
-def check_all():
+def check_all(seats=None):
     """Daily: run verify commands, flag due dates and stale items. Returns result rows."""
     seen_file = store.state('todo-seen.json')
     seen = store.read_json(seen_file, {})
     stale_days = config.budget('todo_stale_days') or 7
     rows = []
-    for f in all_files():
-        seat = seat_of_file(f)
+    targets = ((seat_of_file(f), f) for f in all_files()) if seats is None else (
+        (seat, file_of(seat, create=False)) for seat in seats)
+    for seat, f in targets:
+        if not f.exists():
+            continue
+        store.managed_path(f, f.parent)
         for it in parse(f):
             key = hashlib.sha1(f"{f}|{it['title']}".encode()).hexdigest()[:16]
             first = seen.setdefault(key, time.time())

@@ -8,7 +8,9 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -55,8 +57,35 @@ def locked(name, timeout=15):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
-def write_text(p, text):
+def managed_path(p, directory):
+    """Check a managed file against its intended directory, including redirects in parent directories."""
+    p = Path(os.path.abspath(Path(p).expanduser()))
+    root = Path(os.path.abspath(Path(directory).expanduser()))
+    home_path = home().absolute()
+    real_home = home_path.resolve()
+    expected = real_home / root.relative_to(home_path) if root.is_relative_to(home_path) else (
+        root if root.is_relative_to(real_home) else root.resolve())
+    if root.is_symlink() or root.resolve() != expected or p.is_symlink() or not p.is_relative_to(root) or (
+            p.resolve() != expected / p.relative_to(root)):
+        raise ValueError(f'unsafe managed path (symlink or outside its store): {p}')
+    return p
+
+
+def write_text(p, text, *, within=None):
     p = Path(p)
+    if within is not None:
+        p = managed_path(p, within)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f'.{p.name}.', dir=p.parent)
+        try:
+            with os.fdopen(fd, 'w') as f:
+                if p.exists():
+                    os.fchmod(f.fileno(), stat.S_IMODE(p.stat().st_mode))
+                f.write(text)
+            os.replace(tmp, p)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        return
     if p.is_symlink():
         p = Path(os.path.realpath(p))  # write the file a link points at; the link itself stays
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -72,17 +101,19 @@ def read_json(p, default=None):
         return {} if default is None else default
 
 
-def write_json(p, data):
-    write_text(p, json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True) + '\n')
+def write_json(p, data, *, within=None):
+    write_text(p, json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True) + '\n', within=within)
 
 
 @contextlib.contextmanager
-def update_json(p, default=None):
+def update_json(p, default=None, *, within=None):
     """Read, let the caller change the object in place, write back; all under the file's lock."""
     with locked(p):
+        if within is not None:
+            p = managed_path(p, within)
         data = read_json(p, default)
         yield data
-        write_json(p, data)
+        write_json(p, data, within=within)
 
 
 def append_line(p, line):

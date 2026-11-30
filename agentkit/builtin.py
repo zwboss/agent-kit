@@ -4,6 +4,8 @@ they go in the user's policy.json or rule scripts.
 Each rule states its three registry fields and its examples; the daily self-test runs the examples. Every
 command check goes through agentkit.shell, one parser for all of them.
 """
+import fnmatch
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -172,12 +174,20 @@ def governed_paths(ctx):
         out += [str(p) + '/' for p in seats_dir.iterdir() if p.is_dir() and p.name != mine]
     if reviewer(ctx):
         out = [x for g in out for x in memory_apart(g)]
+    from . import seats
+    lead = seats.lead_domain(ctx.get('seat', ''), ctx.get('session', ''), ctx.get('registry'))
+    domains = h / 'domains'
+    if lead:
+        out += [str(p) + '/' for p in domains.iterdir() if p.name != lead] if domains.is_dir() else []
+    else:
+        out.append(str(domains) + '/')
     return out
 
 
 def reviewer(ctx):
     """The journal seat: it does the daily review and tidies memory (the facts, not the rules)."""
-    return 'journal' in (ctx.get('tags') or [])
+    from . import seats
+    return seats.authorize(ctx.get('seat', ''), ctx.get('session', ''), 'review', reg=ctx.get('registry'))
 
 
 def memory_apart(guarded):
@@ -209,13 +219,14 @@ def foreign_seat(path, ctx):
     return '' if mine and (p == mine or p.startswith(mine + '/')) else p
 
 
-def under(path, guarded):
+def under(path, guarded, *, ancestors=False):
     """The guarded entries `path` falls under (an entry ending in / covers everything below it)."""
     rp = shell.absolute(path)
     hits = []
     for g in guarded:
         rg = shell.absolute(g.rstrip('/'))
-        if rp == rg or (g.endswith('/') and rp.startswith(rg + '/')):
+        if rp == rg or (g.endswith('/') and rp.startswith(rg + '/')) or (
+                ancestors and rp and rg.startswith(rp.rstrip('/') + '/')):
             hits.append(g)
     return hits
 
@@ -234,11 +245,16 @@ def shell_touches(cmd, guarded, cwd, skip=None, also=None):
         if shell.simple_read_only(c, extra_reads()):
             continue
         if skip and skip(c) and not c.opaque:
-            named = redirect_targets(c, here)
+            sure, named = redirect_targets(c, here), []
         else:
-            named = shell.touched_paths(c, here)
-        for p in named:
+            sure, named = shell.touched(c, here)
+        for p in [*sure, *named]:
             hits += under(p, guarded) + ([also(p)] if also and also(p) else [])
+        if c.name != 'git':
+            for p in sure:
+                hits += under(p, guarded, ancestors=True)
+                for expanded in shell.glob_paths(p):
+                    hits += under(expanded, guarded, ancestors=True)
         if (skip and skip(c) and not c.opaque) or (c.name in shell.KNOWN_ARGS and not c.opaque) or \
                 shell.python_reads_only(c) or shell.python_writes_known(c):
             continue  # the paths such a command changes are known: a path it only reads or quotes is fine
@@ -256,23 +272,40 @@ def agent_kit_sub(c):
 
 
 GOVERNANCE_CMDS = {('seat', 'admit'), ('seat', 'drop'), ('seat', 'rename'), ('seat', 'duty'), ('seat', 'governance'), ('seat', 'approve'),
-                   ('seat', 'new'), ('inbox', 'close'), ('grant',), ('norms', 'render'), ('error', 'classify'),
+                   ('seat', 'new'), ('seat', 'move'), ('inbox', 'close'), ('inbox', 'escalate'), ('grant',), ('norms', 'render'), ('error', 'classify'),
                    ('import-memory',), ('tell',), ('transcript',), ('memory', 'promote'), ('memory', 'confirm'),
-                   ('memory', 'reject'), ('todo', 'assign'), ('todo', 'approve'), ('todo', 'revoke'), ('rules', 'try'), ('init',), ('uninstall',)}
+                   ('memory', 'reject'), ('todo', 'assign'), ('todo', 'approve'), ('todo', 'revoke'), ('rules', 'try'), ('init',),
+                   ('uninstall',), ('daily',)}
 WORK_CMDS = {('propose',), ('error', 'report'), ('seat', 'propose-duty'), ('status',), ('doctor',),
              ('activity',), ('watch',), ('journal',)}
 
 
-def review_cmd(c):
-    """Governance commands the journal seat runs for the daily review: promoting a window's entry, reading
-    what a window said, closing the review and the digest."""
+def delegated_cmd(c, ctx):
+    from . import cli, govern, seats
+    actor = ctx.get('seat', ''), ctx.get('session', '')
+    reg = ctx.get('registry')
     sub = agent_kit_sub(c)
-    if sub[:2] == ['memory', 'promote'] or sub[:1] == ['transcript']:
-        return True
     words = [a for a in c.argv[1:] if not a.startswith('-')]
-    if words[:2] == ['inbox', 'close'] and len(words) > 2:
-        from . import govern
-        return any(x['id'] == words[2] and govern.for_review(x) for x in govern.inbox()['items'])
+    if sub == ['memory', 'promote']:
+        return reviewer(ctx)
+    if sub in (['memory', 'confirm'], ['memory', 'reject']):
+        return bool(seats.lead_domain(*actor, reg=reg))
+    if sub == ['rules', 'try']:
+        return bool(seats.domain(*actor, reg=reg))
+    if sub[:1] == ['transcript'] and len(words) > 1:
+        return seats.authorize(*actor, 'history_target', cli.resolve_seat(words[1]), reg=reg)
+    if sub in (['inbox', 'close'], ['inbox', 'escalate']) and len(words) > 2:
+        action = 'inbox_handle' if sub[1] == 'close' else 'inbox_escalate'
+        return any(x['id'] == words[2] and govern.allowed(actor, x, action, reg) for x in govern.inbox()['items'])
+    if sub == ['error', 'classify'] and len(words) > 2:
+        return govern.error_visible(actor, words[2], 'inbox_handle')
+    if sub[:1] == ['tell'] and len(words) > 1:
+        return seats.authorize(*actor, 'tell', cli.resolve_seat(words[1]), reg=reg)
+    if sub == ['todo', 'assign'] and len(words) > 2:
+        return seats.authorize(*actor, 'assign', cli.resolve_seat(words[2]), reg=reg)
+    if sub in (['seat', 'admit'], ['seat', 'new'], ['seat', 'duty']) and len(words) > 2 and '--lead' not in c.argv:
+        target = ('name:' + words[2].removeprefix('name:') if sub[1] == 'new' else cli.resolve_seat(words[2]))
+        return seats.authorize(*actor, 'manage_child' if sub[1] == 'duty' else 'admit_child', target, reg=reg)
     return False
 
 
@@ -291,9 +324,25 @@ def internal_files(e, ctx):
     tl = e.get('tool') or {}
     guarded = internal_paths()
     if tl.get('kind') == 'write':
-        hits = [g for p in tl.get('paths', []) for g in under(p, guarded)]
+        hits = [g for p in tl.get('paths', []) for g in under(p, guarded, ancestors=True)]
     elif tl.get('kind') == 'shell':
         hits = shell_touches(tl.get('command', ''), guarded, e.get('cwd', ''), skip=lambda c: c.name == 'agent-kit')
+        from . import cli, seats
+        actor = ctx.get('seat', ''), ctx.get('session', '')
+        l1 = seats.authorize(*actor, 'hierarchy', reg=ctx.get('registry'))
+        identity = set(cli.AGENT_ENV) | {'AGENT_KIT_SEAT', 'AGENT_KIT_HOME', 'AGENT_KIT_PYTHON'}
+        changed_env = False
+        for c, here in shell.walk(tl.get('command', ''), e.get('cwd', '')):
+            if c.remote:
+                continue
+            if c.name == 'git' and not shell.git_read_only(c.argv) and any(
+                    under(p, [str(store.home()) + '/']) for p in shell.git_locations(c, here)):
+                if not l1:
+                    hits.append(str(store.home()))
+            if not l1:
+                changed_env = changed_env or shell.changes_environment(c, identity)
+                if c.name == 'agent-kit' and (changed_env or c.argv[1:2] == ['hook']):
+                    hits.append(str(store.state('sessions')))
     else:
         return None
     if hits:
@@ -301,26 +350,142 @@ def internal_files(e, ctx):
 
 
 def governance_files(e, ctx):
-    if ctx.get('governance') or ctx.get('tier', 0) < 1:
+    if ctx.get('governance') and ctx.get('tier', 0) >= 1:
         return None
+    if ctx.get('tier', 0) < 1:
+        return scoped_reads(e, ctx)
     tl = e.get('tool') or {}
     gov = governed_paths(ctx)
+
+    def foreign(path):
+        return foreign_seat(path, ctx) or foreign_domain(path, ctx)
+
     if tl.get('kind') == 'write':
-        hits = [g for p in tl.get('paths', []) for g in under(p, gov) + [foreign_seat(p, ctx)] if g]
+        hits = [g for p in tl.get('paths', []) for g in under(p, gov) + [foreign(p)] if g]
         if not hits and reviewer(ctx) and re.search(r'^\s*(?:when|action)\s*:', tl.get('text', ''), re.M):
             from . import memory  # a new rule is governance's to land
             hits = [p for p in tl.get('paths', []) if memory.store_of(p) is not None and memory.is_global(memory.store_of(p))]
     elif tl.get('kind') == 'shell':
         for c in shell.commands(tl.get('command', '')):
             name = governance_cmd(c)
-            if name and not (reviewer(ctx) and review_cmd(c)):
+            if name and not delegated_cmd(c, ctx):
                 return t('rule.governance-cli', cmd=name)
         hits = shell_touches(tl.get('command', ''), gov, e.get('cwd', ''), skip=lambda c: c.name == 'agent-kit',
-                             also=lambda p: foreign_seat(p, ctx))
+                             also=foreign)
     else:
-        return None
+        hits = []
     if hits:
         return t('rule.governance-files', path=hits[0])
+    return scoped_reads(e, ctx)
+
+
+def foreign_domain(path, ctx):
+    from . import memory, seats
+    root = store.home().resolve() / 'domains'
+    actual = Path(shell.absolute(path))
+    # Check both spellings so a symlink can't turn a write to another store into a domain write.
+    lexical = Path(os.path.abspath(Path(path).expanduser()))
+    if not (actual.is_relative_to(root) or lexical.is_relative_to(store.path('domains').absolute())):
+        return ''
+    dom = memory.domain_of(path)
+    actor = ctx.get('seat', ''), ctx.get('session', '')
+    if dom and seats.authorize(*actor, 'domain_write', dom, reg=ctx.get('registry')):
+        home = root / dom
+        if lexical.is_relative_to(store.path('domains').absolute()) and not lexical.is_relative_to(
+                store.path('domains', dom).absolute()):
+            return str(path)
+        if actual in (home, home / 'norms.md') or actual.is_relative_to(home / 'memory'):
+            return ''
+    return str(path)
+
+
+def escaping_link(root):
+    """Find a recursive read that would leave the managed subtree through a symlink."""
+    for parent, dirs, files in os.walk(root, followlinks=False):
+        for name in [*dirs, *files]:
+            link = Path(parent, name)
+            if link.is_symlink() and not Path(shell.absolute(link)).is_relative_to(root):
+                return str(link)
+    return ''
+
+
+def scoped_reads(e, ctx):
+    from . import govern, memory, seats, todo, transcripts
+    reg = ctx.get('registry')
+    reg = seats.registry() if reg is None else reg
+    domain_mode = seats.has_domains(reg)
+    actor = ctx.get('seat', ''), ctx.get('session', '')
+    privileged = seats.authorize(*actor, 'hierarchy', reg=reg) or reviewer(ctx)
+    tl = e.get('tool') or {}
+    paths = tl.get('paths', []) if tl.get('kind') == 'read' else []
+    search_tool = tl.get('kind') == 'read' and re.search(r'grep|glob|find|search', tl.get('name', ''), re.I)
+    searches = list(paths or [shell.absolute('.', e.get('cwd', ''))]) if search_tool else []
+    link_searches = []
+    if tl.get('kind') == 'shell':
+        for c, here in shell.walk(tl.get('command', ''), e.get('cwd', '')):
+            if c.remote:
+                continue
+            if not c.opaque and agent_kit_sub(c) == ['inbox', 'close'] and delegated_cmd(c, ctx):
+                # CLI checks --left as evidence. Redirections and separate commands still go through the hook.
+                paths.extend(shell.absolute(p, here) for _, p in c.redirects)
+                continue
+            if c.name == 'git':
+                locations = shell.git_locations(c, here)
+                if not privileged and shell.git_subcommand(c) in ('show', 'diff', 'log', 'grep', 'blame', 'cat-file',
+                                                                 'archive', 'format-patch', 'shortlog') and any(
+                        under(p, [str(store.home()) + '/']) for p in locations):
+                    return t('rule.governance-files', path=store.home())
+                here = locations[0]
+            named = shell.read_paths(c, here)
+            paths.extend(named)
+            if shell.recursive_reader(c):
+                roots = shell.search_roots(c, here, named)
+                searches.extend(roots)
+                if shell.recursive_follows_links(c):
+                    link_searches.extend(roots)
+    protected = [str(store.path(*govern.INBOX)), str(store.path('governance', 'blocks.jsonl'))]
+    domains_root, seats_root = (store.path(part).resolve() for part in ('domains', 'seats'))
+    child_todos = {todo.file_of(s, create=False).absolute() for s in reg['seats']
+                   if s != actor[0] and seats.authorize(*actor, 'todo_read', s, reg=reg)}
+    allowed_todos = {str(seats_root / p.parent.name / p.name) for p in child_todos}
+    if not privileged:
+        for file in [*map(shell.absolute, protected), str(domains_root), str(seats_root)]:
+            if any(parent and Path(file).is_relative_to(parent) for parent in searches) or any(
+                    fnmatch.fnmatchcase(file, p) for p in paths if any(ch in p for ch in '*?[')):
+                return t('rule.governance-files', path=file)
+    history = [str(store.state(name)) + '/' for name in ('journal', 'sessions')]
+    history += [str(store.state(name)) for name in ('daily.json', 'activity.jsonl')]
+    history += [str(store.path('governance', 'digests')) + '/', str(store.path(*govern.ERRORS))]
+    transcript_paths = {}
+    for p in dict.fromkeys(paths + [shell.absolute(q) for p in paths for q in shell.glob_paths(p)]):
+        if not privileged:
+            target = Path(p)
+            if under(p, protected) or target in (domains_root, seats_root):
+                return t('rule.governance-files', path=p)
+            if target.is_relative_to(domains_root):
+                dom = memory.domain_of(p)
+                if not dom or not seats.authorize(*actor, 'domain_read', dom, reg=reg):
+                    return t('rule.governance-files', path=p)
+            if foreign_seat(p, ctx) and p not in allowed_todos:
+                return t('rule.governance-files', path=p)
+        if not domain_mode:
+            continue
+        if not privileged and under(p, history):
+            return t('rule.governance-files', path=p)
+        if Path(p).suffix == '.jsonl':
+            if not transcript_paths:
+                transcript_paths = transcripts.known_paths()
+            for s in transcript_paths.get(shell.absolute(p), ()):
+                if not transcripts.readable_session(s, actor, reg):
+                    return t('rule.governance-files', path=p)
+    if not privileged:
+        link_roots = {Path(shell.absolute(q)) for p in link_searches for q in (p, *shell.glob_paths(p))}
+        for root in link_roots:
+            if root.is_relative_to(domains_root) or root.is_relative_to(seats_root):
+                link = escaping_link(root)
+                if link:
+                    return t('rule.governance-files', path=link)
+    return None
 
 
 # ------------------------------------------------------------ a seat stays inside the scope it was registered with
@@ -331,6 +496,12 @@ def scope_allowed(ctx):
     out = [str(memory.seat_home(ctx['seat'])) + '/', '/dev/']
     if reviewer(ctx):
         out += [str(d) + '/' for d in memory.all_stores()]  # which entries it may change there: governance_files
+    if ctx.get('domain'):
+        from . import seats
+        domain = ctx['domain']
+        if seats.authorize(ctx['seat'], ctx['session'], 'domain_write', domain, reg=ctx.get('registry')):
+            out.extend([str(memory.domain_home(domain)), str(memory.domain_dir(domain)) + '/',
+                        str(memory.domain_norms_file(domain))])
     for x in (config.policy().get('scope_temp') or []) + (config.policy().get('scope_extra') or []):
         x = str(config.expand(x))
         if x and '$' not in x:
@@ -367,28 +538,44 @@ def seat_scope(e, ctx):
         return None
     if ctx.get('governance') and not seats.scope(ctx['seat']):
         return None  # governance with no scope registered writes anywhere; with one it keeps to it like any window
-    readonly = 'readonly' in seats.tags(ctx['seat'])  # writes nothing but its own agent-kit folder and scratch space
-    scope = [] if readonly else seats.scope(ctx['seat'])
-    if not scope and not readonly:
+    scope, reads, mapped = seats.effective_scope(ctx['seat'], ctx.get('registry'))
+    if scope is None:
         return None  # no scope registered: no scope check
-    allowed = [s.rstrip('/') + '/' for s in scope] + scope_allowed(ctx)
+    allowed = scope_allowed(ctx)
     # inputs: a program whose arguments are not known may name a path there (it reads it); a write that is
     # certain (a redirection, cp, rm, tee, an archive unpacked, python opening for writing, the write tools) may not
-    inputs = [s.rstrip('/') + '/' for s in seats.read_scope(ctx['seat'])]
+    roots = [s.rstrip('/') + '/' for s in scope]
+    inputs = [s.rstrip('/') + '/' for s in reads]
+    business = []
+    if mapped:
+        reg = ctx.get('registry') or seats.registry()
+        registered_roots = {seats.scope_path(p) for v in reg['seats'].values() for p in v.get('scope', [])}
+        business = [str(p).rstrip('/') + '/' for p in registered_roots if seats._business_path(p)]
     tree = seats.worktree_root(e.get('cwd', ''))
-    if tree and shell.absolute(seats.project_root(tree)) in [shell.absolute(x) for x in scope]:  # written either way
-        allowed.append(tree.rstrip('/') + '/')  # a linked worktree of a repository in scope
+    if not mapped and tree and shell.absolute(seats.project_root(tree)) in [shell.absolute(x) for x in scope]:
+        roots.append(tree.rstrip('/') + '/')  # a linked worktree of a repository in scope
+
+    def scoped(path, dirs):
+        return under(seats.scope_path(path) if mapped else path, dirs)
+
+    def writable(path):
+        if scoped(path, roots):
+            return True
+        if not under(path, allowed):
+            return False
+        # A checkout under the system temp directory is still business scope.
+        return not scoped(path, business)
     tl = e.get('tool') or {}
     if tl.get('kind') == 'write':
-        outside = [p for p in tl.get('paths', []) if not under(p, allowed)]
+        outside = [p for p in tl.get('paths', []) if not writable(p)]
     elif tl.get('kind') == 'shell':
         outside = []
         for c, here in shell.walk(tl.get('command', ''), e.get('cwd', '')):
             if c.remote or shell.simple_read_only(c, extra_reads()):
                 continue  # a path on another machine is not in this machine's scope
             sure, named = scope_targets(c, here)
-            outside += [p for p in sure if p and not under(p, allowed)]
-            outside += [p for p in named if p and not under(p, allowed) and not under(p, inputs)]
+            outside += [p for p in sure if p and not writable(p)]
+            outside += [p for p in named if p and not writable(p) and not scoped(p, inputs)]
     else:
         return None
     if outside:

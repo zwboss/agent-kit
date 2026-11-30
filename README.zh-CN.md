@@ -6,7 +6,7 @@
 
 - **从一条规范长出来。** 我说过一次的要求，你犯过一次的错，都要变成以后不用我再提的东西。能交给程序把关的就交给程序，只有靠判断的才写成文字。其余的规范、规则、记忆，都从你的要求和纠正里长出来。
 - **规范**（以后都要这样做或不这样做）只写一份，写进各家自己的规范文件，压缩后由各家自己重新加载。
-- **记忆**分两层：每个窗口有自己的记忆；总控窗口（`governance`）整理全局记忆，对所有窗口生效，规则也在其中。一事一文件，每次写入都检查：格式、大小、有没有密钥、写没写明出处和"它会因为什么变错"。检查完自动建索引、提交到 git。agent-kit 的记忆替代各家自带的记忆：经你同意后关掉 Claude Code 自带的自动记忆，卸载时恢复，所以只有一套记忆，不会两套并存。
+- **记忆**分为窗口记忆、领域共享记忆和全局记忆。总控窗口整理全局记忆，领域主管管理本领域的共享条目。一事一文件，每次写入都检查格式、大小、密钥和出处，并为通过检查的条目更新索引。经你同意，安装时可关闭 Claude Code 自带的自动记忆，卸载时恢复。
 - **待办**写清怎样算做完：一条你批准过的核对命令、一个日期，或者"等用户"。每天自动核对。回复里说了"之后我会……"却没记下来，这一轮就不算完。
 - **犯过的错会回流。** 纠正、拦截、收回说过的话、回滚、反复返工都会被记下来。总控窗口找根因，落成带测试的规则；同一种错再犯，就往上升一层（文字 → 提醒 → 拦截）。
 - **治理不打扰你干活。** 不往工作窗口的输入框里打字；通知在你下一条消息前悄悄进入 agent 的上下文；总控窗口想了解某个窗口的事，直接读那个窗口的对话，不去问它。想看的时候再看：`agent-kit activity`、`agent-kit watch`、Claude Code 里的 `/agent-kit-pane`。
@@ -34,9 +34,13 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 - **Codex** 会请你信任一次插件的 hook（"Hooks need review" → 信任，或者输入 `/hooks`）。
 - `agent-kit doctor` 列出各家 hook 的情况和耗时、每条规则在各家怎么生效、最近每个会话拿到了什么、各项大小上限用了多少。
 
-运行 `agent-kit setup` 可以查看钩子心跳和配置进度。初次使用建议先选单窗口（Tier 0）。在多窗口模式（Tier 1）下，总控窗口制定规范和规则，登记窗口和工作范围。编码、分析、写文档等项目任务交给工作窗口。
+运行 `agent-kit setup` 可以查看钩子心跳，并按需要配置最多三级席位。
 
-指定总控窗口后，建议登记一个带 `journal` 标签的记忆巡检窗口。它每天查看日志，给你一份简报，整理过期或有冲突的记忆，并把规范和规则的修改建议交给总控窗口。巡检记录都在文件里，对话可以每天清空。你也可以暂缓登记，先由总控窗口负责每日巡检。
+- **1 级（单窗口）**适合初次使用（Tier 0）。各窗口自理记忆和待办。
+- **2 级（总控 + 工作窗口）**由总控制定规范与规则、登记工作范围，工作窗口直接向总控汇报。
+- **3 级（总控 + 业务主管 + 工作窗口）**可设置「榜单主管」「Agent 主管」等领域席位。临时工作窗口仍可直接挂在总控下。
+
+2 级和 3 级都建议配一个带 `journal` 标签的全局记忆巡检窗口。它每天看日志、做简报、整理过期或有冲突的记忆。也可以暂缓登记，由总控负责每日巡检。
 
 每个窗口都可以自取显示名，比如用「CEO / CEO 助理」「总控窗口 / 记忆巡检窗口」，也可以起「整理助手」这样的名字。在命令里用 `agent-kit seat list` 显示的窗口标识来定位窗口。
 
@@ -44,6 +48,7 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 - 由总控窗口运行 `agent-kit seat admit <窗口> --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal` 登记已有窗口。在 Antigravity 中，先在侧栏选择或新建专用对话，再用它的窗口标识或项目路径登记。
 - 在 Claude Code 或 Codex 中，可运行 `agent-kit seat new memory-review --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal` 获取启动命令，Codex 加 `--harness codex`。位置参数 `memory-review` 是启动时用的名称。
 - 已登记的窗口可以用 `agent-kit seat admit <窗口标识> --name "<新显示名>"` 改名。
+- 总控可用 `agent-kit seat new ranklist-lead --lead --name "榜单主管"` 新建主管，或用 `agent-kit seat admit <窗口> --lead` 任命已有窗口。可选 `--scope <目录>` 限制写入范围。用 `seat new <工作窗口> --parent <主管>` 或 `seat admit <工作窗口> --parent <主管>` 登记下属。已登记的工作窗口由总控用 `seat move <工作窗口> --parent <主管|governance>` 迁移。用 `agent-kit seat list --tree` 查看席位关系。
 
 在 Claude Code 中用 `/agent-kit:setup` 可以逐步配置，也可以直接请 agent 引导。随时可用 `agent-kit setup --skip` 跳过引导。
 
@@ -71,7 +76,7 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 
 ## 怎么运作
 
-三层内容按下表从左到右排序。有冲突时，以优先级高的内容为准，由总控窗口修正优先级低的内容。
+上下文按全局规范、项目规范、领域规范、全局记忆、领域记忆、窗口记忆、待办的顺序处理。领域主管在 `~/.agent-kit/domains/<id>/` 管理本域的 `norms.md` 和 `memory/`。域内窗口可用 `agent-kit memory list --domain` 查看共享条目。
 
 | | 规范 | 全局记忆 | 窗口记忆 |
 |---|---|---|---|
@@ -81,7 +86,9 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 | 什么时候出现 | 各家自己加载，全文 | 索引写在规范下面；带触发条件的，在触发时以提醒或拦截出现 | 开场和压缩后的索引里 |
 | 靠什么保持正确 | 每日巡检：每条规范靠什么执行、只有文字的规范有增减时报出来 | 每日巡检：过期、核对失败、从没触发过的规则、等你确认的规则 | 每日巡检：过期、像规则的句子、多个窗口都有的事实（提升为全局） |
 
-**规则就是带触发条件的全局记忆。** 一条规则一个 Markdown 文件，写法参考 Hookify：`when`（事件加正则、条件或路径）、`action`（`remind` 提醒或 `block` 拦截）、三个登记字段、必须拦和必须放的例子，正文是给 agent 的话。规则里注明它执行的是哪条规范（`norm: 不要强推`），规范正文不写规则编号，`agent-kit norms list` 照样能列出每条规范的实际力度。内置规则对谁都成立：不跳过提交钩子、不强推、不打印私钥、不让管道吞掉测试的退出码、不原地改正在运行的脚本、agent-kit 自己的状态只能通过它的命令改、承诺要进待办、长期要求要落地、最终回复用用户的语言。复杂的检查写成 `~/.agent-kit/rules/` 里的 Python 脚本；每天自测所有例子。所有命令检查都走同一个 shell 解析器（管道、`&&`、`bash -c`、`ssh 主机 '…'`、`env`/`sudo`/`timeout` 这类包装、heredoc）。一条规则写坏了，其余规则照常生效。打开 `"confirm_new_rules": true` 后，新规则或改过的规则先试运行，等你确认这个版本才生效。可选的场景包：`"packs": ["coding"]`（不提交密钥、不 `curl | sh`、CI 过了才算推送完成）、`"research"`（原始数据只读、结论要写明结果文件）、`"ops"`（生产操作只能由有运维权限的窗口做）。
+**声明式规则存放在全局记忆或领域记忆里。** 每条规则用一个 Markdown 文件，包含 `when`（事件与正则、条件或路径）、`action`（`remind` 或 `block`）、`fields` 和 `examples`。正文是触发时给 agent 的话。领域规则只约束本域主管和工作窗口，内置规则与全局规则同时生效。总控可用 `action: off`，或在策略的 `rule_overrides` 中按 `<领域ID>:<规则名>` 停用某条领域规则。
+
+规则可用 `norm: 不要强推` 关联规范，`agent-kit norms list` 会列出执行力度。每日任务自测规则示例。打开 `"confirm_new_rules": true` 后，新规则和修改过的规则先试运行，等你确认当前版本才生效。复杂的全局检查可以写在 `~/.agent-kit/rules/` 下。可选的场景包包括 `coding`、`research` 和 `ops`。
 
 **窗口在什么时候拿到什么。** 默认窗口会长期开着。开场：全量（职责、记忆索引、待办、通知；规范只在各家不会自己加载时才给）。每次压缩后：各家不会自己恢复的（职责、记忆索引、一句待办指向）。每条消息前：只给变了的。每个会话自己记着上次看到的样子（规范、每条全局和本窗口记忆、待办、职责），和文件一比就知道变了什么，所以不管是谁、用什么方式改的（别的窗口、shell 命令、编辑器、每日任务）都能收到；自己写的不会再报给自己。开场或压缩那一下漏了（hook 失败，或者那一家没有这个事件），下一条消息时补上。
 
@@ -120,23 +127,26 @@ Claude Code 里：`/agent-kit:memory`（查看和整理记忆）、`/agent-kit:l
 agent-kit doctor                      hook 和耗时、各家的规则、会话、每条规范靠什么执行、大小上限
 agent-kit activity [--all]            本窗口在后台发生了什么（watch：实时跟着看）
 agent-kit journal [日期] [--detail]   某一天的工作日志（today、yesterday 或 YYYY-MM-DD）；--since：那以后的每一轮
-agent-kit memory list [--all|--json]  记忆及其状态：过期、最近使用
+agent-kit memory list [--domain]     查看记忆及过期、最近使用信息
 agent-kit memory promote <文件>        把窗口的记忆提升为全局记忆（治理用）
-agent-kit memory confirm <名字>        让试运行的规则生效，要带用户原话（--quote）
+agent-kit memory confirm <规则> --quote "…"  确认当前版本，总控可用 --domain <领域ID或主管>
 agent-kit norms list                  每条规范和它的实际力度
-agent-kit propose "<改什么、为什么>"    把事项提交给总控窗口（--kind crossseat：转交给其他窗口）
+agent-kit propose "<改什么、为什么>"    向领域主管提议，--target global 直接交总控
 agent-kit seat governance             将本窗口设为总控窗口（Tier 1），须引用用户原话
 agent-kit seat new <启动名> --duty …   预先登记新窗口并给出启动命令，可用 --name 设置显示名
 agent-kit seat admit <窗口> --name …    修改已登记窗口的显示名
+agent-kit seat list --tree           查看总控、主管和工作窗口的关系
+agent-kit seat move <窗口> --parent <主管|governance>  迁移已登记的工作窗口
 agent-kit seat rename <旧名> --to <新名>  修改窗口标识，并迁移它的记忆、待办、会话和记录
 agent-kit tell <窗口> "<内容>"         总控窗口通知某个窗口（对方在下一条消息前收到）
 agent-kit transcript <窗口>           总控窗口查看某个窗口的对话（--paths：只列记录路径）
-agent-kit inbox [show|close]          总控窗口的收件箱
+agent-kit inbox [show|close]          查看和处理有权限的事项
+agent-kit inbox escalate <事项ID> --note "…"  把领域事项交给总控，保留原 ID
 agent-kit todo [list|check|approve]   待办；approve 让一条核对命令能在每日核对里运行
 agent-kit rules [list|test]           规则和命中次数，以及自测
-agent-kit rules try --seat <窗口> "<命令>"  治理用：某个窗口发出这条命令（或 --write <路径>）规则会怎么判；不留记录
+agent-kit rules try --seat <窗口> "<命令>"  用该窗口的规则判断命令或 --write <路径>
 agent-kit daily                       定时任务实际运行的内容
-agent-kit off / on                    本项目暂停或恢复（agent 运行时要带用户原话）
+agent-kit off / on                    暂停或恢复当前会话（总控可按项目操作，也可用 --all）
 agent-kit uninstall                   卸载装过的那几家和定时任务，恢复 settings.json；数据保留
 ```
 

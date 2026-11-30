@@ -413,7 +413,8 @@ json.dump(d, open(f, 'w'), indent=2)
         self.assertEqual(plan['adopt']['todos'], {'name:builder': 1, 'name:boss': 1})
         self.assertFalse(store.home().exists())                          # a preview writes nothing
         self.assertEqual(settings.read_bytes(), before)
-        code, out, _ = self.cli('init', '--yes', '--profile', str(prof))
+        os.environ.pop('CLAUDECODE')
+        code, out, _ = self.cli('init', '--yes', '--harness', 'claude', '--profile', str(prof))
         self.assertEqual(code, 0, out)
         self.assertEqual(store.read_json(store.state('onboarding.json'))['status'], 'done')
         d = json.loads(settings.read_text())
@@ -437,11 +438,9 @@ json.dump(d, open(f, 'w'), indent=2)
         self.assertFalse((Path(self.tmp / 'home') / 'codex-called').exists())  # a shell it never installed is not touched
 
     def test_a_settings_file_changed_since_gets_only_agent_kits_part_undone(self):
-        import os
         from agentkit import install
         settings, prof = self.machine()
-        os.environ['CLAUDECODE'] = '1'
-        self.assertEqual(self.cli('init', '--yes', '--profile', str(prof))[0], 0)
+        self.assertEqual(self.cli('init', '--yes', '--harness', 'claude', '--profile', str(prof))[0], 0)
         d = json.loads(settings.read_text())
         d['model'] = 'opus'
         settings.write_text(json.dumps(d))
@@ -456,14 +455,12 @@ json.dump(d, open(f, 'w'), indent=2)
         self.assertNotIn('autoMemoryEnabled', d)
 
     def test_failed_acceptance_undoes_the_install(self):
-        import os
         from agentkit import store
         settings, prof = self.machine(acceptance=['exit 3'])
         before = settings.read_bytes()
         claude_md = Path(self.tmp / 'home' / '.claude' / 'CLAUDE.md')
         norms_before = claude_md.read_text()
-        os.environ['CLAUDECODE'] = '1'
-        code, out, _ = self.cli('init', '--yes', '--profile', str(prof))
+        code, out, _ = self.cli('init', '--yes', '--harness', 'claude', '--profile', str(prof))
         self.assertEqual(code, 1)
         self.assertIn('Acceptance failed: exit 3', out)
         self.assertIn('Undone automatically', out)
@@ -486,14 +483,15 @@ json.dump(d, open(f, 'w'), indent=2)
         q.write_text(q.read_text() + '- [ ] an item that says nothing about done\n')
         plan = json.loads(self.cli('init', '--plan', '--profile', str(prof))[1])
         self.assertEqual(plan['adopt']['todos_without_done_when'], {'name:boss': ['[ghost] an item that says nothing about done']})
-        code, out, _ = self.cli('init', '--yes', '--profile', str(prof))
+        os.environ.pop('CLAUDECODE')
+        code, out, _ = self.cli('init', '--yes', '--harness', 'claude', '--profile', str(prof))
         self.assertIn('say neither verify, due nor waiting', out)
         f = todo.file_of('name:builder')
         f.write_text('')                                                # done and deleted
-        plan = json.loads(self.cli('init', '--plan', '--profile', str(prof))[1])
+        plan = json.loads(self.cli('init', '--plan', '--harness', 'claude', '--profile', str(prof))[1])
         self.assertTrue(plan['data_dir_exists']['installed'])
         self.assertEqual(plan['adopt']['todos'], {})                     # a second install shows only what it would do
-        code, out, _ = self.cli('init', '--yes', '--profile', str(prof))
+        code, out, _ = self.cli('init', '--yes', '--harness', 'claude', '--profile', str(prof))
         self.assertEqual(code, 0, out)
         self.assertIn('exists already', out)
         self.assertEqual(todo.parse(f), [])                             # not taken over a second time
@@ -502,7 +500,7 @@ json.dump(d, open(f, 'w'), indent=2)
         cfg.pop('todos_adopted')                                        # an install from before the record existed
         from agentkit import store
         store.write_json(store.path('config.json'), cfg)
-        self.assertEqual(self.cli('init', '--yes', '--profile', str(prof))[0], 0)
+        self.assertEqual(self.cli('init', '--yes', '--harness', 'claude', '--profile', str(prof))[0], 0)
         self.assertEqual(todo.parse(f), [])                             # it took them all then
         self.assertEqual(self.cli('uninstall')[0], 0)
         self.assertEqual(settings.read_bytes(), before)                  # two installs, still back to every byte
@@ -512,18 +510,16 @@ json.dump(d, open(f, 'w'), indent=2)
         """The items of a window that was registered at the first install were taken over as they were; once it
         is renamed, its old section is unknown and the items would carry a '[old name]' note. They were taken
         over already and must not come back to governance's to-dos."""
-        import os
         from agentkit import todo
         settings, prof = self.machine()
-        os.environ['CLAUDECODE'] = '1'
-        self.assertEqual(self.cli('init', '--yes', '--profile', str(prof))[0], 0)
+        self.assertEqual(self.cli('init', '--yes', '--harness', 'claude', '--profile', str(prof))[0], 0)
         builder = todo.file_of('name:builder')
         self.assertEqual([it['title'] for it in todo.parse(builder)], ['ship the parser'])
         builder.write_text('')                                          # done and deleted
         reg = self.tmp / 'home' / 'windows.json'
         reg.write_text(json.dumps({'maker': {'duty': 'builds'}, 'boss': {'duty': 'governs'}}))   # builder renamed
         before = [it['title'] for it in todo.parse(todo.file_of('name:boss'))]
-        self.assertEqual(self.cli('init', '--yes', '--profile', str(prof))[0], 0)
+        self.assertEqual(self.cli('init', '--yes', '--harness', 'claude', '--profile', str(prof))[0], 0)
         after = [it['title'] for it in todo.parse(todo.file_of('name:boss'))]
         self.assertEqual(after, before)
         self.assertFalse(any('ship the parser' in x for x in after))

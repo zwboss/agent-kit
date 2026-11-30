@@ -23,7 +23,12 @@ def to_tool(name, inp):
         t['old'] = inp.get('old_string') or ''
         return t
     if name in READ:
-        return tool(name, 'read', paths=[inp.get('file_path') or inp.get('path') or ''])
+        base = inp.get('file_path') or inp.get('path') or ''
+        pattern = inp.get('pattern') if name == 'Glob' else ''
+        paths = [base] if base else []
+        if isinstance(pattern, str) and '/' in pattern:
+            paths.append(os.path.join(base, pattern))
+        return tool(name, 'read', paths=paths)
     return tool(name, 'other', text=json.dumps(inp, ensure_ascii=False)[:2000])
 
 

@@ -50,6 +50,10 @@ def kind(path, project_root=None):
         return None
     if rp == global_file().resolve():
         return 'global'
+    from . import memory
+    domain = memory.domain_of(rp)
+    if domain and rp == store.home().resolve() / 'domains' / domain / 'norms.md':
+        return 'domain'
     if project_root and rp.parent == Path(project_root).resolve() and rp.name in ('AGENTS.md', 'CLAUDE.md', 'GEMINI.md'):
         return 'project'
     if rp in {p.expanduser().resolve() for p in native_targets().values()}:
@@ -80,7 +84,9 @@ def problems(path, which):
         which = 'project'  # the user's own text outside the block: cleanliness only, no size budget
         cap = None
     else:
-        cap = config.budget('global_norms' if which == 'global' else 'project_norms')
+        cap = config.budget(f'{which}_norms')
+        if which == 'domain':
+            cap = cap or 1000
     out = []
     if cap and len(text) > cap:
         out.append(t('norms.too-big', f=p.name, n=len(text), cap=cap))
@@ -124,7 +130,7 @@ def render(harnesses=None):
             continue
         new = BLOCK.sub(lambda _: block, old) if BLOCK.search(old) else (block + ('\n\n' + old if old.strip() else '\n'))
         if new != old:
-            store.write_text(target, new)
+            store.write_text(target, new, within=target.parent)
             done.append(str(target))
     return done
 
@@ -167,7 +173,7 @@ def key(p):
     return os.path.realpath(p)
 
 
-def changes(s, project_root, record_only=False):
+def changes(s, project_root, record_only=False, deliver=None):
     """Norm files changed (or created) since this session last saw them: [(path, text)]. A file this
     session wrote itself is already recorded (hook.saw_own_write)."""
     seen = s.setdefault('norms_seen', {})
@@ -178,7 +184,10 @@ def changes(s, project_root, record_only=False):
         k = key(f)
         if d and seen.get(k) != d:
             if not record_only and (k in seen or started):
-                out.append((f, Path(f).read_text()))
+                text = Path(f).read_text()
+                if deliver is not None and not deliver(f, text):
+                    continue
+                out.append((f, text))
             seen[k] = d
     s['norms_started'] = True
     return out
@@ -186,22 +195,31 @@ def changes(s, project_root, record_only=False):
 
 def session_text(harness, project_root):
     """Norms a session must be given at start because the harness will not load them by itself."""
+    return [part for _, part in session_parts(harness, project_root) if part]
+
+
+def session_parts(harness, project_root):
+    """A None body means the harness already loads the norm."""
     parts = []
     g = global_file()
-    if g.exists() and g.read_text().strip() and not rendered(harness):
-        parts.append(t('norms.global-inject') + '\n' + g.read_text().strip())
+    if g.exists() and g.read_text().strip():
+        parts.append((g, None if rendered(harness) else t('norms.global-inject') + '\n' + g.read_text().strip()))
     if project_root:
         files = project_files(project_root)
         loaded = [f for f in files if f.name in NATIVE_PROJECT.get(harness, ())]
         seen = {f.read_text().strip() for f in loaded}
         for f in files:
             if f in loaded:
+                parts.append((f, None))
                 continue
             text = f.read_text().strip()
-            if not text or text in seen or re.fullmatch(r'@\S+\.md', text):
+            if not text:
+                continue
+            if text in seen or re.fullmatch(r'@\S+\.md', text):
+                parts.append((f, None))
                 continue  # the same text, or only a pointer to a file the harness loads
             seen.add(text)
-            parts.append(t('norms.project-inject', f=f) + '\n' + text)
+            parts.append((f, t('norms.project-inject', f=f) + '\n' + text))
     return parts
 
 

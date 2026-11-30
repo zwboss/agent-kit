@@ -5,11 +5,38 @@ import platform
 import sys
 import time
 
-from . import config, govern, memory, norms, rules, seats, store, todo
+from . import config, govern, memory, norms, onboarding, rules, seats, store, todo, transcripts
 from .i18n import t
 
 
-def lines(cwd=None):
+def structural_issues(reg, actor=None):
+    issues = []
+    entries = reg['seats']
+    conflicts = []
+    for seat, child in entries.items():
+        if child.get('parent_domain') and seats.authorize_actor(actor, 'todo_read', seat, reg=reg):
+            lead = seats.lead_of(child['parent_domain'], reg)
+            conflicts.extend(f'{seat} {p}' for p in seats._scope_conflicts(child, entries[lead]))
+    if conflicts:
+        issues.append(f'{seats.REGISTRY}: domain scope exceeds the lead ceiling: ' + ', '.join(conflicts))
+    if not seats.authorize_actor(actor, 'hierarchy', reg=reg):
+        return issues
+    journals = sorted(s for s, v in reg['seats'].items() if 'journal' in v.get('tags', []))
+    if len(journals) > 1:
+        issues.append(t('doctor.duplicate-journal', seats=', '.join(journals)))
+    active = set(rules.active_domains(reg))
+    for item in govern.open_items():
+        handler = item.get('handler')
+        if handler and handler not in {'governance', 'review', *active}:
+            issues.append(t('doctor.dangling-handler', id=item['id'], handler=handler))
+    return issues
+
+
+def lines(cwd=None, registry=None, issues=None, *, actor=None):
+    registry = seats.registry() if registry is None else registry
+    issues = structural_issues(registry, actor) if issues is None else issues
+    visible_domains = rules.visible_domains(actor, registry)
+    domain_mode = seats.has_domains(registry)
     out = []
     ok = sys.version_info >= (3, 9)
     out.append(('OK' if ok else '!!') + f' python {platform.python_version()}')
@@ -35,12 +62,14 @@ def lines(cwd=None):
     errs = store.state('hook-errors.log')
     if errs.exists() and errs.stat().st_size:
         out.append('!! ' + t('doctor.hook-errors', f=errs))
+    out += ['!! ' + issue for issue in issues] if issues else ['OK ' + t('doctor.registry')]
     out.append('')
     out.append(t('doctor.rules'))
-    for r in rules.all_rules():
+    catalog = rules.all_rules(domains=visible_domains, executable=False)
+    for r in catalog:
         cover = ', '.join(f'{n}={rules.coverage(r, n)}' for n in hs) or rules.coverage(r, 'claude')
         out.append(f'  {r.id:24} {r.action:7} {r.source:16} {cover}')
-    fails = rules.self_test()
+    fails = rules.self_test(catalog)
     out.append(('OK ' if not fails else '!! ') + t('doctor.selftest', n=len(fails)))
     for r, e, ex in fails[:10]:
         out.append(f'   - {r} want={e} {ex}')
@@ -53,16 +82,34 @@ def lines(cwd=None):
     for f in norms.project_files(root):
         out.append(f'  {f}: {len(f.read_text())}/' + (t('doctor.norms-fixed') if norms.fixed(f) else str(config.budget('project_norms'))))
     for d in memory.all_stores():
+        if not memory.is_global(d) and not seats.authorize_actor(actor, 'todo_read', memory.seat_of_home(d.parent), reg=registry):
+            continue
         plain = [p for p in memory.notes(d) if not memory.triggered(memory.parse(p)[0])]
         out.append(f'  {d}: {len(plain)}/{config.budget("memory_notes")} {t("doctor.notes")}')
+    for domain in onboarding.domain_summary(registry):
+        domain_id = domain['id']
+        if domain_id not in visible_domains:
+            continue
+        out.append(t('setup.domain', **domain))
+        path = memory.domain_norms_file(domain_id)
+        size = len(path.read_text(errors='replace')) if path.is_file() and not path.is_symlink() and memory.domain_of(path) == domain_id else 0
+        d = memory.domain_dir(domain_id)
+        plain = sum(not memory.triggered(memory.parse(p)[0]) for p in memory.notes(d))
+        out.append(f'  domain_norms: {size}/{config.budget("domain_norms") or 1000}')
+        out.append(f'  memory_notes: {plain}/{config.budget("memory_notes")}')
+        n = sum(r.domain == domain_id for r in catalog)
+        failed = sum(rule_id.partition(':')[0] == domain_id for rule_id, _, _ in fails)
+        out.append(('!! ' if failed else 'OK ') + t('doctor.domain-selftest', n=n, failed=failed))
     for f in todo.all_files():
+        if not seats.authorize_actor(actor, 'todo_read', todo.seat_of_file(f), reg=registry):
+            continue
         out.append(f'  {f}: {len(todo.parse(f))}/{config.budget("todo_items")}')
-    cov = norms.coverage(root)
+    cov = norms.coverage(root, catalog)
     if cov:
         from collections import Counter
         c = Counter(r['force'] for r in cov)
         out.append(t('doctor.norm-force', counts=', '.join(f'{k}={v}' for k, v in sorted(c.items()))))
-    reg = seats.registry()['seats']
+    reg = registry['seats']
     if reg:
         heard = {}
         d = store.state('sessions')
@@ -74,6 +121,8 @@ def lines(cwd=None):
         out.append('')
         out.append(t('doctor.seats'))
         for seat in sorted(reg):
+            if domain_mode and not seats.authorize_actor(actor, 'todo_read', seat, reg=registry):
+                continue
             at = heard.get(seat, 0)
             stamp = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(at)) if at else ''
             ok = bool(at) and stamp >= since
@@ -83,14 +132,14 @@ def lines(cwd=None):
                        + (t('doctor.read-scope', dirs=', '.join(seats.read_scope(seat))) if seats.read_scope(seat) else ''))
     out.append('')
     out.append(t('doctor.sessions'))
-    for s in recent_sessions():
+    for s in recent_sessions(actor=actor, reg=registry):
         base = time.strftime('%m-%d %H:%M', time.localtime(s['base_at'])) if s.get('base_at') else '-'
         late = s.get('compacted_at', 0) > s.get('base_at', 0)
         mark = '--' if s.get('ephemeral') else '!!' if late or not s.get('base_at') else 'OK'
         out.append(f"  {mark} {s.get('harness', '?'):11} "
                    f"{seats.label(s['seat'], reg) if s.get('seat') else ('ephemeral' if s.get('ephemeral') else '-'):28} "
                    + t('doctor.session-row', base=base, turns=s.get('turns_since_base', 0)))
-    items = govern.open_items()
+    items = [item for item in govern.open_items() if govern.allowed(actor, item, reg=registry)]
     out.append('')
     out.append(t('doctor.inbox', n=len(items), b=sum(1 for x in items if x.get('blocking'))))
     gov = seats.governance()
@@ -98,13 +147,21 @@ def lines(cwd=None):
     return out
 
 
-def recent_sessions(n=10):
+def recent_sessions(n=10, *, actor=None, reg=None):
     d = store.state('sessions')
     rows = [store.read_json(f, {}) for f in d.glob('*.json')] if d.exists() else []
+    if actor is not None:
+        rows = [s for s in rows if transcripts.readable_session(s, actor, reg)]
     return sorted(rows, key=lambda s: -s.get('touched', 0))[:n]
 
 
-def main(cwd=None):
-    print('\n'.join(lines(cwd)))
-    return 0
+def main(cwd=None, *, actor=None):
+    try:
+        registry = seats.registry()
+    except seats.RegistryError as exc:
+        print(f'!! {exc}')
+        return 1
+    issues = structural_issues(registry, actor)
+    print('\n'.join(lines(cwd, registry, issues, actor=actor)))
+    return int(bool(issues))
 

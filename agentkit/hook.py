@@ -38,7 +38,9 @@ QUESTION_TOOLS = ('AskUserQuestion', 'request_user_input', 'ask_question', 'ask_
 
 def paused(project_root, sid):
     p = store.read_json(store.state('paused.json'), {})
-    return bool(p.get('all') or project_root in p.get('projects', []) or sid in p.get('sessions', []))
+    if p.get('all') or project_root in p.get('projects', []):
+        return 'project'
+    return 'session' if sid in p.get('sessions', []) else ''
 
 
 def heartbeat(harness, event, ms):
@@ -47,25 +49,32 @@ def heartbeat(harness, event, ms):
 
 
 def context(e, s):
-    seat = seats.identify(e, s)
+    seats.identify(e, s)
     eph = bool(s.get('ephemeral'))
-    tier = seats.tier()
-    gov = not eph and (seats.is_governance(seat, e.get('session', '')) or tier == 0)
-    return {'seat': seat, 'tier': tier, 'tags': seats.tags(seat) if seat else [], 'governance': gov,
-            'registered': eph or seats.registered(seat, e.get('session', '')), 'project': s.get('project', ''),
+    sid = e.get('session', '')
+    reg = seats.registry()
+    session.follow_rename(s, reg)
+    seat = s['seat']
+    tier = 2 if seats.strict() else int(bool(seats.governance_of(reg)))
+    gov = not eph and seats.authorize(seat, sid, 'govern', reg=reg)
+    domain, epoch = seats.membership(seat, sid, reg)
+    return {'seat': seat, 'session': sid, 'registry': reg, 'domain': domain, 'domain_epoch': epoch, 'tier': tier,
+            'tags': reg['seats'].get(seat, {}).get('tags', []), 'governance': gov,
+            'registered': eph or seats._registered(reg, seat, sid), 'project': s.get('project', ''),
             'state': s, 'harness': e['harness'], 'ephemeral': eph, 'cwd': e.get('cwd', ''), 'commit': []}
 
 
-def judge(seat, cwd, command='', write='', text='', harness='claude'):
+def judge(seat, cwd, command='', write='', text='', harness='claude', session_id=''):
     """What the rules say to a command or a write from a window, before it runs: the hook's own judgement
     (the same event, the same context, the same rules), with nothing recorded. No block line, no mistake
     signal, no session state, no heartbeat: governance tries a rule without leaving traces in a window's name.
     Returns (blocks, reminders, trials)."""
-    ad = adapters.get(harness)
-    data = {'hook_event_name': 'PreToolUse', 'session_id': '', 'cwd': cwd, 'transcript_path': ''}
-    data.update({'tool_name': 'Bash', 'tool_input': {'command': command}} if command else
-                {'tool_name': 'Write', 'tool_input': {'file_path': write, 'content': text}})
-    e = ad.parse(data)
+    adapters.get(harness)
+    shell_tool, write_tool = {'codex': ('exec_command', 'apply_patch'),
+                              'antigravity': ('run_command', 'write_to_file')}.get(harness, ('Bash', 'Write'))
+    tool = (adapters.tool(shell_tool, 'shell', command=command) if command else
+            adapters.tool(write_tool, 'write', paths=[write], text=text))
+    e = {'event': 'before_tool', 'session': session_id, 'cwd': cwd, 'harness': harness, 'tool': tool}
     adapters.normalize(e)
     s = {k: (v if not isinstance(v, (list, dict)) else type(v)()) for k, v in session.TURN_FIELDS.items()}
     s.update(seat=seat, project=seats.project_root(cwd))
@@ -81,56 +90,106 @@ def keep(ctx, path, message):
     ctx['commit'].append((str(path), message))
 
 
+def log_activity(ctx, kind, text):
+    activity.log(ctx['seat'], kind, text, membership=(ctx['domain'], ctx['domain_epoch']))
+
+
 # ------------------------------------------------------------------ what a session is given
 
-def base_parts(e, s, ctx, full):
+def give_base(e, s, ctx, full, budget=None, delivery=None):
     """The base picture, most important first. `full` at session start, short after compaction."""
-    parts = []
-    if ctx['tier'] >= 1 and (config.feature('session_context') or not ctx['registered']):
-        parts.append(seat_line(ctx, s.get('seat_status', '')) if full else t('seat.short', seat=who(ctx),
-                                                                               duty=seats.duty(ctx['seat']) or t('seat.no-duty')))
+    d = delivery if delivery is not None else session.Delivery(budget or session_budget())
+    base_parts(e, s, ctx, full, d)
+    s['base_at'] = time.time()
+    s['turns_since_base'] = 0
+    return '\n'.join(d.parts)
+
+
+def base_parts(e, s, ctx, full, d):
     if config.feature('norms'):
-        parts += norms.session_text(e['harness'], ctx['project'])
+        seen = s.setdefault('norms_seen', {})
+        for f, part in norms.session_parts(e['harness'], ctx['project']):
+            key = norms.key(f)
+            if part is None:
+                if not s.get('norms_started'):
+                    seen[key] = norms.digest(f)
+            elif d.add(part):
+                seen[key] = norms.digest(f)
+        s['norms_started'] = True
         if full:
-            parts.append(t('session.precedence'))
+            d.add(t('session.precedence'))
+    deliver_domain(s, ctx, d, base=True)
+    if ctx['tier'] >= 1 and (config.feature('session_context') or not ctx['registered']):
+        d.add(seat_line(ctx, s.get('seat_status', '')) if full else t('seat.short', seat=who(ctx),
+                                                                   duty=seats.duty(ctx['seat']) or t('seat.no-duty')))
+    if config.feature('memory'):
+        idx = memory_index(ctx, e['harness'], d.remaining - bool(d.parts))
+        if d.add(idx):
+            saw_domain_index(s, ctx, idx)
+        clear_empty_domain_index(s, ctx)
+        if idx:
+            d.add(t('memory.starting-point'))
+        if ctx['seat']:
+            d.add(t('memory.how-governance' if ctx['governance'] else 'memory.how',
+                    glob=memory.global_dir(), mine=memory.seat_dir(ctx['seat'])))
+    if config.feature('todo'):
+        d.extend(todo_lines(ctx, full))
+    if d.add('\n'.join(inbox_lines(ctx) if full else inbox_pointer(ctx))):
+        s['inbox_told'] = inbox_key(ctx)
     if full:
         if ctx['tier'] == 0 and e.get('reason') != 'compact' and onboarding.status() == 'pending' and \
                 session.once(s, 'onboarding-hint'):
-            parts.append(t('setup.hint'))
-        parts.append(MESSAGES)  # taken out of the box in give_base, with the room that is left
-    if config.feature('memory'):
-        parts.append(memory_line(ctx, e['harness']))
-    if config.feature('todo'):
-        parts += todo_lines(ctx, full)
-    if ctx['tier'] >= 1 and (ctx['governance'] or 'journal' in ctx['tags']):
-        parts += inbox_lines(ctx) if full else inbox_pointer(ctx)
-        s['inbox_told'] = inbox_key(ctx)
-    if full:
-        parts += mine_pending(ctx)
-        parts += duty_question(ctx)
-    return parts
+            d.add(t('setup.hint'))
+        d.extend(mine_pending(ctx))
+        d.extend(duty_question(ctx))
 
 
-MESSAGES = object()
+def session_budget():
+    return config.budget('session_total') or 10000
 
 
-def give_base(e, s, ctx, full, budget=None):
-    budget = budget or config.budget('session_total') or 10000
-    out, used = [], 0
-    for part in base_parts(e, s, ctx, full):
-        if part is MESSAGES:
-            room = min(2000, budget - used)
-            part = '\n'.join(seat_messages(ctx, room)) if room > 200 else ''
-        if not part:
-            continue
-        if used + len(part) > budget:
-            out.append(t('session.cut'))
+def deliver_domain(s, ctx, delivery, base=False):
+    domain = ctx.get('domain', '')
+    lead = seats.lead_of(domain, ctx.get('registry')) if domain else ''
+    identity = [domain, s.get('domain_epoch', ''), lead]
+    before = s.get('domain_told', ['', '', ''])
+    if identity != before and (domain or before[0]):
+        text = t('session.domain', domain=domain, lead=seats.label(lead)) if domain else t('session.direct')
+        if delivery.add(text):
+            s['domain_told'] = identity
+    if not domain or not config.feature('norms'):
+        return
+    f = memory.domain_norms_file(domain)
+    seen = s.setdefault('norms_seen', {})
+    text = f.read_text(errors='replace') if memory.domain_of(f) == domain and not f.is_symlink() and f.is_file() else ''
+    digest = hashlib.sha256(text.encode()).hexdigest() if text.strip() else ''
+    if digest and (base or seen.get(domain) != digest):
+        heading = t('norms.changed' if not base and domain in seen else 'norms.domain-inject', f=f)
+        cap = config.budget('domain_norms') or 1000
+        if len(text) <= cap:
+            if delivery.add(heading + '\n' + text.strip()):
+                seen[domain] = digest
+                s.get('norms_partial', {}).pop(domain, None)
+        else:
+            partial = s.setdefault('norms_partial', {})
+            body = full_lines(text, cap)
+            summary = body + '\n' + t('session.cut') if body else t('session.cut')
+            rendered = hashlib.sha256(summary.encode()).hexdigest()
+            if (base or partial.get(domain) != rendered) and delivery.add(heading + '\n' + summary):
+                partial[domain] = rendered
+    elif not digest and seen.get(domain) and delivery.add(t('norms.domain-removed', f=f)):
+        seen[domain] = ''
+        s.get('norms_partial', {}).pop(domain, None)
+
+
+def full_lines(text, limit):
+    lines = []
+    for line in text.splitlines():
+        limit -= len(line) + bool(lines)
+        if limit < 0:
             break
-        out.append(part)
-        used += len(part)
-    s['base_at'] = time.time()
-    s['turns_since_base'] = 0
-    return '\n'.join(out)
+        lines.append(line)
+    return '\n'.join(lines)
 
 
 def seat_line(ctx, status):
@@ -146,20 +205,40 @@ def seat_line(ctx, status):
     role = 'work'
     if ctx['governance']:
         role = 'governance'
-    elif 'journal' in ctx['tags']:
+    elif builtin.reviewer(ctx):
         role = 'journal'
+    elif seats.lead_domain(me, ctx.get('session', ''), ctx.get('registry')):
+        role = 'lead'
     reads = seats.read_scope(me)
     return t('seat.line', seat=seats.label(me, entries), role=t(f'seat.role-{role}'), duty=seats.duty(me) or t('seat.no-duty'),
              others=others or '-', gov=gov_label) + (t('seat.read-scope', dirs=', '.join(reads)) if reads else '')
 
 
-def memory_line(ctx, harness):
-    """The memory index this session needs from us (global memory comes natively where it is rendered)."""
-    native = norms.rendered(harness)
-    idx = memory.index_text(ctx['seat'], (config.budget('session_total') or 10000) // 3, with_global=not native)
-    key = 'memory.how-governance' if ctx['governance'] else 'memory.how'
-    how = t(key, glob=memory.global_dir(), mine=memory.seat_dir(ctx['seat'])) if ctx['seat'] else ''
-    return '\n'.join(x for x in (idx, t('memory.starting-point') if idx else '', how) if x)
+def memory_index(ctx, harness, room, domain_only=False):
+    return memory.index_text('' if domain_only else ctx['seat'], min(session_budget() // 3, room),
+                             with_global=not domain_only and not norms.rendered(harness), domain=ctx.get('domain', ''))
+
+
+def saw_domain_index(s, ctx, text):
+    domain = ctx.get('domain')
+    if not domain:
+        return
+    d = memory.domain_dir(domain)
+    heading = t('memory.index-domain', dir=d)
+    if heading not in text:
+        return
+    body = text.split(heading, 1)[1].split(t('memory.index-seat', dir=memory.seat_dir(ctx['seat'])), 1)[0]
+    files = s.setdefault('view', {'files': {}, 'todo': [], 'duty': ''}).setdefault('domains', {}).setdefault(domain, {})
+    for f in memory.notes(d):
+        if f']({f.name})' in body:
+            files.setdefault(os.path.realpath(f), fingerprint(f))
+    s.pop('domain_index_pending', None)
+
+
+def clear_empty_domain_index(s, ctx):
+    domain = ctx.get('domain')
+    if domain and s.get('domain_index_pending') and not memory.notes(memory.domain_dir(domain)):
+        s.pop('domain_index_pending', None)
 
 
 def todo_lines(ctx, full):
@@ -175,16 +254,20 @@ def todo_lines(ctx, full):
     return [head, t('todo.mine', n=len(items)) + ''.join(f"\n- {it['title'][:100]}" for it in items[:10])]
 
 
-def seat_messages(ctx, limit=2000):
+def seat_messages(ctx, delivery):
     """What governance told this seat since its last message (only what fits is marked delivered)."""
     if not ctx['seat']:
-        return []
-    msgs = govern.deliver(ctx['seat'], limit)
-    if not msgs:
-        return []
+        return
+
+    def format_messages(msgs):
+        return t('seatbox.head', n=len(msgs)) + ''.join(f"\n- {m['id']} {m['text']}" for m in msgs)
+
+    msgs = govern.deliver(ctx['seat'], min(2000, delivery.remaining - bool(delivery.parts)),
+                          format_messages=format_messages, session_id=ctx['session'])
     for m in msgs:
-        activity.log(ctx['seat'], 'message', m['text'][:300])
-    return [t('seatbox.head', n=len(msgs)) + ''.join(f"\n- {m['id']} {m['text']}" for m in msgs)]
+        log_activity(ctx, 'message', m['text'][:300])
+    if msgs:
+        delivery.add(format_messages(msgs))
 
 
 def inbox_lines(ctx):
@@ -197,7 +280,7 @@ def inbox_lines(ctx):
 
 
 def inbox_items(ctx):
-    return govern.items_for(ctx['seat'], ctx['governance']) if ctx['tier'] >= 1 else []
+    return govern.items_for(ctx['seat'], ctx.get('session', '')) if ctx['tier'] >= 1 else []
 
 
 def inbox_key(ctx):
@@ -211,7 +294,9 @@ def inbox_pointer(ctx):
 
 
 def mine_pending(ctx):
-    mine = [x for x in govern.open_items() if x['kind'] == 'proposal' and x.get('seat') == ctx['seat']]
+    actor = (ctx['seat'], ctx.get('session', ''))
+    mine = [x for x in govern.open_items() if x['kind'] == 'proposal' and x.get('seat') == ctx['seat']
+            and govern.allowed(actor, x)]
     return [t('proposal.pending', ids=', '.join(x['id'] for x in mine), text='; '.join(x['text'][:60] for x in mine[:3]))] if mine else []
 
 
@@ -224,14 +309,35 @@ def duty_question(ctx):
     return [t('seat.ask-duty', seat=who(ctx))]
 
 
-def daily_lines(ctx, s):
+def daily_lines(ctx, s, delivery):
     st = store.read_json(store.state('daily.json'), {})
     rows = [x for x in st.get('todo', []) if x['state'] in ('changed', 'due', 'stale', 'unapproved')
             and x.get('seat') == ctx['seat']]
-    if not rows or s.get('daily_told') == st.get('run'):
-        return []
-    s['daily_told'] = st.get('run')
-    return [t('daily.todo-changed') + ''.join(f"\n- [{x['state']}] {x['title']} ({x['output'] or '-'})" for x in rows)]
+    run = st.get('run')
+    if not rows or s.get('daily_told') == run:
+        return
+    progress = s.get('daily_partial', {})
+    start = progress.get('next', 0) if progress.get('run') == run else 0
+    lines = [t('daily.todo-changed')]
+    room = delivery.remaining - bool(delivery.parts)
+    size = len(lines[0])
+    for row in rows[start:]:
+        line = f"- [{row['state']}] {row['title']} ({row['output'] or '-'})"
+        if size + len(line) + 1 > room:
+            break
+        lines.append(line)
+        size += len(line) + 1
+
+    def accepted():
+        end = start + len(lines) - 1
+        if end == len(rows):
+            s['daily_told'] = run
+            s.pop('daily_partial', None)
+        else:
+            s['daily_partial'] = {'run': run, 'next': end}
+
+    if len(lines) > 1:
+        delivery.add('\n'.join(lines), on_accept=accepted)
 
 
 def view(ctx):
@@ -239,10 +345,11 @@ def view(ctx):
     the titles of its to-dos, its duty. Compared before each user message, whoever changed them and however
     (another session's tool, a shell command, an editor, the daily run)."""
     files = {}
-    for d in [memory.global_dir()] + ([memory.seat_dir(ctx['seat'])] if ctx['seat'] else []):
-        for f in memory.notes(d):
-            files[os.path.realpath(f)] = fingerprint(f)
-    return {'files': files, 'todo': todo_view(ctx['seat']), 'duty': seats.duty(ctx['seat']) if ctx['seat'] else ''}
+    if config.feature('memory'):
+        for d in memory.stores(ctx['seat'] or None):
+            for f in memory.notes(d):
+                files[os.path.realpath(f)] = fingerprint(f)
+    return {'files': files, 'domains': {}, 'todo': todo_view(ctx['seat']), 'duty': seats.duty(ctx['seat']) if ctx['seat'] else ''}
 
 
 def todo_view(seat):
@@ -270,23 +377,25 @@ def about(f):
     return f'{Path(f).stem}: {desc[:120]}' if desc else Path(f).stem
 
 
-def view_changes(s, ctx):
+def view_changes(s, ctx, delivery):
     """One line per kind of change since this session last looked; nothing on the first look."""
-    now, before = view(ctx), s.get('view')
-    s['view'] = now
-    if before is None:
-        return []
-    out = []
-    glob = os.path.realpath(memory.global_dir())
-    for label, inside in (('global', lambda f: f.startswith(glob + '/')), ('mine', lambda f: not f.startswith(glob + '/'))):
-        old = {f: h for f, h in before.get('files', {}).items() if inside(f)}
-        new = {f: h for f, h in now['files'].items() if inside(f)}
-        added = [about(f) for f in sorted(new) if f not in old]
-        changed = [about(f) for f in sorted(new) if f in old and new[f] != old[f]]
-        gone = sorted(Path(f).stem for f in old if f not in new)
-        if added or changed or gone:
-            out.append(t(f'view.{label}', added='; '.join(added) or '-', changed='; '.join(changed) or '-',
-                         gone=', '.join(gone) or '-', dir=memory.global_dir() if label == 'global' else memory.seat_dir(ctx['seat'])))
+    now = view(ctx)
+    before = s.setdefault('view', now)
+    if config.feature('memory'):
+        glob = os.path.realpath(memory.global_dir())
+        old, new = before['files'], now['files']
+        for label, directory, domain in [('global', memory.global_dir(), ''), ('domain', None, ctx.get('domain')),
+                                         ('mine', memory.seat_dir(ctx['seat']), '')]:
+            if label == 'domain':
+                if not domain:
+                    continue
+                directory = memory.domain_dir(domain)
+                changes = {os.path.realpath(f): fingerprint(f) for f in memory.notes(directory)}
+                previous = before.setdefault('domains', {}).setdefault(domain, {})
+                memory_changes(delivery, ctx, directory, label, previous, changes, 600)
+            else:
+                files = {f for f in old.keys() | new.keys() if f.startswith(glob + '/') == (label == 'global')}
+                memory_changes(delivery, ctx, directory, label, old, new, 1500, files)
     added = [x for x in now['todo'] if x not in before.get('todo', [])]
     gone = [x for x in before.get('todo', []) if x not in now['todo']]
     titles = {x.split(' | ')[0] for x in added} & {x.split(' | ')[0] for x in gone}
@@ -294,13 +403,46 @@ def view_changes(s, ctx):
     added = [x.split(' | ')[0] for x in added if x.split(' | ')[0] not in titles]
     gone = [x.split(' | ')[0] for x in gone if x.split(' | ')[0] not in titles]
     if added or gone or changed:
-        out.append(t('view.todo', added='; '.join(added) or '-', changed='; '.join(changed) or '-', gone='; '.join(gone) or '-',
-                     file=todo.file_of(ctx['seat'])))
+        text = t('view.todo', added='; '.join(added) or '-', changed='; '.join(changed) or '-', gone='; '.join(gone) or '-',
+                 file=todo.file_of(ctx['seat']))
+        if delivery.add(text):
+            before['todo'] = now['todo']
+            log_activity(ctx, 'changed', text)
     if now['duty'] != before.get('duty', '') and now['duty']:
-        out.append(t('view.duty', duty=now['duty']))
-    for line in out:
-        activity.log(ctx['seat'], 'changed', line)
-    return out
+        text = t('view.duty', duty=now['duty'])
+        if delivery.add(text):
+            before['duty'] = now['duty']
+            log_activity(ctx, 'changed', text)
+
+
+def memory_changes(delivery, ctx, directory, label, old, new, cap, files=None):
+    def render(groups):
+        return t(f'view.{label}', added='; '.join(groups['added']) or '-', changed='; '.join(groups['changed']) or '-',
+                 gone=', '.join(groups['gone']) or '-', dir=directory)
+
+    room = min(cap, delivery.remaining - bool(delivery.parts))
+    groups = {'added': [], 'changed': [], 'gone': []}
+    picked = []
+    for f in sorted(files if files is not None else old.keys() | new.keys()):
+        if old.get(f) == new.get(f):
+            continue
+        kind = 'gone' if f not in new else 'changed' if f in old else 'added'
+        name = Path(f).stem
+        groups[kind].append(name if kind == 'gone' else about(f))
+        if len(render(groups)) > room:
+            groups[kind][-1] = name
+            if len(render(groups)) > room:
+                groups[kind].pop()
+                continue
+        picked.append(f)
+    text = render(groups)
+    if picked and delivery.add(text):
+        for f in picked:
+            if f in new:
+                old[f] = new[f]
+            else:
+                old.pop(f, None)
+        log_activity(ctx, 'changed', text)
 
 
 def saw_own_write(s, ctx, p):
@@ -309,29 +451,37 @@ def saw_own_write(s, ctx, p):
     key = os.path.realpath(p)
     if norms.kind(p, ctx['project']) in ('global', 'project'):
         s.setdefault('norms_seen', {})[norms.key(p)] = norms.digest(p)
+    domain = ctx.get('domain')
+    if domain and memory.domain_of(p) == domain and norms.kind(p) == 'domain':
+        s.setdefault('norms_seen', {})[domain] = norms.digest(p)
     if v is None or not ctx['seat']:
         return
     store_dir = memory.store_of(p)
-    if store_dir is not None and os.path.realpath(store_dir) in (os.path.realpath(memory.global_dir()),
+    if store_dir is not None and domain and memory.domain_of(store_dir) == domain:
+        files = v.setdefault('domains', {}).setdefault(domain, {})
+    elif store_dir is not None and os.path.realpath(store_dir) in (os.path.realpath(memory.global_dir()),
                                                                  os.path.realpath(memory.seat_dir(ctx['seat']))):
+        files = v['files']
+    else:
+        files = None
+    if files is not None:
         if Path(p).exists():
-            v['files'][key] = fingerprint(p)
+            files[key] = fingerprint(p)
         else:
-            v['files'].pop(key, None)
+            files.pop(key, None)
     if key == os.path.realpath(todo.file_of(ctx['seat'])):
         v['todo'] = todo_view(ctx['seat'])
 
 
-def errors_notice(s):
+def errors_notice(s, delivery):
     f = store.state('hook-errors.log')
     try:
         m = f.stat().st_mtime
     except OSError:
-        return []
+        return
     if m <= s.get('errors_told', 0):
-        return []
-    s['errors_told'] = m
-    return [t('hook.errors', f=f)]
+        return
+    delivery.add(t('hook.errors', f=f), on_accept=lambda: s.update(errors_told=m))
 
 
 def jot(fn, *args, **kw):
@@ -352,8 +502,9 @@ def register_session(e, s, ctx):
     sid = e.get('session', '')
     status = seats.on_session_start(ctx['seat'], sid)
     s['seat_status'] = status
-    ctx.update(tier=seats.tier(), registered=seats.registered(ctx['seat'], sid))
-    ctx['governance'] = seats.is_governance(ctx['seat'], sid) or ctx['tier'] == 0
+    fresh = context(e, s)
+    fresh['commit'] = ctx['commit']
+    ctx.update(fresh)
     return status
 
 
@@ -365,7 +516,6 @@ def on_session_start(e, s, ctx):
     elif status == 'pending':
         govern.add('admit', t('seat.waiting', seat=who(ctx)), ctx['seat'], ctx['project'], ref=ctx['seat'],
                    dedupe=f"admit:{ctx['seat']}")
-    norms.changes(s, ctx['project'], record_only=True)
     if config.feature('norms'):
         old = norms.stale(config.config().get('harnesses') or [])
         if old:
@@ -378,12 +528,19 @@ def on_session_start(e, s, ctx):
         jot(journal.compacted, s)
     else:  # a new start or a resume: a turn left open was cut off
         jot(journal.close, s, 'interrupted')
-    text = give_base(e, s, ctx, full=not compact)
-    extra = [t('session.after-compact', seat=who(ctx))] + ([t('reply.reminder')] if config.language() == 'zh' else []) \
-        if compact else daily_lines(ctx, s)
+    delivery = session.Delivery(session_budget())
+    give_base(e, s, ctx, full=not compact, delivery=delivery)
+    if compact:
+        delivery.add(t('session.after-compact', seat=who(ctx)))
+        if config.language() == 'zh':
+            delivery.add(t('reply.reminder'))
+    else:
+        daily_lines(ctx, s, delivery)
     if e.get('reason') not in ('resume', 'compact'):  # a new session of the window: what it did last
-        extra.append(jot(journal.recap, ctx['seat']) or '')
-    return {'inject': [x for x in [text] + extra if x]}
+        membership = (ctx['domain'], ctx['domain_epoch']) if seats.has_domains(ctx['registry']) else None
+        delivery.add(jot(journal.recap, ctx['seat'], membership=membership))
+    seat_messages(ctx, delivery)
+    return {'inject': delivery.parts}
 
 
 def needs_base(e, s):
@@ -401,37 +558,52 @@ def on_user_turn(e, s, ctx):
     jot(journal.close, s, 'interrupted')  # the last turn never reached its end
     session.new_turn(s, e.get('prompt', ''))
     s['turns_since_base'] = s.get('turns_since_base', 0) + 1
-    r = {'inject': []}
+    delivery = session.Delivery(session_budget())
     said = e.get('prompt', '')
     flags = prompt_flags(s, ctx, said)
     jot(journal.start, s, ctx, said if flags is not None else '', flags or [], auto=flags is None)
-    if needs_base(e, s):
+    start = needs_base(e, s)
+    if start:
         compacted = bool(s.get('base_at')) and s.get('compacted_at', 0) > s['base_at']
-        r['inject'].append(give_base(e, s, ctx, full=not s.get('base_at')))
+        s.setdefault('view', view(ctx))
+        give_base(e, s, ctx, full=not s.get('base_at'), delivery=delivery)
         if compacted:
-            r['inject'].append(t('session.after-compact', seat=who(ctx)))
+            delivery.add(t('session.after-compact', seat=who(ctx)))
             if config.language() == 'zh':
-                r['inject'].append(t('reply.reminder'))
-    for f, text in norms.changes(s, ctx['project']):
-        r['inject'].append(t('norms.changed', f=f) + f'\n<updated-norms path="{f}">\n{text}\n</updated-norms>')
-        activity.log(ctx['seat'], 'norms', str(f))
-    r['inject'] += view_changes(s, ctx)
-    r['inject'] += session.take(s)
-    if ctx['tier'] >= 1 and (ctx['governance'] or 'journal' in ctx['tags']):
-        key = inbox_key(ctx)
-        if key != '0|' and s.get('inbox_told') != key:
+                delivery.add(t('reply.reminder'))
+    if config.feature('norms'):
+        for f, _ in norms.changes(s, ctx['project'], deliver=lambda f, text: delivery.add(
+                t('norms.changed', f=f) + f'\n<updated-norms path="{f}">\n{text}\n</updated-norms>')):
+            log_activity(ctx, 'norms', str(f))
+    if not start:
+        deliver_domain(s, ctx, delivery)
+        if config.feature('memory') and s.get('domain_index_pending') and ctx['domain']:
+            idx = memory_index(ctx, e['harness'], delivery.remaining - bool(delivery.parts), domain_only=True)
+            if delivery.add(idx):
+                saw_domain_index(s, ctx, idx)
+            clear_empty_domain_index(s, ctx)
+    view_changes(s, ctx, delivery)
+    deliver_pending(s, delivery)
+    key = inbox_key(ctx)
+    if key != s.get('inbox_told'):
+        if key == '0|' or delivery.add('\n'.join(inbox_lines(ctx))):
             s['inbox_told'] = key
-            r['inject'] += inbox_lines(ctx)
-    r['inject'] += daily_lines(ctx, s)
-    r['inject'] += seat_messages(ctx)
-    r['inject'] += errors_notice(s)
+    daily_lines(ctx, s, delivery)
+    seat_messages(ctx, delivery)
+    errors_notice(s, delivery)
     blocks, reminders, trials = rules.run(e, ctx)
     for rule, msg in blocks + reminders:  # a user's message is never refused: prompt rules remind
         rules.log_block(e, ctx, rule, 'remind', msg)
-        r['inject'].append(f'[{rule}] {msg}')
+        delivery.add(f'[{rule}] {msg}')
     for rule, msg in trials:
         rules.log_block(e, ctx, rule, 'trial', msg)
-    return r
+    return {'inject': delivery.parts}
+
+
+def deliver_pending(s, delivery):
+    for line in session.take(s):
+        if not delivery.add(line):
+            session.queue(s, line)
 
 
 def prompt_flags(s, ctx, said):
@@ -445,7 +617,7 @@ def prompt_flags(s, ctx, said):
         for m in re.finditer(pats['correction'], said, re.I):
             if not builtin.is_question(builtin.sentence_at(said, m.start(), m.end())):
                 flags.append('correction')
-                govern.record_error('correction', ctx['seat'], ctx['project'], said=said)
+                govern.record_error('correction', ctx['seat'], ctx['project'], said=said, session=ctx['session'])
                 break
     if builtin.standing_instruction(said):
         flags.append('standing')
@@ -473,9 +645,10 @@ def on_before_tool(e, s, ctx):
         n = s['blocks'].get(rule, 0) + 1
         s['blocks'][rule] = n
         if n == 2 and ctx['seat']:  # the same rule twice in one turn: the agent is trying another way round it
-            govern.record_error('repeated-block', ctx['seat'], ctx['project'], context=f'{rule}: {msg[:200]}', key=rule)
+            govern.record_error('repeated-block', ctx['seat'], ctx['project'], context=f'{rule}: {msg[:200]}', key=rule,
+                                session=ctx['session'])
     if not blocks and ctx['seat']:
-        for st, f, name, desc in memory.recall(e.get('tool'), ctx['seat']):
+        for st, f, name, desc in memory.recall(e.get('tool'), ctx['seat'], ctx['domain']):
             if session.once(s, f'recall:{st}/{f}'):
                 session.queue(s, t('memory.recall', name=name, desc=desc, path=Path(st) / f))
                 memory.mark_used(Path(st) / f)
@@ -493,11 +666,18 @@ def writable(ctx):
     files = []
     if ctx['seat']:
         files += memory.notes(memory.seat_dir(ctx['seat'])) + [todo.file_of(ctx['seat'])]
+    domain = ctx.get('domain', '')
+    if domain and seats.authorize(ctx['seat'], ctx['session'], 'domain_write', domain):
+        files += [memory.domain_norms_file(domain)] + memory.notes(memory.domain_dir(domain))
     if ctx['governance']:
         files += [norms.global_file(), store.path('policy.json')] + memory.notes(memory.global_dir())
         if ctx['tier'] >= 1:  # the governance window tends every window's memory and to-dos
             for d in memory.all_stores()[1:]:
                 files += memory.notes(d) + [d.parent / 'todo.md']
+            for entry in ctx['registry']['seats'].values():
+                if entry.get('leads_domain'):
+                    domain = entry['leads_domain']
+                    files += [memory.domain_norms_file(domain)] + memory.notes(memory.domain_dir(domain))
         d = config.user_rules_dir()
         files += sorted(d.glob('*.py')) if d.exists() else []
     files += norms.project_files(ctx['project'])
@@ -511,6 +691,8 @@ def changed_since(since, ctx):
     own = (str(memory.seat_home(ctx['seat'])) + '/') if ctx['seat'] else None
     named = ctx.get('command', '')
     for f in writable(ctx):
+        if f == store.path('policy.json') and f.name not in named:
+            continue
         try:
             if f.stat().st_mtime < since - 1:
                 continue
@@ -520,6 +702,11 @@ def changed_since(since, ctx):
         if mine or f.name in named or str(f.parent) in named or f.parent.name in named:
             out.append(str(f))  # another window's file changed at the same moment is that window's business
     dirs = memory.all_stores() if ctx['governance'] and ctx['tier'] >= 1 else memory.stores(ctx['seat'] or None)
+    domain = ctx.get('domain', '')
+    if ctx['governance']:
+        dirs += [memory.domain_dir(d) for d in rules.active_domains(ctx['registry'])]
+    elif domain and seats.authorize(ctx['seat'], ctx['session'], 'domain_write', domain, reg=ctx['registry']):
+        dirs.append(memory.domain_dir(domain))
     for d in dirs:  # notes removed by the command
         if not d.exists():
             continue
@@ -542,12 +729,22 @@ def on_after_tool(e, s, ctx):
     if tl.get('kind') == 'shell' and not rules.read_only(tl.get('command', '')):
         ctx['command'] = tl.get('command', '').replace('~', str(Path.home())).replace('$AGENT_KIT_HOME', str(store.home()))
         from . import shell as _shell
-        ran = [c for c, _ in _shell.walk(tl.get('command', ''), e.get('cwd', ''))]
+        walked = list(_shell.walk(tl.get('command', ''), e.get('cwd', '')))
+        ran = [c for c, _ in walked]
         ctx['by_agent_kit'] = bool(ran) and all(c.name == 'agent-kit' and not c.opaque and not c.redirects or
                                                 _shell.simple_read_only(c) for c in ran) and \
             any(c.name == 'agent-kit' for c in ran)
         paths += [p for p in changed_since(s.get('tool_started') or time.time(), ctx) if p not in paths]
+        for command, cwd in walked:
+            # Moving a rule can preserve its mtime, so inspect named writes even when no timestamp changed.
+            for path in _shell.touched(command, cwd)[0]:
+                if Path(path).suffix == '.md' and memory.rule_domain(path) and path not in paths:
+                    paths.append(path)
     for p in paths:
+        domain = memory.domain_of(p)
+        if domain and not seats.authorize(ctx['seat'], ctx['session'], 'domain_write', domain, reg=ctx['registry']):
+            feedback.append(t('rule.governance-files', path=p))
+            continue
         feedback += after_write(p, s, ctx, me, tl)
         saw_own_write(s, ctx, p)
         jot(journal.wrote, s, ctx, p)
@@ -561,7 +758,11 @@ def on_after_tool(e, s, ctx):
         for f in feedback + told:
             session.queue(s, f)
         return {}
-    return {'feedback': feedback, 'inject': told + session.take(s)}
+    delivery = session.Delivery(session_budget())
+    for line in told:
+        session.queue(s, line)
+    deliver_pending(s, delivery)
+    return {'feedback': feedback, 'inject': delivery.parts}
 
 
 def after_write(p, s, ctx, me, tl):
@@ -577,6 +778,8 @@ def after_write(p, s, ctx, me, tl):
             problems, told, ok = memory.after_write(p)
             out += problems
             s.setdefault('notes', []).extend(told)
+            if memory.rule_domain(p):
+                out += govern.confirm_needed(p)
             if ok:
                 keep(ctx, p, f'memory: {Path(p).name}')
                 keep(ctx, d / 'MEMORY.md', 'memory index')
@@ -585,7 +788,7 @@ def after_write(p, s, ctx, me, tl):
                     if not ctx['governance'] and memory.triggered(memory.parse(p)[0]):  # the journal seat tidies facts
                         out.append(t('rule.governance-files', path=p))
                         govern.add('proposal', t('review.rule-written', f=Path(p).name, seat=me), ctx['seat'], ctx['project'],
-                                   ref=Path(p).stem, dedupe=f'rule-written:{Path(p).name}')
+                                   ref=Path(p).stem, dedupe=f'rule-written:{Path(p).name}', target='global')
                     if config.feature('norms'):
                         for f in norms.render(config.config().get('harnesses') or []):
                             activity.log('', 'render', f)
@@ -605,6 +808,8 @@ def after_write(p, s, ctx, me, tl):
             if k == 'global' and not problems:
                 norms.render(config.config().get('harnesses') or [])
                 keep(ctx, p, 'norms')
+            elif k == 'domain' and not problems:
+                keep(ctx, p, 'domain norms')
         elif store.rel(p) == 'policy.json':
             s['touched_durable'] = True
             # agent-kit's own commands (a rename, a grant) check their change themselves: only edits are put back
@@ -618,7 +823,8 @@ def after_write(p, s, ctx, me, tl):
     if tl.get('kind') == 'write':
         s['edits'][p] = s['edits'].get(p, 0) + 1
         if s['edits'][p] == 4 and ctx['seat']:
-            govern.record_error('rework', ctx['seat'], ctx['project'], context=t('error.rework', f=p), key=f'rework:{Path(p).name}')
+            govern.record_error('rework', ctx['seat'], ctx['project'], context=t('error.rework', f=p),
+                                key=f'rework:{Path(p).name}', session=ctx['session'])
     return out
 
 
@@ -660,7 +866,7 @@ def shell_effects(cmd, s, ctx):
                 continue  # quoted text, a commit message, another tool's arguments are not a revert
             _, sub_, rest = shell.git_parts(c.argv)
             if re.match(pats['revert'], ' '.join(['git', sub_ or ''] + list(rest))):  # from the subcommand on
-                govern.record_error('revert', ctx['seat'], ctx['project'], context=cmd[:300])
+                govern.record_error('revert', ctx['seat'], ctx['project'], context=cmd[:300], session=ctx['session'])
                 break
 
 
@@ -669,7 +875,8 @@ def on_turn_stop(e, s, ctx):
     reply = e.get('reply', '')
     if reply and pats.get('retraction') and re.search(pats['retraction'], reply, re.I) and \
             session.once(s, f"retract:{s.get('turn_start')}"):
-        govern.record_error('retraction', ctx['seat'], ctx['project'], said=s.get('prompt', '')[:200], context=reply[:400])
+        govern.record_error('retraction', ctx['seat'], ctx['project'], said=s.get('prompt', '')[:200], context=reply[:400],
+                            session=ctx['session'])
     blocks, reminders, trials = rules.run(e, ctx)
     out = []
     for rule, msg in blocks:
@@ -715,17 +922,25 @@ def on_pre_invocation(e, s, ctx):
         e['event'] = 'user_turn'
         return on_user_turn(e, s, ctx)
     e['event'] = 'step'
-    extra = []
+    delivery = session.Delivery(session_budget())
     if s.get('base_at') and s.get('compacted_at', 0) > s['base_at']:  # compacted in the middle of a turn
-        extra = [give_base(e, s, ctx, full=False), t('session.after-compact', seat=who(ctx))]
+        give_base(e, s, ctx, full=False, delivery=delivery)
+        delivery.add(t('session.after-compact', seat=who(ctx)))
         if config.language() == 'zh':
-            extra.append(t('reply.reminder'))
-    return {'inject': extra + session.take(s)}
+            delivery.add(t('reply.reminder'))
+    deliver_pending(s, delivery)
+    return {'inject': delivery.parts}
+
+
+def on_step(e, s, ctx):
+    delivery = session.Delivery(session_budget())
+    deliver_pending(s, delivery)
+    return {'inject': delivery.parts}
 
 
 HANDLERS = {'session_start': on_session_start, 'user_turn': on_user_turn, 'before_tool': on_before_tool,
             'after_tool': on_after_tool, 'turn_stop': on_turn_stop, 'pre_invocation': on_pre_invocation,
-            'step': lambda e, s, ctx: {'inject': session.take(s)}}
+            'step': on_step}
 
 
 def run_ephemeral(e, s, ctx):
@@ -745,34 +960,61 @@ def handle(harness, data):
     e = ad.parse(data)
     if not e.get('event'):
         return ad.render(e, {})
+    try:
+        return run_event(harness, ad, e, started)
+    except seats.RegistryError as exc:
+        text = str(exc)
+        if e['event'] == 'before_tool':
+            return ad.render(e, {'block': [('AK-seat-registry', text)]})
+        if e['event'] in ('user_turn', 'session_start', 'pre_invocation', 'step'):
+            if e['event'] == 'pre_invocation':
+                e['event'] = 'user_turn'
+            return ad.render(e, {'inject': [text]})
+        return '', text + '\n', 0
+
+
+def run_event(harness, ad, e, started):
     sid = e.get('session', '')
     store.ensure_repo()
-    with store.locked(f'session:{sid}'):
+    with session.lock(sid):
         s = session.load(sid)
+        new = not s.get('sid') and e['event'] == 'session_start' and e.get('reason') not in ('resume', 'compact')
         s['sid'], s['harness'] = sid, harness
         s.setdefault('cwd', e.get('cwd', ''))
         if e.get('transcript'):
             s['transcript'] = e['transcript']  # where governance reads what this window said
         adapters.normalize(e)
         ctx = context(e, s)
-        if paused(ctx['project'], sid):
+        if not ctx['ephemeral']:
+            epoch = ctx['domain_epoch']
+            if s.get('j') and (s['j'].get('domain', ''), s['j'].get('domain_epoch', '')) != (ctx['domain'], epoch):
+                jot(journal.close, s, 'interrupted')
+            session.update_domain(s, ctx['domain'], epoch, new=new)
+        pause = paused(ctx['project'], sid)
+        if pause:
+            r = {}
             if e['event'] in ('user_turn', 'pre_invocation') and e.get('prompt') != s.get('prompt'):
                 jot(journal.close, s, 'interrupted')  # paused: no journal until agent-kit is on again
                 session.new_turn(s, e.get('prompt', ''))  # `agent-kit on --quote` must still find the user's words
             if e['event'] == 'before_tool':  # what would have been blocked is still recorded
+                boundaries = {'AK-internal-files', 'AK-governance-files', 'AK-seat-scope', 'AK-strict-readonly'}
+                enforced = []
                 for rule, msg in rules.run(e, ctx)[0]:
-                    rules.log_block(e, ctx, rule, 'paused', msg)
-            r = {}
+                    if pause == 'session' and rule in boundaries:
+                        enforced.append((rule, msg))
+                    rules.log_block(e, ctx, rule, 'block' if (rule, msg) in enforced else 'paused', msg)
+                r = {'block': enforced}
         elif ctx['ephemeral']:
             r = run_ephemeral(e, s, ctx)
         else:
             r = HANDLERS[e['event']](e, s, ctx)
+        rendered = ad.render(e, r)
         session.save(sid, s)
         if ctx['commit']:
             msgs = list(dict.fromkeys(m for _, m in ctx['commit']))
             store.commit('; '.join(msgs)[:200], who(ctx), [p for p, _ in ctx['commit']])
     heartbeat(harness, e['event'], (time.time() - started) * 1000)
-    return ad.render(e, r)
+    return rendered
 
 
 def main(harness):

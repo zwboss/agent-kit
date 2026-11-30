@@ -13,6 +13,7 @@
   "session_total": 10000,
   "global_norms": 5000,
   "project_norms": 1500,
+  "domain_norms": 1000,
   "memory_notes": 30,
   "memory_description": 80,
   "memory_note": 3000,

@@ -11,14 +11,40 @@ import os
 import re
 from pathlib import Path
 
-from . import store
+from . import seats, store
 
 
-def sessions_of(seat, n=3):
+def scoped_session(s, domain, reg):
+    # A harness's raw transcript can contain the whole conversation, including older turns.
+    # A mixed or legacy session is never exposed through a domain lead's transcript view.
+    seat, sid = s.get('seat', ''), s.get('sid', '')
+    return bool(domain and s.get('transcript_domain') == domain and not s.get('transcript_mixed') and
+                seats.domain(seat, sid, reg) == domain and
+                s.get('transcript_epoch', '') == reg['seats'].get(seat, {}).get('domain_epoch', ''))
+
+
+def readable_session(s, actor, reg):
+    seat, recorded = s.get('seat', ''), s.get('transcript_domain', '')
+    if not seats.authorize(*actor, 'history', (seat, recorded, s.get('transcript_epoch', '')), reg=reg):
+        return False
+    lead = seats.lead_domain(*actor, reg=reg)
+    if lead:
+        return scoped_session(s, lead, reg)
+    # An ordinary session in a directory lead's seat cannot open the lead's mixed transcript.
+    if (actor[0] == seat and seat.startswith('dir:') and reg['seats'].get(seat, {}).get('leads_domain')
+            and actor[1] != s.get('sid')):
+        return not s.get('transcript_mixed') and not seats.lead_domain(seat, s.get('sid', ''), reg)
+    return True
+
+
+def sessions_of(seat, n=3, *, actor=None):
     """The seat's most recently active sessions, newest first."""
     d = store.state('sessions')
     rows = [store.read_json(f, {}) for f in d.glob('*.json')] if d.exists() else []
     rows = [s for s in rows if s.get('seat') == seat and s.get('sid')]
+    if actor is not None:
+        reg = seats.registry()
+        rows = [s for s in rows if readable_session(s, actor, reg)]
     return sorted(rows, key=lambda s: -s.get('touched', 0))[:n]
 
 
@@ -31,6 +57,17 @@ def path_of(s):
         found = sorted((home / 'sessions').glob(f"*/*/*/rollout-*{s['sid']}.jsonl"))
         return str(found[-1]) if found else ''
     return ''
+
+
+def known_paths():
+    paths = {}
+    for f in store.state('sessions').glob('*.json'):
+        s = store.read_json(f, {})
+        if s.get('sid'):
+            path = path_of(s)
+            if path:
+                paths.setdefault(str(Path(path).resolve()), []).append(s)
+    return paths
 
 
 def text_of(content):
@@ -69,10 +106,9 @@ def messages(path):
     return out
 
 
-def render(seat, tail=40, paths_only=False):
-    from . import seats
+def render(seat, tail=40, paths_only=False, *, actor=None):
     rows = []
-    for s in sessions_of(seat):
+    for s in sessions_of(seat, actor=actor):
         p = path_of(s)
         rows.append(f"## {seats.label(seat)} · {s.get('harness', '?')} · {s.get('sid')} · {p or '-'}")
         if paths_only or not p:

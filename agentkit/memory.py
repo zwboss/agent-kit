@@ -25,6 +25,7 @@ MEMORY.md is generated: entries without a trigger. Entries with a trigger appear
 memory's index is also rendered into each harness's native instructions file, next to the norms.
 """
 import hashlib
+import os
 import re
 from pathlib import Path
 
@@ -51,6 +52,31 @@ def global_dir():
     return store.path('global', 'memory')
 
 
+def domain_home(domain_id):
+    from .seats import DOMAIN_ID
+    if not DOMAIN_ID.fullmatch(domain_id):
+        raise ValueError(f'invalid domain: {domain_id}')
+    return store.path('domains', domain_id)
+
+
+def domain_dir(domain_id):
+    return domain_home(domain_id) / 'memory'
+
+
+def domain_norms_file(domain_id):
+    return domain_home(domain_id) / 'norms.md'
+
+
+def domain_of(path):
+    """The canonical domain store containing this path, even if it has yet to be created."""
+    from .seats import DOMAIN_ID
+    try:
+        parts = Path(path).expanduser().resolve().relative_to(store.home().resolve() / 'domains').parts
+    except (OSError, ValueError):
+        return ''
+    return parts[0] if parts and DOMAIN_ID.fullmatch(parts[0]) else ''
+
+
 def seat_key(seat):
     kind, _, key = seat.partition(':')
     if kind == 'name':
@@ -64,12 +90,13 @@ def seat_home(seat):
     d = store.path('seats', seat_key(seat))
     meta = d / 'seat.json'
     if not meta.exists():
-        store.write_json(meta, {'seat': seat})
+        store.write_json(meta, {'seat': seat}, within=d)
     return d
 
 
 def seat_dir(seat):
     d = seat_home(seat) / 'memory'
+    store.managed_path(d, d)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -78,8 +105,8 @@ def seat_of_home(d):
     return store.read_json(Path(d) / 'seat.json', {}).get('seat', '')
 
 
-def stores(seat=None):
-    return [global_dir()] + ([seat_dir(seat)] if seat else [])
+def stores(seat=None, domain=''):
+    return [global_dir()] + ([domain_dir(domain)] if domain else []) + ([seat_dir(seat)] if seat else [])
 
 
 def all_stores():
@@ -102,6 +129,8 @@ def owner(path):
         return 'global'
     if len(parts) >= 2 and parts[0] == 'seats':
         return seat_of_home(store.home() / 'seats' / parts[1]) or f'seat-dir:{parts[1]}'
+    if len(parts) >= 2 and parts[0] == 'domains':
+        return domain_of(rp)
     return ''
 
 
@@ -139,15 +168,22 @@ def parse_raw(p):
 
 def notes(d):
     d = Path(d)
-    return sorted(p for p in d.glob('*.md') if p.name != 'MEMORY.md') if d.exists() else []
+    lexical = Path(os.path.abspath(d))
+    domain_root = store.path('domains').absolute()
+    in_domain = lexical.is_relative_to(domain_root)
+    if in_domain:
+        expected = store.home().resolve() / 'domains' / lexical.relative_to(domain_root)
+        if d.resolve() != expected or not domain_of(d):
+            return []
+    return sorted(p for p in d.glob('*.md') if p.name != 'MEMORY.md' and
+                  (not in_domain or not p.is_symlink()))
 
 
 def triggered(fm):
     return bool(fm and (fm.get('when') or fm.get('action')))
 
 
-def index(d):
-    d = Path(d)
+def index_content(d):
     rows, later = [], 0
     for p in notes(d):
         fm, _ = parse(p)
@@ -159,10 +195,16 @@ def index(d):
         rows.append(f"- [{fm['name']}]({p.name}) — {fm.get('description', '')}")
     if later:
         rows.append(t('memory.triggered-count', n=later))
-    text = '\n'.join(rows) + ('\n' if rows else '')
-    target = d / 'MEMORY.md'
-    if d.exists() and (not target.exists() or target.read_text() != text):
-        store.write_text(target, text)
+    return '\n'.join(rows) + ('\n' if rows else '')
+
+
+def index(d):
+    d = Path(d)
+    target = store.managed_path(d / 'MEMORY.md', d)
+    text = index_content(d)
+    if d.exists() and (
+            not target.exists() or target.read_text() != text):
+        store.write_text(target, text, within=d)
         return True
     return False
 
@@ -173,6 +215,7 @@ def lint(d):
     errors, warnings = [], []
     d = Path(d)
     glob = is_global(d)
+    rules_allowed = glob or bool(domain_memory(d))
     max_notes, max_desc, max_note = config.budget('memory_notes'), config.budget('memory_description'), config.budget('memory_note')
     ns = notes(d)
     plain = [p for p in ns if not triggered(parse(p)[0])]
@@ -205,7 +248,7 @@ def lint(d):
         if redact.SECRET.search(p.read_text(errors='replace')):
             errors.append(t('memory.secret', f=p.name))
         if triggered(fm) or typ == 'rule':
-            if not glob:
+            if not rules_allowed:
                 errors.append(t('memory.trigger-not-global', f=p.name))
             else:
                 errors += rule_problems(p, fm)
@@ -230,12 +273,15 @@ def lint(d):
 
 
 def rule_problems(p, fm):
-    """A global entry with a trigger is a rule: valid trigger, three registry fields, and examples."""
+    """A declarative rule needs a trigger, registry fields, and examples."""
     out = []
     when = fm.get('when') or {}
     if not isinstance(when, dict) or not (when.get('pattern') or when.get('match') or when.get('conditions')
                                          or when.get('paths') or fm.get('check')):
         out.append(t('memory.rule-no-when', f=p.name))
+    if isinstance(when, dict) and when.get('paths') and (
+            not isinstance(when['paths'], list) or not all(isinstance(p, str) for p in when['paths'])):
+        out.append(f'{p.name}: when.paths must be a list of path patterns')
     for k in ('pattern', 'match', 'unless'):
         if isinstance(when, dict) and when.get(k):
             try:
@@ -246,10 +292,13 @@ def rule_problems(p, fm):
     if action not in ACTIONS:
         out.append(t('memory.rule-action', f=p.name, action=action))
     fields = fm.get('fields') or {}
+    if not isinstance(fields, dict):
+        fields = {}
     miss = [k for k in ('reversible', 'evidence', 'detect') if not str(fields.get(k, '')).strip()]
     if miss and action in ('block', 'remind'):
         out.append(t('memory.rule-fields', f=p.name, missing=', '.join(miss)))
-    if action in ('block', 'remind') and not (fm.get('examples') or {}).get('block'):
+    examples = fm.get('examples') or {}
+    if action in ('block', 'remind') and (not isinstance(examples, dict) or not examples.get('block')):
         out.append(t('memory.rule-examples', f=p.name))
     return out
 
@@ -272,9 +321,10 @@ def after_write(path):
     p = Path(path)
     if p.exists():
         notes_ += similar(p)
-        if not mine and is_global(d) and triggered(parse(p)[0]):
+        if not mine and (is_global(d) or rule_domain(p)) and triggered(parse(p)[0]):
             from . import rules
-            fails = rules.self_test(only={p.stem})
+            domain = rule_domain(p)
+            fails = rules.self_test(only={rule_key(p.stem, domain)}, domains=(domain,) if domain else ())
             problems += [t('memory.rule-example-fails', f=name, expect=e, ex=ex) for _, e, ex in fails]
             mark_health(p, bool(fails))
             mine += fails
@@ -282,15 +332,10 @@ def after_write(path):
 
 
 def mark_health(p, failing):
-    """Remember a global rule that fails its own examples (that version runs as a trial until fixed)."""
+    """Tie a self-test result to the exact rule version and store."""
     from . import rules
-    fm, body = parse(p)
-    digest = rules.content_digest(spec_of(fm, body, p))
-    with store.update_json(store.state('rule-health.json')) as h:
-        if failing:
-            h[p.stem] = digest
-        else:
-            h.pop(p.stem, None)
+    spec = read_rule(p)
+    rules.record_health({spec['id']: (rules.content_digest(spec), failing)})
 
 
 def words_of(text):
@@ -335,20 +380,45 @@ def superseded(p):
 
 # ------------------------------------------------------------------ use
 
-def index_text(seat, budget_chars, with_global=True):
+def index_text(seat, budget_chars, with_global=True, domain=''):
     parts = []
-    for label, d in (('global', global_dir() if with_global else None), ('seat', seat_dir(seat) if seat else None)):
+    for label, d in (('global', global_dir() if with_global else None), ('domain', domain_dir(domain) if domain else None),
+                     ('seat', seat_dir(seat) if seat else None)):
         if d is None:
             continue
         idx = d / 'MEMORY.md'
-        if stale(d):
-            index(d)
-        if idx.exists() and idx.read_text().strip():
-            parts.append(t(f'memory.index-{label}', dir=d) + '\n' + idx.read_text().strip())
-    text = '\n'.join(parts)
-    if budget_chars and len(text) > budget_chars:
-        text = text[:budget_chars].rsplit('\n', 1)[0] + '\n' + t('memory.index-cut')
-    return text
+        if label == 'domain':
+            body = index_content(d).strip()
+        else:
+            if stale(d):
+                index(d)
+            body = idx.read_text().strip() if idx.exists() else ''
+        if body:
+            parts.append((t(f'memory.index-{label}', dir=d), body.splitlines()))
+    if not parts:
+        return ''
+    # Reserve space for each store before spending any extra on long indexes.
+    remaining = max(0, budget_chars - len(parts) + 1)
+    allocations = [0] * len(parts)
+    sizes = [len('\n'.join([header, *body])) for header, body in parts]
+    for n, i in enumerate(sorted(range(len(parts)), key=sizes.__getitem__)):
+        allocations[i] = min(sizes[i], remaining // (len(parts) - n))
+        remaining -= allocations[i]
+    out = []
+    for (header, lines), cap in zip(parts, allocations):
+        if len(header) > cap:
+            continue
+        picked, used = [header], len(header)
+        for line in lines:
+            if used + 1 + len(line) > cap:
+                marker = t('memory.index-cut')
+                if used + 1 + len(marker) <= cap:
+                    picked.append(marker)
+                break
+            picked.append(line)
+            used += len(line) + 1
+        out.append('\n'.join(picked))
+    return '\n'.join(out)
 
 
 def stale(d):
@@ -395,12 +465,14 @@ def mentions(d):
     return out
 
 
-def recall(tool_event, seat):
+def recall(tool_event, seat, domain=''):
     """Plain entries that mention a path or command the tool call touches: [(store, file, name, description)]."""
+    if not config.feature('memory'):
+        return []
     tl = tool_event or {}
     hay = [str(Path(p).expanduser()) for p in tl.get('paths', [])] + [tl.get('command', '')]
     hits = []
-    for d in stores(seat):
+    for d in stores(seat, domain):
         for f, info in mentions(d).items():
             for m in info['mentions']:
                 mm = str(Path(m).expanduser()) if m.startswith('~') else m
@@ -436,19 +508,52 @@ def verify_commands(d):
 
 
 def global_rules():
-    """Global entries with a trigger, as rule specs for the engine."""
+    return rule_specs(global_dir())
+
+
+def rule_domain(p):
+    """Only files in a domain's own memory directory can define its declarative rules."""
+    return domain_memory(Path(p).expanduser().resolve().parent)
+
+
+def domain_memory(directory):
+    domain = domain_of(directory)
+    expected = store.home().resolve() / 'domains' / domain / 'memory'
+    return domain if domain and Path(directory).expanduser().resolve() == expected else ''
+
+
+def rule_key(name, domain=''):
+    return f'{domain}:{name}' if domain else name
+
+
+def read_rule(p):
+    p = Path(p)
+    text = p.read_text(errors='replace')
+    raw, body = front.parse(text)
+    fm = front.flat(raw) if raw is not None else None
+    if not triggered(fm):
+        return None
+    spec = spec_of(fm, body, p)
+    domain = rule_domain(p)
+    if domain:
+        if spec['id'] != p.stem:
+            raise ValueError('a domain rule name must match its file name')
+        if redact.SECRET.search(text):
+            raise ValueError('the rule entry looks like it contains a secret')
+        spec.update(id=rule_key(p.stem, domain), domain=domain, text=text, problems=rule_problems(p, fm))
+    return spec
+
+
+def rule_specs(directory, domain=''):
+    """Read each rule independently so a malformed entry does not affect its neighbors."""
     out = []
-    for p in notes(global_dir()):
+    for p in notes(directory):
         try:
-            raw, body = parse_raw(p)
-            if raw is None:
-                continue
-            fm = front.flat(raw)
-            if not triggered(fm):
-                continue
-            out.append(spec_of(fm, body, p))
+            spec = read_rule(p)
+            if spec is not None:
+                out.append(spec)
         except Exception as exc:  # one entry that cannot be read never takes the others down
-            out.append({'id': p.stem, 'broken': str(exc), 'file': str(p)})
+            out.append({'id': rule_key(p.stem, domain), 'domain': domain, 'broken': str(exc), 'file': str(p)})
     return out
 
 
@@ -473,18 +578,27 @@ def safe(name):
 
 def write_note(d, name, description, type_, body, **fields):
     d = Path(d)
-    d.mkdir(parents=True, exist_ok=True)
     data = {'name': name, 'description': description, 'metadata': {'type': type_}}
     data.update({k: v for k, v in fields.items() if v})
-    store.write_text(d / f'{name}.md', '---\n' + front.dump(data) + '\n---\n\n' + body.strip() + '\n')
-    return d / f'{name}.md'
+    p = d / f'{name}.md'
+    store.write_text(p, '---\n' + front.dump(data) + '\n---\n\n' + body.strip() + '\n', within=d)
+    return p
 
 
 def promote(path):
     """Move a seat's entry into global memory. Returns the new path."""
     src = Path(path).expanduser()
     dst = global_dir() / src.name
+    store.managed_path(src, src.parent)
+    if src.suffix != '.md' or src.name == 'MEMORY.md' or not (
+            src.parent.resolve() in {d.resolve() for d in all_stores()} or rule_domain(src)):
+        raise ValueError('promote requires a note from a managed memory store')
+    store.managed_path(dst, global_dir())
+    for directory in (src.parent, global_dir()):
+        store.managed_path(directory / 'MEMORY.md', directory)
     folder, folder_dst = src.with_suffix(''), dst.with_suffix('')
+    store.managed_path(folder, src.parent)
+    store.managed_path(folder_dst, global_dir())
     if dst.exists() or (folder.is_dir() and folder_dst.exists()):
         raise FileExistsError(str(dst))
     dst.parent.mkdir(parents=True, exist_ok=True)

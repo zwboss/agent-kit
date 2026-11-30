@@ -24,13 +24,16 @@ DECLARATIVE_ON = {'shell': ['before_tool'], 'write': ['before_tool'], 'reply': [
 
 class Rule:
     def __init__(self, id, on, check, action='block', message='', scope=None, fields=None, examples=None,
-                 source='builtin', title='', norm=''):
+                 source='builtin', title='', norm='', domain=''):
         self.id, self.on, self.check, self.action = id, set(on), check, action
         self.message, self.scope, self.fields = message, scope or {}, fields or {}
         self.examples, self.source, self.title = examples or [], source, title
         self.norm = norm  # a phrase of the norm this rule enforces (norms list shows each norm's real strength)
+        self.domain = domain
 
     def applies(self, ctx):
+        if self.domain and (ctx.get('ephemeral') or self.domain != ctx.get('domain')):
+            return False
         sc = self.scope
         from . import seats
         seat = ctx.get('seat', '')
@@ -102,12 +105,22 @@ def declarative(spec):
     match = re.compile(spec['match'], re.I | re.S) if spec.get('match') else None
     unless = re.compile(spec['unless'], re.I | re.S) if spec.get('unless') else None
     paths = spec.get('paths') or []
+    if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+        raise ValueError('when.paths must be a list of path patterns')
     conditions = spec.get('conditions') or []
 
     def text_for(e):
         t = e.get('tool') or {}
         if on == 'shell':
-            return t.get('command', '') if t.get('kind') == 'shell' else None
+            if t.get('kind') != 'shell':
+                return None
+            command = t.get('command', '')
+            if paths and not any(shell_path_matches(p, g) for c, here in shell.walk(command, e.get('cwd', ''))
+                                 if not c.remote
+                                 for p in shell.touched_paths(c, here) + shell.mentioned_paths(c, here)
+                                 for g in paths):
+                return None
+            return command
         if on == 'write':
             if t.get('kind') == 'shell':
                 if not paths or not shell_writes_to(t.get('command', ''), paths, e.get('cwd', '')):
@@ -176,6 +189,14 @@ def path_matches(p, pattern):
     return fnmatch.fnmatch(p, pat) or (pattern.startswith('re:') and re.search(pattern[3:], p) is not None)
 
 
+def shell_path_matches(path, pattern):
+    if path_matches(path, pattern):
+        return True
+    if any(path_matches(shell.absolute(p), pattern) for p in shell.glob_paths(path)):
+        return True
+    return not pattern.startswith('re:') and any(c in path for c in '*?[') and path_matches(pattern, path)
+
+
 def fixed_part(pattern):
     """The longest literal piece of a path pattern (`**/raw/**` -> `/raw/`), for finding it in a command."""
     pieces = [x for x in re.split(r'[*?\[\]]+', str(config.expand(pattern))) if x]
@@ -202,10 +223,11 @@ def scripts():
     d = config.user_rules_dir()
     for f in sorted(d.glob('*.py')) if d.exists() else []:
         try:
+            store.managed_path(f, d)
             spec = importlib.util.spec_from_file_location(f'agentkit_user_{f.stem}', f)
             mod = importlib.util.module_from_spec(spec)
             with time_limit(3), contextlib.redirect_stdout(io.StringIO()):
-                spec.loader.exec_module(mod)
+                exec(compile(f.read_bytes(), str(f), 'exec'), mod.__dict__)
         except Exception as exc:  # a broken user script must not take every hook down
             out.append(broken_rule(f'script:{f.name}', f'script:{f.name}', exc))
             continue
@@ -243,6 +265,7 @@ def from_entry(spec, source):
     r = declarative(spec)
     r.source = source
     r.file = spec.get('file', '')
+    r.domain = spec.get('domain', '')
     return r
 
 
@@ -264,41 +287,76 @@ def pack_rules():
 
 def content_digest(spec):
     """What a confirmation is bound to: the trigger, the action, the message and whom the rule applies to."""
+    if spec.get('domain'):
+        return hashlib.sha256((spec['id'] + '\0' + spec['text']).encode()).hexdigest()
     keep = {k: spec.get(k) for k in ('on', 'match', 'unless', 'paths', 'conditions', 'action', 'message', 'seats',
                                      'except_seats', 'tags', 'except_tags', 'permission', 'min_tier')}
     return hashlib.sha1(json.dumps(keep, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
 def global_rule_list():
-    """Rules in global memory, one at a time: a broken entry becomes a reminder, the rest still load. With
-    policy "confirm_new_rules", a rule runs as a trial until the user confirmed this exact version."""
-    from . import govern, memory
+    from . import memory
+    return memory_rules(memory.global_rules(), 'global')
+
+
+def memory_rules(specs, source):
+    """Load each entry and apply its confirmation and health state."""
+    from . import govern
     out = []
     confirm = config.policy().get('confirm_new_rules')
+    overrides = config.policy().get('rule_overrides') or {}
     health = store.read_json(store.state('rule-health.json'), {})
-    for spec in memory.global_rules():
-        if spec.get('broken'):
-            out.append(broken_rule(spec['id'], 'global', spec['broken']))
-            continue
+    for spec in specs:
+        domain = spec.get('domain', '')
+        disabled = domain and (overrides.get(spec['id']) or {}).get('action') == 'off'
         try:
-            r = from_entry(spec, 'global')
+            if spec.get('broken'):
+                raise ValueError(spec['broken'])
+            r = from_entry(spec, source)
         except Exception as exc:
-            out.append(broken_rule(spec.get('id', '?'), 'global', exc))
+            r = broken_rule(spec.get('id', '?'), source, exc)
+            r.domain = domain
+            r.broken = str(exc)
+            if disabled:
+                r.action = 'off'
+            out.append(r)
             continue
-        digest = content_digest(spec)
+        r.digest = digest = content_digest(spec)
+        if disabled:
+            r.action = 'off'
         if confirm and r.action in ('block', 'remind') and not govern.confirmed(r.id, digest):
             r.action, r.unconfirmed = 'trial', True
-        if health.get(r.id) == digest and r.action in ('block', 'remind'):
+        if domain and r.action != 'off':
+            r.failures = [(r.id, 'valid rule', problem) for problem in spec.get('problems', [])]
+            r.failures += example_failures(r, r.examples)
+            if r.failures:
+                r.action, r.failing = 'trial', True
+        if r.action in ('block', 'remind', 'trial') and (health.get(r.id) == digest or getattr(r, 'failures', [])):
             r.action, r.failing = 'trial', True  # fails its own examples: recorded, changes nothing, until fixed
         out.append(r)
     return out
 
 
-def all_rules():
+def active_domains(reg=None):
+    from . import seats
+    reg = seats.registry() if reg is None else reg
+    return [entry['leads_domain'] for entry in reg['seats'].values() if entry.get('leads_domain')]
+
+
+def visible_domains(actor, reg=None):
+    from . import seats
+    reg = seats.registry() if reg is None else reg
+    if seats.authorize_actor(actor, 'hierarchy', reg=reg):
+        return active_domains(reg)
+    domain = seats.domain(*actor, reg=reg)
+    return [domain] if domain else []
+
+
+def all_rules(*, domains=(), executable=True):
     """Built-in rules, the rules in global memory, the enabled packs, and the user's rule scripts."""
     pol = config.policy()
     rules = builtin()
-    for part in (global_rule_list, pack_rules, scripts):
+    for part in (global_rule_list, pack_rules, scripts) if executable else (global_rule_list, pack_rules):
         try:
             rules += part()
         except Exception as exc:
@@ -311,6 +369,9 @@ def all_rules():
         for k in ('seats', 'except_seats', 'tags', 'except_tags', 'permission', 'min_tier'):
             if k in o:
                 r.scope[k] = o[k]
+    from . import memory
+    for domain in domains:
+        rules += memory_rules(memory.rule_specs(memory.domain_dir(domain), domain), f'domain:{domain}')
     return rules
 
 
@@ -350,7 +411,8 @@ def call(r, e, ctx):
 def run(e, ctx, rules=None):
     """Apply the rules for this event. Returns (blocks, reminders, trials) as lists of (rule, message)."""
     blocks, reminders, trials = [], [], []
-    for r in rules if rules is not None else all_rules():
+    domain = ctx.get('domain')
+    for r in rules if rules is not None else all_rules(domains=(domain,) if domain and not ctx.get('ephemeral') else ()):
         try:
             if e.get('event') not in r.on or r.action == 'off' or not r.applies(ctx):
                 continue
@@ -371,32 +433,60 @@ def run(e, ctx, rules=None):
     return blocks, reminders, trials
 
 
-def self_test(rules=None, only=None):
+def self_test(rules=None, only=None, *, domains=None):
     """Run every enabled rule's examples (or only the rules named in `only`). Returns the failures:
     (rule, expected, example)."""
     from . import builtin as b
     dynamic = b.dynamic_examples()
     failures = []
-    for r in rules if rules is not None else all_rules():
+    for r in rules if rules is not None else all_rules(domains=active_domains() if domains is None else domains):
         if r.action == 'off' or (only is not None and r.id not in only):
             continue
-        for ev, expect in dynamic.get(r.id, r.examples):
-            e = dict(ev)
-            e.setdefault('harness', 'claude')
-            e.setdefault('session', 'self-test')
-            e.setdefault('cwd', str(store.home()))
-            ctx = {'seat': e.get('seat', 'name:self-test'), 'tier': e.get('tier', 0), 'tags': e.get('tags', []),
-                   'governance': e.get('governance', True), 'registered': e.get('registered', True),
-                   'project': e.get('project', ''), 'state': e.get('state', {}), 'self_test': True}
-            try:
-                got = call(r, e, ctx)
-            except Exception as exc:
-                got = None
-                failures.append((r.id, expect, f'crashed: {exc}'))
-                continue
-            if bool(got) != (expect == 'block'):
-                failures.append((r.id, expect, json.dumps(ev, ensure_ascii=False)[:200]))
+        if r.domain and getattr(r, 'broken', ''):
+            failures.append((r.id, 'valid rule', r.broken))
+        elif hasattr(r, 'failures'):
+            failures += r.failures
+        else:
+            failures += example_failures(r, dynamic.get(r.id, r.examples))
     return failures
+
+
+def example_failures(rule, examples):
+    failures = []
+    for ev, expect in examples:
+        e = dict(ev)
+        e.setdefault('harness', 'claude')
+        e.setdefault('session', 'self-test')
+        e.setdefault('cwd', str(store.home()))
+        ctx = {'seat': e.get('seat', 'name:self-test'), 'tier': e.get('tier', 0), 'tags': e.get('tags', []),
+               'governance': e.get('governance', True), 'registered': e.get('registered', True),
+               'project': e.get('project', ''), 'state': e.get('state', {}), 'self_test': True,
+               'domain': rule.domain}
+        try:
+            got = call(rule, e, ctx)
+        except Exception as exc:
+            failures.append((rule.id, expect, f'crashed: {exc}'))
+            continue
+        if bool(got) != (expect == 'block'):
+            failures.append((rule.id, expect, json.dumps(ev, ensure_ascii=False)[:200]))
+    return failures
+
+
+def record_health(results):
+    if not results:
+        return
+    with store.update_json(store.state('rule-health.json')) as health:
+        for rule_id, (digest, failing) in results.items():
+            if failing:
+                health[rule_id] = digest
+            else:
+                health.pop(rule_id, None)
+
+
+def record_domain_health(catalog, failures, allowed):
+    failed = {rule_id for rule_id, _, _ in failures}
+    record_health({r.id: (r.digest, r.id in failed) for r in catalog if r.domain and r.action != 'off'
+                   and hasattr(r, 'digest') and allowed(r.domain)})
 
 
 def log_block(e, ctx, rule, action, msg):

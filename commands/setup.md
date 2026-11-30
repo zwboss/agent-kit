@@ -11,17 +11,19 @@ description: Check the installation and guide the user through setup one choice 
    agent-kit skill. If Codex has yet to send a hook heartbeat, ask the user to run `/hooks` in Codex,
    trust the hooks once, and send a message. For another client awaiting a heartbeat, ask the user to
    send a message there. Re-run `agent-kit setup --json` after the user acts.
-3. At Tier 0, offer single-window use first (recommended), then multi-window governance. For single-window
-   use, go to the final check. Explain that the governance window sets norms and rules and registers
-   other windows and their scopes. Work windows do the project work, such as coding, analysis, or writing
-   docs. If the user chooses multi-window governance, ask which window should take that role, then ask
-   what to call it. Suggest “CEO” or “Control” (“总控窗口” in Chinese), and let them use any name or keep
-   the existing one. Have the user confirm the role in that window with wording such as “Make this the
+3. At Tier 0, offer these three choices. Use the user's language.
+
+   - **1 level · Single-window use** (**1 级 · 单窗口**), recommended to start. Each window keeps its memory and to-dos. Go to the final check.
+   - **2 levels · Governance and work windows** (**2 级 · 总控 + 工作窗口**). One governance window sets norms, rules, and scopes. Work windows handle project tasks. Recommend one global memory-review assistant, such as “CEO Assistant” (“CEO 助理”).
+   - **3 levels · Governance, domain leads, and work windows** (**3 级 · 总控 + 业务主管 + 工作窗口，最多三级**). Leads such as “Ranklist Lead” (“榜单主管”) and “Agent Lead” (“Agent 主管”) manage their domain's norms, memory, rules, and work windows. One global assistant handles memory review. Work windows can also report directly to governance.
+
+   For 2 or 3 levels, ask which window should govern and what to call it. Suggest “CEO” or “Control”
+   (“总控窗口”). Have the user confirm the role in that window with wording such as “Make this the
    governance window” or “把这个窗口设为总控窗口”. Quote their exact words (at least six characters) in
    `agent-kit seat governance --name "<chosen name>" --quote "<the user's exact words>"`. Omit
    `--name` if they keep the existing name. If governance is already set up, continue with that window.
-4. Once Tier 1 is enabled, run `agent-kit setup --json` again and check `journal`. If it is empty, offer
-   these options in order. If a memory-review window is already registered, go to the final check.
+4. Once governance is active, run `agent-kit setup --json` again and check `journal`. If it is empty,
+   offer these options in order. Keep one global memory-review window and proceed to the domain step if it already exists.
 
    1. **Set up a memory-review window (recommended).** It reads the daily logs, gives the user a short
       brief, updates stale or conflicting memory, and sends short proposals for changes to norms and
@@ -45,7 +47,14 @@ description: Check the installation and guide the user through setup one choice 
 
    Any window can keep its existing name or get a display name. To change just the display name later,
    use `agent-kit seat admit <window-id> --name "<new display name>"` from the governance window.
-5. Run `agent-kit doctor` and check the data directory, hook heartbeats, and any issues it reports.
+5. If the user chose 3 levels or wants to add a domain, ask which business line and lead to register.
+   From governance, use `agent-kit seat new ranklist-lead --lead --name "榜单主管"` or
+   `agent-kit seat admit <window> --lead --name "<chosen name>"` for an existing window. Offer an optional
+   `--scope <directories>` to limit writes for the lead and its children. For a directory with multiple
+   sessions, select the lead's session with `--session <id>`. Use `agent-kit seat new <work> --parent <lead>`
+   for a new work window, or `agent-kit seat move <work> --parent <lead>` from governance for a registered one.
+   Check the result with `agent-kit seat list --tree`.
+6. Run `agent-kit doctor` and check the data directory, hook heartbeats, and any issues it reports.
    Tell the user what passed and what still needs attention. When the chosen setup checks out, run
    `agent-kit setup --done`. The user can revisit the checklist at any time with `agent-kit setup` or
    mark the guide pending again with `agent-kit setup --reset`.

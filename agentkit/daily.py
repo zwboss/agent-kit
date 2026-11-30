@@ -174,7 +174,13 @@ def run(weekly_day=0):
     if unapproved:
         govern.add('unapproved', t('daily.unapproved') + ''.join(f"\n- {x['title']}: {x['output']}" for x in unapproved),
                    dedupe='unapproved')
-    fails = rules.self_test()
+    catalog = rules.all_rules(domains=rules.active_domains())
+    fails = rules.self_test(catalog)
+    rules.record_domain_health(catalog, fails, lambda domain: True)
+    if config.policy().get('confirm_new_rules'):
+        for rule in catalog:
+            if rule.domain and getattr(rule, 'unconfirmed', False):
+                govern.confirm_needed(rule.file)
     last = store.read_json(store.state('daily.json'), {})
     result = {'checked': store.now(), 'read_from_unix': LOOKBACK.get('until'), 'run': time.time(), 'todo': rows, 'selftest': fails, 'review': r, 'digest_unix': last.get('digest_unix', 0)}
     store.write_json(store.state('daily.json'), result)  # saved first: nothing below can lose today's results

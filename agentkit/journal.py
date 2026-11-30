@@ -21,7 +21,7 @@ import re
 import time
 from pathlib import Path
 
-from . import config, redact, store
+from . import config, redact, session, store
 from .i18n import t
 
 PROMPT, REPLY, CMD, ANSWER = 400, 400, 160, 300
@@ -49,6 +49,7 @@ def iso(ts):
 
 def start(s, ctx, prompt, flags=(), auto=False):
     s['j'] = dict(start=time.time(), seat=ctx.get('seat', ''), project=ctx.get('project', ''),
+                  domain=ctx.get('domain', ''), domain_epoch=ctx.get('domain_epoch', ''),
                   prompt=redact.clean(prompt, PROMPT), flags=list(flags), auto=auto, writes=[], nwrites=0, cmds=[],
                   ncmds=0, tests={}, commits=0, pushed=False, ci='', blocks={}, stop_blocks=[], answers=[], memory=[], compact=False)
 
@@ -178,19 +179,20 @@ def close(s, status, reply=''):
     busy = j['nwrites'] or j['ncmds'] or j['blocks'] or j['memory']
     if j['auto'] and not busy and not reply:
         return None
-    rec = dict(v=1, id=f"{(s.get('sid') or '-')[:12]}-{int(j['start'])}", start=iso(j['start']), end=store.now(),
+    rec = dict(v=1, id=f"{(s.get('sid') or '-')[:12]}-{int(j['start'] * 1000000)}", start=iso(j['start']), end=store.now(),
                w=time.time(), status=status, harness=s.get('harness', ''), session=s.get('sid', ''),
                transcript=s.get('transcript', ''), reply=redact.clean(reply, REPLY),
                todo=own and bool(s.get('touched_todo')), proposed=own and bool(s.get('proposed')),
-               errors=errors_since(j['seat'], iso(j['start'])))
+               errors=errors_since(j['seat'], iso(j['start']), j.get('domain', '')))
     rec.update({k: v for k, v in j.items() if k != 'start'})
     append(rec, time.strftime('%Y-%m-%d', time.localtime(j['start'])))
     return rec
 
 
-def errors_since(seat, since):
+def errors_since(seat, since, domain=''):
     items = store.read_json(store.path('governance', 'errors.json'), {}).get('items', [])
-    return [x['id'] for x in items if x.get('seat') == seat and x.get('at', '') >= since][:10]
+    return [x['id'] for x in items if x.get('seat') == seat and x.get('domain', '') == domain
+            and x.get('at', '') >= since][:10]
 
 
 def append(rec, day):
@@ -228,7 +230,8 @@ def running():
         if j and j.get('seat'):
             rec = dict(j, start=iso(j['start']), end='', w=time.time(), status='open', harness=s.get('harness', ''),
                        session=s.get('sid', ''), transcript=s.get('transcript', ''), reply='', errors=[],
-                       id=f"{(s.get('sid') or '-')[:12]}-{int(j['start'])}", day=time.strftime('%Y-%m-%d', time.localtime(j['start'])))
+                       id=f"{(s.get('sid') or '-')[:12]}-{int(j['start'] * 1000000)}",
+                       day=time.strftime('%Y-%m-%d', time.localtime(j['start'])))
             if not j['auto'] or j['nwrites'] or j['ncmds']:
                 out.append(rec)
     return out
@@ -239,29 +242,46 @@ def days_back(n, until=None):
     return [time.strftime('%Y-%m-%d', time.localtime(base - i * 86400)) for i in range(n)]
 
 
-def turns(day, seat=None, live=True):
+def _visible(rows, seat, actor):
+    from . import seats, transcripts
+    reg = seats.registry() if actor is not None else None
+    scoped = actor is not None and (seats.lead_domain(*actor, reg=reg) or actor[0].startswith('dir:') and
+                                    reg['seats'].get(actor[0], {}).get('leads_domain'))
+    out = []
+    for row in rows:
+        if seat and seat != row.get('seat') or not seats.authorize_actor(
+                actor, 'history', (row.get('seat', ''), row.get('domain', ''), row.get('domain_epoch', '')), reg=reg):
+            continue
+        if scoped and row.get('transcript') and not transcripts.readable_session(
+                session.load(row.get('session', '')), actor, reg):
+            row = dict(row, transcript='')
+        out.append(row)
+    return out
+
+
+def turns(day, seat=None, live=True, *, actor=None):
     rows = records(day)
     if live:
         seen = {r['id'] for r in rows}
         rows += [r for r in running() if r['day'] == day and r['id'] not in seen]
-    rows = [r for r in rows if not seat or r.get('seat') == seat]
-    return sorted(rows, key=lambda r: r['start'])
+    return sorted(_visible(rows, seat, actor), key=lambda r: r['start'])
 
 
-def since(ts, seat=None):
+def since(ts, seat=None, *, actor=None):
     """Turns written since `ts` (unix), across the days they started on: a turn that ran over the last
     run is read now, not lost between two."""
     rows = []
     n = max(2, int((time.time() - ts) / 86400) + 2)
     for day in days_back(min(n, 31)):
-        rows += [r for r in records(day) if r.get('w', 0) >= ts and (not seat or r.get('seat') == seat)]
-    return sorted(rows, key=lambda r: r['start'])
+        rows += [r for r in records(day) if r.get('w', 0) >= ts]
+    return sorted(_visible(rows, seat, actor), key=lambda r: r['start'])
 
 
-def recent(seat, n=5):
+def recent(seat, n=5, membership=None):
     rows = []
     for day in days_back(4):
-        rows = records(day) + rows
+        rows = [r for r in records(day) if r.get('seat') == seat and
+                (membership is None or (r.get('domain', ''), r.get('domain_epoch', '')) == membership)] + rows
         if len([r for r in rows if r.get('seat') == seat]) >= n:
             break
     return [r for r in rows if r.get('seat') == seat and not r.get('auto')][-n:]
@@ -346,9 +366,9 @@ def attention(rows):
     return out
 
 
-def render(day, seat=None, detail=False):
+def render(day, seat=None, detail=False, *, actor=None):
     from . import seats
-    rows = turns(day, seat)
+    rows = turns(day, seat, actor=actor)
     if not rows:
         return t('journal.none', day=day)
     by_seat = {}
@@ -396,12 +416,12 @@ def render(day, seat=None, detail=False):
     return '\n'.join(lines) + '\n'
 
 
-def lookback(ts, per_seat=12):
+def lookback(ts, per_seat=12, *, seat=None, actor=None):
     """The look-back of the daily review: each window's turns since `ts`, corrections, standing instructions
     and approvals first, what came of them beside, where the conversation is."""
     from . import seats
     by_seat = {}
-    for r in since(ts):
+    for r in since(ts, seat, actor=actor):
         if r.get('prompt'):
             by_seat.setdefault(r['seat'], []).append(r)
     rows = []
@@ -417,8 +437,8 @@ def lookback(ts, per_seat=12):
     return rows
 
 
-def recap(seat, n=5):
-    rows = recent(seat, n)
+def recap(seat, n=5, membership=None):
+    rows = recent(seat, n, membership)
     if not rows:
         return ''
     return t('journal.recap') + ''.join(f"\n- {r['start'][5:16].replace('T', ' ')} {head(r['prompt'], 80)}"
@@ -467,4 +487,4 @@ def prune():
 def reporter():
     """The seat that reads the journal for the user (tag `journal`), if one is registered."""
     from . import seats
-    return next((s_ for s_, v in seats.registry()['seats'].items() if 'journal' in (v.get('tags') or [])), '')
+    return seats.reviewer()

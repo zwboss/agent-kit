@@ -17,7 +17,11 @@ def _file(sid):
     return store.state('sessions', f'{key}.json')
 
 
-def load(sid):
+def lock(sid):
+    return store.locked(f'session:{sid}')
+
+
+def _load_state(sid):
     s = store.read_json(_file(sid), {})
     for k, v in TURN_FIELDS.items():
         s.setdefault(k, v if not isinstance(v, (list, dict)) else type(v)())
@@ -26,9 +30,58 @@ def load(sid):
     return s
 
 
+def follow_rename(s, reg):
+    from . import seats
+    old = s.get('seat', '')
+    new = seats.canonical_seat(old, reg)
+    if new == old:
+        return
+    s['seat'] = new
+    if (s.get('j') or {}).get('seat') == old:
+        s['j']['seat'] = new
+    update_domain(s, *seats.membership(new, s.get('sid', ''), reg))
+
+
+def load(sid):
+    from . import seats
+    s = _load_state(sid)
+    if s.get('seat', '').startswith('name:'):
+        follow_rename(s, seats._load(store.path(seats.REGISTRY)))
+    return s
+
+
 def save(sid, s):
+    from . import seats
     s['touched'] = time.time()
-    store.write_json(_file(sid), s)
+    if not s.get('seat', '').startswith('name:'):
+        store.write_json(_file(sid), s)
+        return
+    # Publish the first session file atomically with respect to seat renames. The caller holds the session lock.
+    path = store.path(seats.REGISTRY)
+    with store.locked(path):
+        follow_rename(s, seats._load(path))
+        store.write_json(_file(sid), s)
+
+
+def update_seats(affected, *, renamed=None):
+    """Update existing sessions under the same lock as the hook's load, handle and save."""
+    from . import seats
+    for f in store.state('sessions').glob('*.json'):
+        saved = store.read_json(f, {})
+        sid = saved.get('sid')
+        if not sid or saved.get('seat') not in affected:
+            continue
+        with lock(sid):
+            s = _load_state(sid)
+            if s.get('seat') not in affected:
+                continue
+            if renamed:
+                old = s['seat']
+                s['seat'] = renamed
+                if (s.get('j') or {}).get('seat') == old:
+                    s['j']['seat'] = renamed
+            update_domain(s, *seats.membership(s['seat'], sid))
+            save(sid, s)
 
 
 def new_turn(s, prompt):
@@ -38,7 +91,53 @@ def new_turn(s, prompt):
     s['prompt'] = prompt or ''
     if prompt:  # the user's words of the last half hour, for quotes (`agent-kit off --quote ...`)
         s['prompts'] = [x for x in s.get('prompts', []) if x['t'] > time.time() - 1800][-19:] + \
-            [{'t': time.time(), 'text': prompt[:2000]}]
+            [{'t': s['turn_start'], 'text': prompt, 'full': True}]
+
+
+def update_domain(s, domain, epoch, *, new=False):
+    """Keep transcript provenance and retire context snapshots when the seat changes domain."""
+    old = s.get('domain', '')
+    if 'transcript_domain' not in s:
+        s['transcript_domain'] = domain if new else ''
+        s['transcript_epoch'] = epoch if new else ''
+    if (s['transcript_domain'], s['transcript_epoch']) != (domain, epoch):
+        s['transcript_mixed'] = True
+    if (old, s.get('domain_epoch', '')) != (domain, epoch):
+        if old:
+            from . import memory
+            root = str(memory.domain_home(old))
+            s['seen'] = {key: value for key, value in s['seen'].items() if not key.startswith(f'recall:{root}/')}
+            s['pending'] = [line for line in s['pending'] if root not in line and f'[{old}:' not in line]
+            s.get('view', {}).get('domains', {}).pop(old, None)
+            s.get('norms_seen', {}).pop(old, None)
+            s.get('norms_partial', {}).pop(old, None)
+        s.pop('inbox_told', None)
+        s['domain_index_pending'] = bool(domain)
+    s.update(domain=domain, domain_epoch=epoch)
+
+
+class Delivery:
+    """Add complete parts to a hook response and report which parts were included."""
+
+    def __init__(self, budget):
+        self.remaining = budget
+        self.parts = []
+
+    def add(self, text, on_accept=None):
+        if not text:
+            return False
+        size = len(text) + bool(self.parts)
+        if size > self.remaining:
+            return False
+        self.parts.append(text)
+        self.remaining -= size
+        if on_accept:
+            on_accept()
+        return True
+
+    def extend(self, parts):
+        for part in parts:
+            self.add(part)
 
 
 def remember_answers(s, response):
@@ -62,7 +161,7 @@ def remember_answers(s, response):
         found.append(response)
     text = ' | '.join(x for x in found if x.strip())
     if text:
-        s.setdefault('answers', []).append({'t': time.time(), 'text': text[:2000]})
+        s.setdefault('answers', []).append({'t': time.time(), 'text': text, 'full': True})
         s['answers'] = s['answers'][-20:]
 
 

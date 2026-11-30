@@ -16,11 +16,11 @@ class Home(unittest.TestCase):
     """Each test gets its own HOME and data directory, so nothing touches the real ones."""
 
     def setUp(self):
+        from agentkit.cli import AGENT_ENV
         self.tmp = Path(tempfile.mkdtemp(prefix='agent-kit-test-'))
-        self.old = {k: os.environ.get(k) for k in ('HOME', 'AGENT_KIT_HOME', 'LANG', 'CODEX_HOME', 'AGENT_KIT_SEAT', 'LC_ALL',
-                                                    'AGENT_KIT_EPHEMERAL', 'PATH', 'CLAUDE_CODE_SESSION_ID', 'CLAUDECODE',
-                                                    'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'ANTIGRAVITY_AGENT')}
-        for k in ('CLAUDECODE', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'ANTIGRAVITY_AGENT'):
+        self.old = {k: os.environ.get(k) for k in ('HOME', 'AGENT_KIT_HOME', 'LANG', 'CODEX_HOME', 'AGENT_KIT_SEAT',
+                                                    'LC_ALL', 'PATH', *AGENT_ENV)}
+        for k in AGENT_ENV:
             os.environ.pop(k, None)  # tests do not run inside a harness, whatever runs them
         os.environ['HOME'] = str(self.tmp / 'home')
         os.environ['AGENT_KIT_HOME'] = str(self.tmp / 'home' / '.agent-kit')
@@ -28,8 +28,6 @@ class Home(unittest.TestCase):
         os.environ.pop('LC_ALL', None)
         os.environ.pop('CODEX_HOME', None)
         os.environ.pop('AGENT_KIT_SEAT', None)
-        os.environ.pop('AGENT_KIT_EPHEMERAL', None)
-        os.environ.pop('CLAUDE_CODE_SESSION_ID', None)
         (self.tmp / 'home').mkdir()
         self.project = self.tmp / 'proj'
         self.project.mkdir()

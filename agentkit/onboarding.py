@@ -29,22 +29,42 @@ def initialize(governed):
         set_status('pending', if_missing=True)
 
 
+MAX_DEPTH = 3
+
+
+def domain_summary(reg):
+    from . import seats
+    entries = reg['seats']
+    domains = []
+    for seat, entry in sorted(entries.items()):
+        domain = entry.get('leads_domain')
+        if domain:
+            domains.append({'id': domain, 'lead': seats.label(seat, entries),
+                            'seats': sum(v.get('parent_domain') == domain for v in entries.values())})
+    return domains
+
+
 def progress():
     from . import seats
     configured = config.config().get('harnesses') or []
     harnesses = [name for name in HARNESSES if name in configured]
     beat = store.read_json(store.state('heartbeat.json'))
-    gov = seats.governance()
-    tier = seats.tier()
-    reg = seats.registry()['seats']
+    registry = seats.registry()
+    gov = seats.governance_of(registry)
+    tier = 2 if seats.strict() else int(bool(gov))
+    reg = registry['seats']
+    domains = domain_summary(registry)
+    depth = 3 if any(domain['seats'] for domain in domains) else 2 if gov or domains else 1
     report = {'status': status() or ('done' if gov else None),
               'installed': {'data_dir': str(store.home()), 'present': store.path('.git').exists(),
                             'harnesses': harnesses},
               'hooks': {name: any(v.get('at') if isinstance(v, dict) else v for v in beat.get(name, {}).values())
                         for name in harnesses},
-              'tier': tier, 'governance': seats.label(gov, reg) if gov else None}
+              'tier': tier, 'governance': seats.label(gov, reg) if gov else None,
+              'max_depth': MAX_DEPTH, 'depth': depth, 'domains': domains}
     if tier >= 1:
-        journals = [seat for seat, entry in sorted(reg.items()) if 'journal' in entry.get('tags', [])]
+        reporter = seats.reviewer(registry)
+        journals = [reporter] if reporter else []
         report['journal'] = [seats.label(seat, reg) for seat in journals]
         report['seats'] = sum(seat != gov and seat not in journals for seat in reg)
     return report
@@ -64,11 +84,13 @@ def lines(report):
         out.append(t('setup.heard' if heard else 'setup.no-hook-codex' if name == 'codex' else 'setup.no-hook',
                      name=name))
     out.append(t(f'setup.tier-{tier}'))
+    out.append(t('setup.depth', depth=report['depth'], maximum=report['max_depth']))
     if gov:
         out.append(t('setup.governance', name=gov))
     else:
         if tier == 0:
             out.append(t('setup.single'))
+            out.extend(t(f'setup.level-{depth}') for depth in range(1, MAX_DEPTH + 1))
         out.append(t('setup.choose-governance'))
     if tier >= 1:
         if report['journal']:
@@ -76,6 +98,9 @@ def lines(report):
         else:
             out.extend([t('setup.no-journal'), t('setup.journal-name'), t('setup.journal-defer')])
         out.append(t('setup.seats', n=report['seats']))
+        if gov and not report['domains']:
+            out.append(t('setup.optional-domains'))
+    out.extend(t('setup.domain', **domain) for domain in report['domains'])
     return out
 
 
