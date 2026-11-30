@@ -16,7 +16,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from . import config, store
+from . import config, onboarding, store
 
 REGISTRY = 'seats.json'
 
@@ -324,6 +324,7 @@ def set_governance(seat, by='user', session_id=''):
         r.setdefault('seats', {}).setdefault(seat, {'duty': '', 'tags': [], 'since': store.today(), 'by': by})
         r.setdefault('pending', {}).pop(seat, None)
     store.commit(f'seats: governance is {label(seat)}', by, [store.path(REGISTRY)])
+    onboarding.set_status('done')
 
 
 def on_session_start(seat, session_id, asked=''):

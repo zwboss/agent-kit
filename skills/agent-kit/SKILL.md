@@ -179,6 +179,7 @@ first; each closes by naming what it left behind (`--left memory:<file> | norm:<
 
 `/agent-kit:memory` (show and manage memory), `/agent-kit:learn` (look back over this conversation and
 keep what matters, after the user picks), `/agent-kit:todo`, `/agent-kit:review` (governance),
+`/agent-kit:setup` (guide the user through the checklist from `agent-kit setup`), and
 `/agent-kit-pane` (background pane). In Codex and Antigravity, follow the same steps when the user asks.
 
 ## Setting agent-kit up for a user
@@ -192,7 +193,12 @@ keep what matters, after the user picks), `/agent-kit:todo`, `/agent-kit:review`
    fails, the install undoes itself: report what failed.
 4. Tell the user what was installed; open Claude Code windows use it from their next action; Codex needs one
    trust of the hooks (`/hooks`). Verify commands of imported to-dos wait for one approval by the user.
-5. `agent-kit doctor` shows each harness's hooks and timings, how each rule takes effect, what each recent
-   session was given, and the size budgets.
+5. When the user is ready, run `agent-kit setup --json` to check the installation, hook heartbeats and
+   current tier. Ask one question at a time with the harness's question tool. At Tier 0, offer single-window
+   use or multi-window governance. Use `agent-kit seat governance --quote "<their words>"` in the window they
+   choose for governance, then offer to register an optional window with the `journal` tag for daily review.
+   If they want to stop the guide at any point, run `agent-kit setup --skip`.
+6. Check the selected setup with `agent-kit doctor`, then run `agent-kit setup --done`. The user can view
+   progress anytime with `agent-kit setup` or mark the guide pending again with `agent-kit setup --reset`.
 
 `agent-kit off --quote "<user's words>"` pauses agent-kit for the project; only on the user's request.

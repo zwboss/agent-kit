@@ -29,7 +29,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from . import adopt, config, memory, norms, store
+from . import adopt, config, memory, norms, onboarding, seats, store
 from .i18n import t
 
 LAUNCHD_LABEL = 'dev.agent-kit.daily'
@@ -662,6 +662,9 @@ def apply(harnesses=None, manage=True, daily='09:00', dry=False, shells=True):
         out.append('!! ' + t('adopt.rolled-back'))
     elif adopt.spec().get('acceptance'):
         out.append(t('adopt.accepted', n=len(adopt.spec()['acceptance'])))
+    if not any(line.startswith('!!') for line in out):
+        onboarding.initialize(bool(seats.governance()))
+        out.append(t('init.setup-next'))
     return out
 
 

@@ -444,6 +444,8 @@ def simple_read_only(c, extra=()):
         return False
     if name == 'agent-kit':
         sub = w[1:3]
+        if sub[:1] == ['setup']:
+            return all(a in ('--json', '-h', '--help') for a in w[2:])
         return (sub[:1] in (['status'], ['doctor'], ['rules'], ['help'], ['--help'], ['version'], ['activity'], ['watch'], ['journal'])
                 or sub in (['inbox'], ['inbox', 'list'], ['inbox', 'show'], ['seat'], ['seat', 'list'], ['memory'],
                            ['memory', 'list'], ['memory', 'lint'], ['todo'], ['todo', 'list'], ['todo', 'lint'], ['norms'],

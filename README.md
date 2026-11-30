@@ -59,6 +59,9 @@ Then:
 - `agent-kit doctor` shows each harness's hooks and how long they take, every rule and how it takes effect,
   what each recent session was given, and how much of each size budget is used.
 
+Run `agent-kit setup` to check hook heartbeats and see the commands for single-window use or multi-window governance.
+For a guided walkthrough, use `/agent-kit:setup` in Claude Code. You can skip anytime with `agent-kit setup --skip`.
+
 `init --plan` and `init --dry-run` write nothing; outside a terminal `init` needs `--yes` with explicit answers, and
 it exits non-zero when a step failed. Taking over twice imports nothing twice. `agent-kit uninstall` puts
 `~/.claude/settings.json` back byte for byte when nobody changed it since (otherwise it takes out only what

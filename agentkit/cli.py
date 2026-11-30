@@ -577,6 +577,12 @@ def main(argv=None):
     p.add_argument('--daily')
     p.add_argument('--dry-run', action='store_true')
     p.add_argument('--profile', help='a directory with policy.json, config.json and rules/ to install with')
+    p = sub.add_parser('setup', description=t('setup.description'), help=t('setup.description'))
+    p.add_argument('--json', action='store_true', help=t('setup.json-help'))
+    setup = p.add_mutually_exclusive_group()
+    setup.add_argument('--done', dest='action', action='store_const', const='done', help=t('setup.done-help'))
+    setup.add_argument('--skip', dest='action', action='store_const', const='skipped', help=t('setup.skip-help'))
+    setup.add_argument('--reset', dest='action', action='store_const', const='pending', help=t('setup.reset-help'))
     sub.add_parser('uninstall')
     sub.add_parser('doctor')
     sub.add_parser('status')
@@ -669,11 +675,14 @@ def main(argv=None):
         return 0
     reading = {'doctor': None, 'status': None, 'rules': None, 'norms': ('list', 'check'), 'memory': ('list', 'lint'),
                'todo': ('list', 'lint', 'check'), 'inbox': (None, 'list', 'show'), 'error': (None, 'list'), 'seat': (None, 'list'),
-               'activity': None, 'watch': None, 'journal': None, 'init': None, 'uninstall': None}
+               'activity': None, 'watch': None, 'journal': None, 'init': None, 'setup': None, 'uninstall': None}
     if a.cmd not in reading or (reading[a.cmd] is not None and getattr(a, 'action', None) not in reading[a.cmd]):
         store.ensure_repo()  # only commands that write create the data directory
     if a.cmd == 'init':
         return cmd_init(a)
+    if a.cmd == 'setup':
+        from . import onboarding
+        return onboarding.main(a.action, a.json)
     if a.cmd == 'uninstall':
         from . import install
         print('\n'.join(install.uninstall()))

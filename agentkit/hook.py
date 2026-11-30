@@ -29,7 +29,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import activity, adapters, builtin, config, govern, journal, memory, norms, rules, seats, session, store, todo
+from . import activity, adapters, builtin, config, govern, journal, memory, norms, onboarding, rules, seats, session, store, todo
 from .i18n import t
 
 NO_COMPACT_EVENT = ('antigravity',)
@@ -86,7 +86,7 @@ def keep(ctx, path, message):
 def base_parts(e, s, ctx, full):
     """The base picture, most important first. `full` at session start, short after compaction."""
     parts = []
-    if (ctx['tier'] >= 1 and config.feature('session_context')) or not ctx['registered']:
+    if ctx['tier'] >= 1 and (config.feature('session_context') or not ctx['registered']):
         parts.append(seat_line(ctx, s.get('seat_status', '')) if full else t('seat.short', seat=who(ctx),
                                                                                duty=seats.duty(ctx['seat']) or t('seat.no-duty')))
     if config.feature('norms'):
@@ -94,6 +94,9 @@ def base_parts(e, s, ctx, full):
         if full:
             parts.append(t('session.precedence'))
     if full:
+        if ctx['tier'] == 0 and e.get('reason') != 'compact' and onboarding.status() == 'pending' and \
+                session.once(s, 'onboarding-hint'):
+            parts.append(t('setup.hint'))
         parts.append(MESSAGES)  # taken out of the box in give_base, with the room that is left
     if config.feature('memory'):
         parts.append(memory_line(ctx, e['harness']))
@@ -131,6 +134,8 @@ def give_base(e, s, ctx, full, budget=None):
 
 
 def seat_line(ctx, status):
+    if ctx['tier'] == 0:
+        return ''
     reg = seats.registry()
     me = ctx['seat']
     if status == 'pending' or not ctx['registered']:
@@ -337,11 +342,17 @@ def jot(fn, *args, **kw):
 
 # ------------------------------------------------------------------ events
 
-def on_session_start(e, s, ctx):
-    status = seats.on_session_start(ctx['seat'], e['session'])
+def register_session(e, s, ctx):
+    sid = e.get('session', '')
+    status = seats.on_session_start(ctx['seat'], sid)
     s['seat_status'] = status
-    ctx.update(tier=seats.tier(), registered=seats.registered(ctx['seat'], e['session']))
-    ctx['governance'] = seats.is_governance(ctx['seat'], e['session']) or ctx['tier'] == 0
+    ctx.update(tier=seats.tier(), registered=seats.registered(ctx['seat'], sid))
+    ctx['governance'] = seats.is_governance(ctx['seat'], sid) or ctx['tier'] == 0
+    return status
+
+
+def on_session_start(e, s, ctx):
+    status = register_session(e, s, ctx)
     if status == 'admitted' and ctx['tier'] >= 1:
         govern.add('admit-review', t('seat.admitted-auto', seat=who(ctx)), ctx['seat'], ctx['project'],
                    ref=ctx['seat'], dedupe=f"admit:{ctx['seat']}")
@@ -380,7 +391,7 @@ def needs_base(e, s):
 
 def on_user_turn(e, s, ctx):
     if not s.get('seat_status') and ctx['seat']:  # no session start came: register the window now
-        s['seat_status'] = seats.on_session_start(ctx['seat'], e.get('session', ''))
+        register_session(e, s, ctx)
     jot(journal.close, s, 'interrupted')  # the last turn never reached its end
     session.new_turn(s, e.get('prompt', ''))
     s['turns_since_base'] = s.get('turns_since_base', 0) + 1

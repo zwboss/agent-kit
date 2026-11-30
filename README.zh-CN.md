@@ -34,6 +34,8 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 - **Codex** 会请你信任一次插件的 hook（"Hooks need review" → 信任，或者输入 `/hooks`）。
 - `agent-kit doctor` 列出各家 hook 的情况和耗时、每条规则在各家怎么生效、最近每个会话拿到了什么、各项大小上限用了多少。
 
+运行 `agent-kit setup` 可以查看钩子心跳，以及单窗口使用和多窗口治理的配置命令。在 Claude Code 中用 `/agent-kit:setup` 可以逐步配置，也可以随时用 `agent-kit setup --skip` 跳过。
+
 `init --plan` 和 `init --dry-run` 什么都不写；不在终端里运行时要带 `--yes` 并写明答案，有一步失败就返回非零。重复接管不会重复导入。`agent-kit uninstall` 会把 `~/.claude/settings.json` 逐字节恢复成安装前的样子（安装后别人改过的话，只撤掉 agent-kit 加的部分），把接管过的规范文件恢复成原样（你之后另加的内容保留）。
 
 **机器上已经有自己的一套**（自己的钩子脚本、共用的待办文件、定时自检）也用同一条命令迁过来：把你的 `policy.json`、`config.json` 和 `rules/` 放在一个配置目录里，运行 `agent-kit init --profile 目录`。策略里的 `adopt` 写明要接管什么：

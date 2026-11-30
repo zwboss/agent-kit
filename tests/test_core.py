@@ -433,8 +433,71 @@ class Core(Home):
         self.assertNotIn('open to-dos, see', out)
 
     def test_a_session_that_never_got_its_start_gets_it_at_the_first_message(self):
-        out, _, _ = self.prompt('hello')  # no SessionStart event ever came
+        from unittest.mock import patch
+        from agentkit import hook, session
+        with patch.object(hook, 'base_parts', wraps=hook.base_parts) as base:
+            out, _, _ = self.prompt('hello')  # no SessionStart event ever came
         self.assertIn('one fact per file', out.lower())
+        self.assertNotIn('not yet admitted', out)
+        self.assertEqual(session.load('s1')['seat_status'], 'admitted')
+        ctx = base.call_args.args[2]
+        self.assertEqual(ctx['tier'], 0)
+        self.assertTrue(ctx['registered'])
+        self.assertTrue(ctx['governance'])
+
+    def test_tier_zero_suppresses_a_stale_pending_seat_line(self):
+        from agentkit import hook, session
+        s = session.load('s1')
+        s['seat_status'] = 'pending'
+        e = {'harness': 'claude', 'cwd': str(self.project), 'session': 's1'}
+        ctx = hook.context(e, s)
+        self.assertFalse(ctx['registered'])
+        self.assertNotIn('not yet admitted', hook.seat_line(ctx, s['seat_status']))
+        self.assertNotIn('not yet admitted', hook.give_base(e, s, ctx, full=True))
+
+    def test_onboarding_hint_is_once_per_session_and_never_on_compaction(self):
+        from agentkit import config, onboarding, session
+        hint = 'When the current task is finished'
+        self.assertNotIn(hint, self.start('no-state')[0])
+        onboarding.set_status('pending')
+        self.assertNotIn(hint, self.start('compact', source='compact')[0])
+        self.assertNotIn('onboarding-hint', session.load('compact')['seen'])
+        self.assertNotIn(hint, self.prompt('carry on', 'compact')[0])
+        self.assertEqual(self.start()[0].count(hint), 1)
+        self.assertNotIn(hint, self.prompt('hello')[0])
+        self.assertNotIn(hint, self.start(source='compact')[0])
+        self.assertNotIn(hint, self.start(source='resume')[0])
+        self.assertEqual(self.prompt('hello', 'already-open')[0].count(hint), 1)
+        config.set_config(language='zh')
+        out, _, _ = self.start('zh')
+        self.assertIn('等当前任务结束', out)
+        self.assertIn('agent-kit setup --skip', out)
+
+    def test_onboarding_hint_stops_after_skip_done_or_governance(self):
+        from agentkit import onboarding
+        hint = 'When the current task is finished'
+        for flag in ('--skip', '--done'):
+            with self.subTest(flag=flag):
+                self.assertEqual(self.cli('setup', '--reset')[0], 0)
+                self.assertEqual(self.cli('setup', flag)[0], 0)
+                self.assertNotIn(hint, self.prompt('hello', flag)[0])
+        self.assertEqual(self.cli('setup', '--reset')[0], 0)
+        self.govern_here()
+        self.assertEqual(onboarding.status(), 'done')
+        self.assertNotIn(hint, self.start('governed')[0])
+        self.assertEqual(self.cli('setup', '--reset')[0], 0)
+        self.assertNotIn(hint, self.start('governed-reset')[0])
+
+    def test_strict_unregistered_window_can_check_setup_without_changing_it(self):
+        self.govern_here()
+        self.policy(strict=True)
+        other = self.other()
+        self.start('unregistered', other)
+        for command in ('agent-kit setup', 'agent-kit setup --json'):
+            self.assertEqual(self.bash(command, 'unregistered', other)[2], 0)
+        for command in ('agent-kit setup --done', 'agent-kit setup --skip', 'agent-kit setup --reset',
+                        'agent-kit setup --json --done', 'agent-kit setup --json > progress.json'):
+            self.assertEqual(self.bash(command, 'unregistered', other)[2], 2)
 
     # ------------------------------------------------------------------ to-dos and stop checks
 
