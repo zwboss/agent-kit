@@ -159,8 +159,10 @@ class Core(Home):
         code, out, err = self.cli('seat', 'new', 'lab', '--duty', 'research on prices', '--scope', str(self.other('lab')))
         self.assertEqual(code, 0, out + err)
         self.assertIn('AGENT_KIT_SEAT="lab"', out)
-        from agentkit import seats
+        from agentkit import seats, store
         self.assertEqual(seats.duty('name:lab'), 'research on prices')
+        self.assertEqual(seats.label('name:lab'), 'lab')
+        self.assertNotIn('name', store.read_json(store.path(seats.REGISTRY))['seats']['name:lab'])
         lab = self.tmp / 'lab'
         out, _, _ = self.start('s2', lab, seat_env='lab')
         self.assertIn('research on prices', out)
@@ -181,6 +183,85 @@ class Core(Home):
         self.assertEqual(code, 0, out + err)
         from agentkit import govern
         self.assertTrue(any('writes the docs' in x['text'] for x in govern.open_items()))
+
+    def check_governance_display_name(self, seat, seat_env=None):
+        from agentkit import seats, store
+        self.start(seat_env=seat_env)
+        quote = 'Make this the governance window'
+        self.prompt(quote)
+        code, out, err = self.cli('seat', 'governance', '--name', 'CEO', '--quote', quote,
+                                  env={'CLAUDE_CODE_SESSION_ID': 's1'})
+        self.assertEqual(code, 0, out + err)
+        label = f'CEO ({seat.partition(":")[2]})'
+        self.assertEqual(seats.governance(), seat)
+        self.assertEqual(store.read_json(store.path(seats.REGISTRY))['seats'][seat]['name'], 'CEO')
+        self.assertEqual(seats.label(seat), label)
+        for args, expected in [(('setup',), f'Governance window · {label}'),
+                               (('seat', 'list'), f'{label} [{seat}]'),
+                               (('doctor',), label)]:
+            code, out, err = self.cli(*args)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn(expected, out)
+        code, out, err = self.cli('setup', '--json')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads(out)['governance'], label)
+        self.assertIn(f'seats: governance is {label}', store.git('log', '-1', '--format=%s').stdout)
+
+    def test_directory_governance_seat_has_a_display_name(self):
+        self.check_governance_display_name(self.me())
+
+    def test_named_governance_seat_has_a_display_name(self):
+        self.check_governance_display_name('name:control', seat_env='control')
+
+    def test_journal_display_name_can_change_without_changing_duty_or_scope(self):
+        from agentkit import seats, store
+        self.start()
+        self.govern_here()
+        journal = self.other('review')
+        key = f'dir:{journal.resolve()}'
+        scope = str(journal / 'outputs')
+        duty = '每日看日志整理记忆并提优化建议'
+        code, out, err = self.cli('seat', 'admit', key, '--name', 'CEO 助理', '--duty', duty,
+                                  '--tags', 'journal', '--scope', scope)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(store.read_json(store.path(seats.REGISTRY))['seats'][key]['name'], 'CEO 助理')
+        label = f'CEO 助理 ({journal.resolve()})'
+        self.assertIn(f'seats: admit {label}', store.git('log', '-1', '--format=%s').stdout)
+        for args, expected in [(('setup',), f'Memory-review window (journal) · {label}'),
+                               (('seat', 'list'), f"{label} [{key}] {duty} ['journal']"),
+                               (('doctor',), label)]:
+            code, out, err = self.cli(*args)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn(expected, out)
+        code, out, err = self.cli('setup', '--json')
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertEqual(report['journal'], [label])
+        self.assertEqual(report['governance'], f'proj ({self.project.resolve()})')
+        out, _, _ = self.start('review', journal)
+        self.assertIn(f'{label} (memory-review window,', out)
+
+        code, out, err = self.cli('seat', 'admit', key, '--name', '整理助手')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(seats.label(key), f'整理助手 ({journal.resolve()})')
+        self.assertEqual(seats.tags(key), ['journal'])
+        self.assertEqual(seats.duty(key), duty)
+        self.assertEqual(seats.scope(key), [scope])
+
+    def test_new_window_keeps_the_launch_name_and_display_name_separate(self):
+        from agentkit import seats
+        self.start()
+        self.govern_here()
+        for name in ('memory-review', 'CEO助理', 'CEO 助理: $REVIEW_TITLE "notes"'):
+            with self.subTest(name=name):
+                code, out, err = self.cli('seat', 'new', name, '--name', 'Memory Review', '--tags', 'journal')
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(seats.label(f'name:{name}'), f'Memory Review ({name})')
+                launch = out.splitlines()[0].split('Open the window with: ', 1)[1]
+                assignment = launch.removesuffix(' claude')
+                emitted = subprocess.run(['/bin/sh', '-c', f'{assignment} printenv AGENT_KIT_SEAT'],
+                                         capture_output=True, text=True, check=True)
+                self.assertEqual(emitted.stdout, name + '\n')
 
     def test_ephemeral_sessions_get_only_the_safety_rules(self):
         os.environ['AGENT_KIT_EPHEMERAL'] = '1'

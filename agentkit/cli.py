@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -199,13 +200,14 @@ def cmd_seat(a):
     me = caller_seat()
     if a.action in (None, 'list'):
         reg = seats.registry()
-        print(t('seat.list-head', gov=seats.label(seats.governance()) if seats.governance() else '-', tier=seats.tier()))
+        gov = seats.governance()
+        print(t('seat.list-head', gov=seats.label(gov, reg['seats']) if gov else '-', tier=seats.tier()))
         for s_, v in sorted(reg['seats'].items()):
-            print(f"- {seats.label(s_)} [{s_}] {v.get('duty') or t('seat.no-duty')} {v.get('tags') or ''} "
+            print(f"- {seats.label(s_, reg['seats'])} [{s_}] {v.get('duty') or t('seat.no-duty')} {v.get('tags') or ''} "
                   f"{('scope=' + ','.join(v['scope'])) if v.get('scope') else ''} "
                   f"{('read_scope=' + ','.join(v['read_scope'])) if v.get('read_scope') else ''} ({v.get('by')}, {v.get('since')})")
         for s_, v in sorted(reg.get('pending', {}).items()):
-            print(f"- {seats.label(s_)} [{s_}] {t('seat.pending')}: {v.get('asked') or '-'}")
+            print(f"- {seats.label(s_, reg['seats'])} [{s_}] {t('seat.pending')}: {v.get('asked') or '-'}")
         return 0
     if a.action == 'propose-duty':  # a new window: the duty the user confirmed, for governance to register
         duty = a.seat or a.duty or ''
@@ -228,26 +230,31 @@ def cmd_seat(a):
             if not govern.user_said(a.quote, me, action='governance', session=caller_session() or None):
                 print(t('cli.need-user-quote', action=t('action.governance')))
                 return 1
-        seats.set_governance(seat, session_id=caller_session() if seat == me else '')
+        seats.set_governance(seat, session_id=caller_session() if seat == me else '', name=a.name)
         print(t('seat.governance-set', seat=seats.label(seat)))
         return 0
     if not human() and not governs(me):
         print(t('cli.need-governance'))
         return 1
-    seat = resolve_seat(a.seat or '')
+    ref = a.seat or ''
+    seat = f"name:{ref.removeprefix('name:')}" if a.action == 'new' else resolve_seat(ref)
     scope = [x for x in (a.scope or '').split(',') if x] or None
     reads = [x for x in (a.read_scope or '').split(',') if x] or None
     if a.action == 'admit':
-        if scope is None and seat.startswith('dir:'):
+        if scope is None and seat.startswith('dir:') and (a.name is None or seat not in seats.registry()['seats']):
             scope = [seat[4:]]
-        seats.admit(seat, a.duty or '', [x for x in (a.tags or '').split(',') if x], by='governance', scope_=scope,
-                    read_scope_=reads, session_id=pending_session(seat))
+        tags = None if a.name is not None and a.tags is None else [x for x in (a.tags or '').split(',') if x]
+        seats.admit(seat, a.duty or '', tags, by='governance', scope_=scope, read_scope_=reads,
+                    session_id=pending_session(seat), name=a.name)
         govern_close_admit(seat)
     elif a.action == 'new':  # governance opens a window with its duty set before it starts
         seats.admit(seat, a.duty or '', [x for x in (a.tags or '').split(',') if x], by='governance', scope_=scope,
-                    read_scope_=reads)
+                    read_scope_=reads, name=a.name)
         name = seat.partition(':')[2]
-        print(t('seat.start-command', cmd=f'AGENT_KIT_SEAT={json.dumps(name, ensure_ascii=False)} {a.harness or "claude"}'))
+        quoted_name = shlex.quote(name)
+        if quoted_name == name:
+            quoted_name = f'"{name}"'
+        print(t('seat.start-command', cmd=f'AGENT_KIT_SEAT={quoted_name} {shlex.quote(a.harness or "claude")}'))
     elif a.action == 'approve':  # the user admits a waiting seat directly while governance is away
         if not consent('approve', a.quote, me):
             print(t('cli.need-user-quote', action=t('action.approve')))
@@ -609,6 +616,7 @@ def main(argv=None):
     p.add_argument('action', nargs='?', choices=['list', 'admit', 'approve', 'drop', 'duty', 'governance', 'new', 'propose-duty',
                                                  'rename'])
     p.add_argument('seat', nargs='?')
+    p.add_argument('--name', help=t('seat.name-help'))
     p.add_argument('--duty')
     p.add_argument('--tags')
     p.add_argument('--scope')

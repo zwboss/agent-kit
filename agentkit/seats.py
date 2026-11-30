@@ -1,6 +1,7 @@
 """Seats: who a session is. A seat is a named session (a name given by the user's launcher) or a project
 directory (a git worktree counts as its main repository). A session's seat is fixed the first time it is
-seen. The registry (seats.json) holds each seat's duty, tags and scope; one seat may be the governance seat.
+seen. The registry (seats.json) holds each seat's duty, tags, scope and optional display name. One seat may
+be the governance seat.
 
 Tiers are the user's choice, never inferred from how many directories were opened:
   0 = no governance seat: every session looks after itself (the default);
@@ -118,8 +119,13 @@ def identify(e, s):
     return s['seat']
 
 
-def label(seat):
+def label(seat, entries=None):
     kind, _, key = seat.partition(':')
+    if entries is None:
+        entries = registry()['seats']
+    name = entries.get(seat, {}).get('name')
+    if name:
+        return f'{name} ({key})' if name != key else name
     return key if kind == 'name' else f'{Path(key).name} ({key})'
 
 
@@ -208,13 +214,15 @@ def read_scope(seat):
     return list(registry()['seats'].get(seat, {}).get('read_scope') or [])
 
 
-def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_=None, read_scope_=None):
+def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_=None, read_scope_=None, name=None):
     with store.update_json(store.path(REGISTRY)) as r:
         r.setdefault('seats', {})
         r.setdefault('pending', {})
         entry = r['seats'].setdefault(seat, {})
         entry.update(duty=duty_text or entry.get('duty', ''), tags=list(tags_ if tags_ is not None else entry.get('tags', [])),
                      since=entry.get('since', store.today()), by=by)
+        if name is not None:
+            entry['name'] = name
         if scope_ is not None:
             entry['scope'] = [str(config.expand(x)) for x in scope_ if x]
         if read_scope_ is not None:
@@ -228,11 +236,12 @@ def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_
 
 
 def drop(seat):
+    display = label(seat)
     with store.update_json(store.path(REGISTRY)) as r:
         r.setdefault('seats', {}).pop(seat, None)
         if r.get('governance') == seat:
             r['governance'] = ''
-    store.commit(f'seats: drop {label(seat)}', 'governance', [store.path(REGISTRY)])
+    store.commit(f'seats: drop {display}', 'governance', [store.path(REGISTRY)])
 
 
 def rename(old, new):
@@ -306,7 +315,7 @@ def rename(old, new):
                     row['seat'] = new
                 lines.append(_json.dumps(row, ensure_ascii=False))
             store.write_text(f, '\n'.join(lines) + ('\n' if lines else ''))
-    store.commit(f'seats: {label(old)} is now {label(new)}', 'governance', [store.path(REGISTRY), store.path('seats'),
+    store.commit(f'seats: {label(old, reg["seats"])} is now {label(new)}', 'governance', [store.path(REGISTRY), store.path('seats'),
                                                                           store.path('governance'), pol])
     src_reg = config.policy().get('seat_registry_import') or ''
     left = []
@@ -315,13 +324,15 @@ def rename(old, new):
     return left
 
 
-def set_governance(seat, by='user', session_id=''):
-    """The user names the governance seat (tier 1 from now on). For a project directory, the session that
+def set_governance(seat, by='user', session_id='', name=None):
+    """The user selects the governance seat (tier 1 from now on). For a project directory, the session that
     asked is recorded: another window opened in the same project is a work window."""
     with store.update_json(store.path(REGISTRY)) as r:
         r['governance'] = seat
         r['governance_sessions'] = [session_id] if seat.startswith('dir:') and session_id else []
-        r.setdefault('seats', {}).setdefault(seat, {'duty': '', 'tags': [], 'since': store.today(), 'by': by})
+        entry = r.setdefault('seats', {}).setdefault(seat, {'duty': '', 'tags': [], 'since': store.today(), 'by': by})
+        if name is not None:
+            entry['name'] = name
         r.setdefault('pending', {}).pop(seat, None)
     store.commit(f'seats: governance is {label(seat)}', by, [store.path(REGISTRY)])
     onboarding.set_status('done')

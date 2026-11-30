@@ -95,14 +95,29 @@ class Install(Home):
         self.assertIn('Tier 0 · 单窗口使用', out)
         hook.heartbeat('codex', 'user_turn', 4)
         seats.set_governance('name:boss')
+        config.set_config(language='en')
         code, out, err = self.cli('setup')
         self.assertEqual(code, 0, err)
+        self.assertIn('→ Recommended: register a memory-review window (tag `journal`)', out)
+        self.assertIn('skip this step and let the governance window handle the daily review', out)
+        config.set_config(language='zh')
+        code, out, err = self.cli('setup')
+        self.assertEqual(code, 0, err)
+        self.assertIn('✓ 已收到 claude 的钩子心跳', out)
         self.assertIn('Tier 1 · 多窗口治理', out)
+        self.assertIn('✓ 总控窗口 · boss', out)
         self.assertIn('✓ 已收到 codex 的钩子心跳', out)
-        self.assertIn('→ 可以登记', out)
+        self.assertIn('→ 建议登记一个记忆巡检窗口（带 `journal` 标签）', out)
+        self.assertIn('→ 也可以暂缓，由总控窗口负责每日巡检。', out)
         self.assertNotIn('/hooks', out)
         seats.admit('name:daily', tags_=['journal'])
         seats.admit('name:builder')
+        config.set_config(language='en')
+        code, out, err = self.cli('setup')
+        self.assertEqual(code, 0, err)
+        self.assertIn('✓ Memory-review window (journal) · daily', out)
+        self.assertNotIn('Recommended: register a memory-review window', out)
+        config.set_config(language='zh')
         self.policy(strict=True)
         code, out, err = self.cli('setup', '--json')
         self.assertEqual(code, 0, err)
@@ -115,8 +130,19 @@ class Install(Home):
         code, out, err = self.cli('setup')
         self.assertEqual(code, 0, err)
         self.assertIn('Tier 2 · 严格模式', out)
-        self.assertIn('✓ 日志窗口 · daily', out)
-        self.assertIn('✓ 已登记业务工位 · 1', out)
+        self.assertIn('✓ 记忆巡检窗口（带 `journal` 标签） · daily', out)
+        self.assertIn('✓ 已登记工作窗口 · 1', out)
+
+    def test_governance_setup_accepts_the_new_chinese_window_name(self):
+        from agentkit import config, seats
+        config.set_config(language='zh')
+        env = {'CLAUDE_CODE_SESSION_ID': 's1'}
+        for quote, expected in [('先不要把这个窗口设为总控窗口', 1), ('把这个窗口设为总控窗口', 0)]:
+            with self.subTest(quote=quote):
+                self.run_hook('claude', self.claude('UserPromptSubmit', cwd=self.project, prompt=quote))
+                code, out, err = self.cli('seat', 'governance', '--quote', quote, env=env)
+                self.assertEqual(code, expected, out + err)
+        self.assertEqual(seats.tier(), 1)
 
     def test_setup_choices_survive_reinstall_and_reset(self):
         from agentkit import config, install, store
@@ -230,6 +256,83 @@ class Install(Home):
         self.assertFalse(norms.BLOCK.search(f.read_text()))
         self.assertTrue(norms.global_file().exists())
         self.assertFalse(Path(self.tmp / 'home' / '.local' / 'bin' / 'agent-kit').exists())
+
+    def test_reinstall_does_not_import_unchanged_restored_norms_twice(self):
+        from agentkit import config, install, norms
+        originals = {'claude': '# Claude rules\nUse the existing test runner.\n',
+                     'codex': '# Codex rules\nKeep review notes short.\n'}
+        files = {name: norms.native_targets()[name] for name in originals}
+        for name, native in files.items():
+            native.parent.mkdir(parents=True)
+            native.write_text(originals[name])
+
+        harnesses = list(files)
+        install.apply(harnesses=harnesses, manage=True, daily='none', shells=False)
+        snapshots = dict(config.config()['taken_over'])
+        imported = norms.global_file().read_text()
+        install.uninstall(shells=False)
+        for name, native in files.items():
+            self.assertEqual(native.read_text(), originals[name])
+
+        install.apply(harnesses=harnesses, manage=True, daily='none', shells=False)
+        self.assertEqual(norms.global_file().read_text(), imported)
+        self.assertEqual(config.config()['taken_over'], snapshots)
+        for name, native in files.items():
+            with self.subTest(harness=name):
+                self.assertEqual(imported.count(originals[name].strip()), 1)
+                self.assertEqual(native.read_text(), norms.block_text() + '\n')
+
+    def test_reinstall_imports_only_the_suffix_appended_to_restored_norms(self):
+        from agentkit import install, norms
+        native = norms.native_targets()['codex']
+        original = '# My rules\nUse the existing test runner.\n'
+        extra = 'Document the exact test command.\n'
+        native.parent.mkdir(parents=True)
+        native.write_text(original)
+
+        install.apply(harnesses=['codex'], manage=True, daily='none', shells=False)
+        install.uninstall(shells=False)
+        native.write_text(native.read_text() + '\n' + extra)
+        install.apply(harnesses=['codex'], manage=True, daily='none', shells=False)
+
+        imported = norms.global_file().read_text()
+        self.assertEqual(imported.count(original.strip()), 1)
+        self.assertEqual(imported.count(extra.strip()), 1)
+        self.assertEqual(native.read_text(), norms.block_text() + '\n')
+        install.uninstall(shells=False)
+        self.assertEqual(native.read_text(), original)
+
+    def test_reinstall_preserves_substantially_edited_restored_norms(self):
+        from agentkit import install, norms
+        native = norms.native_targets()['codex']
+        original = '# My rules\nUse the existing test runner.\n'
+        edited = '# Testing policy\nRun isolated tests before the full suite.\n'
+        native.parent.mkdir(parents=True)
+        native.write_text(original)
+
+        install.apply(harnesses=['codex'], manage=True, daily='none', shells=False)
+        install.uninstall(shells=False)
+        native.write_text(edited)
+        install.apply(harnesses=['codex'], manage=True, daily='none', shells=False)
+
+        imported = norms.global_file().read_text()
+        self.assertEqual(imported.count(edited.strip()), 1)
+        self.assertEqual(native.read_text(), norms.block_text() + '\n')
+
+    def test_takeover_skips_a_verbatim_duplicate_without_a_prior_snapshot(self):
+        from agentkit import config, install, norms, store
+        native = norms.native_targets()['codex']
+        original = 'Use the existing test runner.\n'
+        native.parent.mkdir(parents=True)
+        native.write_text(original)
+        store.ensure_repo()
+        norms.global_file().write_text('# Norms\n\n' + original)
+
+        install.consolidate(['codex'])
+
+        self.assertEqual(norms.global_file().read_text().count(original.strip()), 1)
+        self.assertEqual(native.read_text(), '')
+        self.assertEqual(Path(config.config()['taken_over'][str(native)]).read_text(), original)
 
 
     # ------------------------------------------------------------------ one-command install on a machine with its own setup

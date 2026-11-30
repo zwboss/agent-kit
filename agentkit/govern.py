@@ -280,7 +280,7 @@ ACTION_WORDS = {
     'resume': r'恢复|打开|开启|重新启用|\b(?:resume|on|enable)\b',
     'approve': r'批准|同意|允许|可以|通过|没问题|\b(?:approve|allow|yes|ok|okay|go ahead)\b',
     'confirm': r'确认|同意|可以|就这样|生效|\b(?:confirm|yes|ok|okay|agreed)\b',
-    'governance': r'治理|\bgovern',
+    'governance': r'总控|治理|\bgovern',
     'grant': r'同意|可以|允许|批准|改|\b(?:yes|ok|allow|approve|change)\b',
 }
 MIN_QUOTE = 6

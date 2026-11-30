@@ -532,18 +532,30 @@ def consolidate(harnesses):
     store.commit('import: snapshot of existing norms and memory before agent-kit took them over', 'init', [snap])
     MADE.append(snap)
     gnorm = norms.global_file()
-    parts = [gnorm.read_text().rstrip()] if gnorm.exists() else []
+    current_norms = gnorm.read_text() if gnorm.exists() else ''
+    taken = config.config().get('taken_over') or {}
+    parts, native_blocks = [], {}
     for f in ex['norms']:
         src = Path(f)
         text = src.read_text()
-        parts.append(f'\n## {t("init.imported-from", f=src)}\n\n{norms.BLOCK.sub("", text).strip()}\n')
+        body = norms.BLOCK.sub('', text).strip()
+        prior_snap = Path(taken.get(str(src), '') or '/nonexistent')
+        if prior_snap.is_file():
+            orig = norms.BLOCK.sub('', prior_snap.read_text()).strip()
+            if orig and body.startswith(orig) and orig in current_norms:
+                body = body[len(orig):].strip()
+        if body and body not in current_norms:
+            parts.append(f'\n## {t("init.imported-from", f=src)}\n\n{body}\n')
         m = norms.BLOCK.search(text)
-        store.write_text(src, m.group(0) + '\n' if m else '')  # rendered back right after
-        taken = config.config().get('taken_over') or {}
+        native_blocks[src] = m.group(0) + '\n' if m else ''
         taken.setdefault(str(src), str(snap / 'norms' / src.parent.name / src.name))  # the first take-over is the original
+    if parts:
+        store.write_text(gnorm, '\n'.join([current_norms.rstrip(), *parts]).strip() + '\n')
+    if native_blocks:
         config.set_config(taken_over=taken)
+    for src, block in native_blocks.items():
+        store.write_text(src, block)  # rendered back right after
         report.append(t('init.norms-moved', f=src))
-    store.write_text(gnorm, '\n'.join(parts).strip() + '\n')
     shared = config.expand(claude_settings().get('autoMemoryDirectory') or '/nonexistent')
     for d in ex['memory']:
         d = Path(d)

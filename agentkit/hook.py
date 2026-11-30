@@ -136,15 +136,21 @@ def give_base(e, s, ctx, full, budget=None):
 def seat_line(ctx, status):
     if ctx['tier'] == 0:
         return ''
-    reg = seats.registry()
+    entries = seats.registry()['seats']
     me = ctx['seat']
+    gov = seats.governance()
+    gov_label = seats.label(gov, entries) if gov else '-'
     if status == 'pending' or not ctx['registered']:
-        return t('seat.pending-line', seat=seats.label(me), gov=seats.label(seats.governance()) if seats.governance() else '-')
-    others = '; '.join(f"{seats.label(k)}: {v.get('duty') or t('seat.no-duty')}" for k, v in sorted(reg['seats'].items()) if k != me)
-    role = t('seat.role-governance') if ctx['governance'] else t('seat.role-work')
+        return t('seat.pending-line', seat=seats.label(me, entries), gov=gov_label)
+    others = '; '.join(f"{seats.label(k, entries)}: {v.get('duty') or t('seat.no-duty')}" for k, v in sorted(entries.items()) if k != me)
+    role = 'work'
+    if ctx['governance']:
+        role = 'governance'
+    elif 'journal' in ctx['tags']:
+        role = 'journal'
     reads = seats.read_scope(me)
-    return t('seat.line', seat=seats.label(me), role=role, duty=seats.duty(me) or t('seat.no-duty'),
-             others=others or '-', gov=seats.label(seats.governance())) + (t('seat.read-scope', dirs=', '.join(reads)) if reads else '')
+    return t('seat.line', seat=seats.label(me, entries), role=t(f'seat.role-{role}'), duty=seats.duty(me) or t('seat.no-duty'),
+             others=others or '-', gov=gov_label) + (t('seat.read-scope', dirs=', '.join(reads)) if reads else '')
 
 
 def memory_line(ctx, harness):

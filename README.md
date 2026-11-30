@@ -59,8 +59,30 @@ Then:
 - `agent-kit doctor` shows each harness's hooks and how long they take, every rule and how it takes effect,
   what each recent session was given, and how much of each size budget is used.
 
-Run `agent-kit setup` to check hook heartbeats and see the commands for single-window use or multi-window governance.
-For a guided walkthrough, use `/agent-kit:setup` in Claude Code. You can skip anytime with `agent-kit setup --skip`.
+Run `agent-kit setup` to check hook heartbeats. Single-window use (Tier 0) is recommended when starting out.
+In Tier 1, the governance window sets norms and rules and registers other windows and their scopes.
+Work windows handle coding, analysis, writing docs, and other project tasks.
+
+After choosing a governance window, the recommended next step is to register a memory-review window
+(tag `journal`). It reads the daily logs, gives you a short brief, tidies stale or conflicting memory, and
+sends short norm and rule proposals to the governance window. You can clear its conversation daily
+because it works from files. You can also defer setup and leave the daily review with the governance window.
+
+You can give any window a display name. Try “CEO” and “CEO Assistant”, “Control” and “Memory Review”,
+or any names you like. The window ID in `agent-kit seat list` is the reference to use in commands.
+
+- In the window you choose for governance, run
+  `agent-kit seat governance --name "CEO" --quote "<your exact words confirming governance>"`.
+- From governance, register an existing window with
+  `agent-kit seat admit <window> --name "CEO Assistant" --duty "Daily memory review" --tags journal`.
+  In Antigravity, use a dedicated sidebar conversation and pass its agent-kit window ID or project path.
+- In Claude Code or Codex, get a launch command with
+  `agent-kit seat new memory-review --name "CEO Assistant" --duty "Daily memory review" --tags journal`
+  (add `--harness codex` for Codex). The first argument sets the launch name.
+- To change an existing window's display name, run
+  `agent-kit seat admit <window-id> --name "<new display name>"` from governance.
+
+For a guided walkthrough, use `/agent-kit:setup` in Claude Code or ask your agent to guide you. To skip the guide, run `agent-kit setup --skip`.
 
 `init --plan` and `init --dry-run` write nothing; outside a terminal `init` needs `--yes` with explicit answers, and
 it exits non-zero when a step failed. Taking over twice imports nothing twice. `agent-kit uninstall` puts
@@ -129,7 +151,7 @@ given at the next message.
 **Tiers are your choice.** Tier 0 (default): no governance window, every window looks after itself, and
 end-of-turn checks remind instead of sending the agent back. Tier 1: you name a governance window (say so
 in that window; it runs `agent-kit seat governance`). It lands norms and rules and registers windows; the
-daily review and the tidying of memory are the journal window's (tag `journal`; governance's when none is
+daily review and the tidying of memory are the memory-review window's (tag `journal`; governance's when none is
 registered) (when the governance window is a project directory rather than a named window, only the session you
 named governs; another window opened in that project is a work window); a new window confirms its duty with you once, and governance can open windows with their duty and
 scope set first (`agent-kit seat new`); a window with a scope cannot write outside it (it may also be given input directories, `read_scope`: a program may read there, nothing is written there), and one tagged `readonly` writes nowhere (no scope means no scope check) (temporary and the harness's own working folders aside; what runs on another machine over `ssh` is not judged against this one). Tier 2 (`"strict": true`): windows not yet admitted are read-only
@@ -146,7 +168,7 @@ closes the review; proposals about memory go to it too. What needs a change to t
 registry or the policy it sends to governance as one short proposal each. Governance has no daily routine
 left: it sets direction, hands work out and decides what arrives (proposals, new windows, mistakes to turn into
 rules, what needs your words); once it has a scope registered, work outside it can only be handed out.
-The journal window's work rests on the files, so its conversation can be cleared every day. An item
+The memory-review window's work rests on the files, so its conversation can be cleared every day. An item
 closes only by naming what it left behind. Governance reads what a window said with `agent-kit transcript
 <window>` (each harness's own conversation record), so no window is interrupted to answer. Your own
 words unlock pausing, approving and confirming (quoted from the same window, saying that action): a guard
@@ -183,8 +205,9 @@ agent-kit memory promote <file>       move a window's entry into global memory (
 agent-kit memory confirm <name>       let a trial rule take effect, with the user's words (--quote)
 agent-kit norms list                  each norm and its real strength
 agent-kit propose "<what and why>"    a window hands something to governance (--kind crossseat: work for another window)
-agent-kit seat governance             name this window the governance window (tier 1), with the user's words
-agent-kit seat new <name> --duty …    governance registers a window before it opens and prints how to start it
+agent-kit seat governance             set this window's role to governance (tier 1), with the user's words
+agent-kit seat new <launch-name> --duty …  register a new window and print its launch command (optional --name)
+agent-kit seat admit <window> --name …    set the display name of a registered window
 agent-kit seat rename <old> --to <new>  governance renames a window; its memory, to-dos, sessions and records move with it
 agent-kit tell <window> "<text>"      governance tells a window (it hears before its next message)
 agent-kit transcript <window>         governance reads what a window said (--paths: only where the records are)

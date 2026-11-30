@@ -116,7 +116,7 @@ What each window did is in the journal, written by the hooks at the end of every
 yourself): `agent-kit journal` (today; `yesterday`, a date, `--detail`, `--since <time>`). A work window
 reads its own; governance and a window tagged `journal` read every window's.
 
-## The journal window (tag `journal`)
+## The memory-review window (tag `journal`)
 
 It takes what is daily and takes a lot of reading, so that governance's context stays small. Once a day
 the daily run hands it the `daily-review` item and yesterday's page (`agent-kit inbox show <id>`):
@@ -142,11 +142,11 @@ line of duty, ask the user once with options, then `agent-kit seat propose-duty 
 
 ## Tiers
 
-- **0** (the default): no governance window. Every window looks after itself; end-of-turn checks remind
+- **0** (the default, recommended when starting out): each window looks after itself. End-of-turn checks remind
   instead of sending you back.
 - **1**: the user named a governance window (`agent-kit seat governance --quote "<their words>"` in that
   window). It lands norms and rules and registers windows; other windows propose. The daily review is the
-  journal window's when one is registered (tag `journal`), else governance's. A governance
+  memory-review window's when one is registered (tag `journal`), else governance's. A governance
   window known by its project directory is that one session: another window in the project is a work window.
 - **2**: policy `strict`: windows not yet admitted are read-only (asking, messaging and searching still work).
 
@@ -195,8 +195,36 @@ keep what matters, after the user picks), `/agent-kit:todo`, `/agent-kit:review`
    trust of the hooks (`/hooks`). Verify commands of imported to-dos wait for one approval by the user.
 5. When the user is ready, run `agent-kit setup --json` to check the installation, hook heartbeats and
    current tier. Ask one question at a time with the harness's question tool. At Tier 0, offer single-window
-   use or multi-window governance. Use `agent-kit seat governance --quote "<their words>"` in the window they
-   choose for governance, then offer to register an optional window with the `journal` tag for daily review.
+   use first (recommended when starting out), then multi-window governance. Explain that the governance
+   window sets norms and rules and registers windows and their scopes. Coding, analysis, and writing docs
+   belong to work windows. If the user chooses Tier 1, ask which window should govern and what to call it.
+   Suggest “CEO” or “Control” (“总控窗口” in Chinese). The user can choose any name or keep the existing
+   one. Have them confirm the role in that window, for example “Make this the governance window” or
+   “把这个窗口设为总控窗口”, and run
+   `agent-kit seat governance --name "<chosen name>" --quote "<their exact words>"`. Omit `--name` to
+   keep the existing name. Once Tier 1 is enabled, run `agent-kit setup --json` again. If `journal` is empty,
+   offer these options in order:
+
+   1. **Set up a memory-review window (recommended).** It reads daily logs, gives the user a short brief,
+      updates stale or conflicting memory, and sends short norm and rule proposals to governance. Its
+      files carry the work forward, so its conversation can be cleared daily.
+   2. **Skip for now.** The governance window does the daily review.
+
+   If the user wants a review window, ask for its display name. Suggest “CEO Assistant” or “Memory Review”
+   (“CEO 助理” or “记忆巡检窗口” in Chinese). Any custom name works, including “整理助手”. Register
+   the window from governance. Omit `--name` if they keep the existing name. In **Claude Code or Codex**, run
+   `agent-kit seat admit <window> --name "<chosen name>" --duty "Daily memory review" --tags journal` for
+   an existing window. For a new window, run
+   `agent-kit seat new memory-review --name "<chosen name>" --duty "Daily memory review" --tags journal`
+   (add `--harness codex` for Codex) and give the user the printed launch command.
+   In **Antigravity**, use a dedicated sidebar conversation. Admit one that already exists or help the
+   user open one and send a first message. Use its agent-kit window ID or project path in the same
+   `seat admit` command. If conversations in the same project share a window ID, use a separate workspace
+   for memory review.
+
+   A display name applies to any registered window. Change it with
+   `agent-kit seat admit <window-id> --name "<new display name>"`. Keep using the window ID in commands.
+
    If they want to stop the guide at any point, run `agent-kit setup --skip`.
 6. Check the selected setup with `agent-kit doctor`, then run `agent-kit setup --done`. The user can view
    progress anytime with `agent-kit setup` or mark the guide pending again with `agent-kit setup --reset`.

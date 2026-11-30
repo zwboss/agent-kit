@@ -36,16 +36,16 @@ def progress():
     beat = store.read_json(store.state('heartbeat.json'))
     gov = seats.governance()
     tier = seats.tier()
+    reg = seats.registry()['seats']
     report = {'status': status() or ('done' if gov else None),
               'installed': {'data_dir': str(store.home()), 'present': store.path('.git').exists(),
                             'harnesses': harnesses},
               'hooks': {name: any(v.get('at') if isinstance(v, dict) else v for v in beat.get(name, {}).values())
                         for name in harnesses},
-              'tier': tier, 'governance': seats.label(gov) if gov else None}
+              'tier': tier, 'governance': seats.label(gov, reg) if gov else None}
     if tier >= 1:
-        reg = seats.registry()['seats']
         journals = [seat for seat, entry in sorted(reg.items()) if 'journal' in entry.get('tags', [])]
-        report['journal'] = [seats.label(seat) for seat in journals]
+        report['journal'] = [seats.label(seat, reg) for seat in journals]
         report['seats'] = sum(seat != gov and seat not in journals for seat in reg)
     return report
 
@@ -71,7 +71,10 @@ def lines(report):
             out.append(t('setup.single'))
         out.append(t('setup.choose-governance'))
     if tier >= 1:
-        out.append(t('setup.journal', names=', '.join(report['journal'])) if report['journal'] else t('setup.no-journal'))
+        if report['journal']:
+            out.append(t('setup.journal', names=', '.join(report['journal'])))
+        else:
+            out.extend([t('setup.no-journal'), t('setup.journal-name'), t('setup.journal-defer')])
         out.append(t('setup.seats', n=report['seats']))
     return out
 

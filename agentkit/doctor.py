@@ -78,7 +78,7 @@ def lines(cwd=None):
             stamp = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(at)) if at else ''
             ok = bool(at) and stamp >= since
             scope = seats.scope(seat)
-            out.append(f"  {'OK' if ok else '..'} {seats.label(seat):28} {stamp or '-':19} "
+            out.append(f"  {'OK' if ok else '..'} {seats.label(seat, reg):28} {stamp or '-':19} "
                        + (t('doctor.scope', dirs=', '.join(scope)) if scope else t('doctor.no-scope'))
                        + (t('doctor.read-scope', dirs=', '.join(seats.read_scope(seat))) if seats.read_scope(seat) else ''))
     out.append('')
@@ -88,12 +88,13 @@ def lines(cwd=None):
         late = s.get('compacted_at', 0) > s.get('base_at', 0)
         mark = '--' if s.get('ephemeral') else '!!' if late or not s.get('base_at') else 'OK'
         out.append(f"  {mark} {s.get('harness', '?'):11} "
-                   f"{seats.label(s['seat']) if s.get('seat') else ('ephemeral' if s.get('ephemeral') else '-'):28} "
+                   f"{seats.label(s['seat'], reg) if s.get('seat') else ('ephemeral' if s.get('ephemeral') else '-'):28} "
                    + t('doctor.session-row', base=base, turns=s.get('turns_since_base', 0)))
     items = govern.open_items()
     out.append('')
     out.append(t('doctor.inbox', n=len(items), b=sum(1 for x in items if x.get('blocking'))))
-    out.append(t('doctor.tier', tier=seats.tier(), gov=seats.label(seats.governance()) if seats.governance() else '-'))
+    gov = seats.governance()
+    out.append(t('doctor.tier', tier=seats.tier(), gov=seats.label(gov, reg) if gov else '-'))
     return out
 
 
