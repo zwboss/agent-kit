@@ -66,7 +66,8 @@ def seat_for(section):
 
 
 def todo_plan():
-    """[(seat, block)] for every adopted to-do file."""
+    """[(seat, block, key)] for every adopted to-do file. The key is taken from the item as written in the source
+    file, before any section note is added, so a window renamed or dropped since does not make old items new."""
     out = []
     for f in todo_files():
         if not f.exists():
@@ -74,16 +75,17 @@ def todo_plan():
         for section, blocks in sections(f).items():
             seat, note = seat_for(section)
             for b in blocks:
+                key = key_of(b)
                 if note:
                     b = [b[0].replace('- [ ] ', f'- [ ] [{note}] ', 1)] + b[1:]
-                out.append((seat, b))
+                out.append((seat, b, key))
     return out
 
 
 def undone(plan):
     """{seat: [titles]} of adopted items that say neither verify, due nor waiting: the to-do check wants one."""
     out = {}
-    for seat, block in plan:
+    for seat, block, _ in plan:
         if not any(re.match(r'\s+(verify|due|waiting):', line) for line in block[1:]):
             out.setdefault(seat or '-', []).append(block[0][len('- [ ] '):].strip()[:100])
     return out
@@ -100,7 +102,7 @@ def taken_before():
     cfg = config.config()
     taken = set(cfg.get('todos_adopted') or [])
     if cfg.get('installed') and 'todos_adopted' not in cfg:
-        taken |= {key_of(b) for _, b in todo_plan()}
+        taken |= {k for _, _, k in todo_plan()}
     return taken
 
 
@@ -109,13 +111,13 @@ def to_adopt():
     stays done), nor one already in its window's file by title."""
     from . import todo
     taken, out = taken_before(), []
-    for seat, block in todo_plan():
-        if not seat or key_of(block) in taken:
+    for seat, block, key in todo_plan():
+        if not seat or key in taken or key_of(block) in taken:  # key_of(block): records written before the fix
             continue
         f = store.path('seats', memory.seat_key(seat), 'todo.md')  # read without creating the window's folder
         if block[0][len('- [ ] '):].strip() in {it['title'] for it in todo.parse(f)}:
             continue
-        out.append((seat, block))
+        out.append((seat, block, key))
     return out
 
 
@@ -126,12 +128,12 @@ def split_todos():
     from . import todo
     written = {}
     todo_ = to_adopt()
-    for seat, block in todo_:
+    for seat, block, _ in todo_:
         f = todo.file_of(seat)
         old = f.read_text() if f.exists() else ''
         store.write_text(f, old.rstrip('\n') + ('\n' if old.strip() else '') + '\n'.join(block) + '\n')
         written[seat] = written.get(seat, 0) + 1
-    config.set_config(todos_adopted=sorted(taken_before() | {key_of(b) for _, b in todo_plan()}))
+    config.set_config(todos_adopted=sorted(taken_before() | {k for _, _, k in todo_plan()}))
     return written, undone(todo_)
 
 
@@ -229,7 +231,7 @@ def preview(settings):
     hooks = [f"{ev}: {h.get('command', '')}" for ev, entries in (settings.get('hooks') or {}).items()
              for e in entries for h in e.get('hooks', []) if any(p in h.get('command', '') for p in pats)]
     plan = to_adopt()
-    per = Counter(seat for seat, _ in plan)
+    per = Counter(seat for seat, _, _ in plan)
     stopped = config.config().get('jobs_stopped') or []
     return {'replace_hooks': hooks, 'todos': {k or '-': v for k, v in per.items()},
             'todos_without_done_when': undone(plan),

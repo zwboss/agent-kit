@@ -305,5 +305,25 @@ json.dump(d, open(f, 'w'), indent=2)
         self.assertEqual(settings.read_bytes(), before)                  # two installs, still back to every byte
 
 
+    def test_a_window_renamed_after_the_first_install_does_not_bring_its_old_items_back(self):
+        """The items of a window that was registered at the first install were taken over as they were; once it
+        is renamed, its old section is unknown and the items would carry a '[old name]' note. They were taken
+        over already and must not come back to governance's to-dos."""
+        import os
+        from agentkit import todo
+        settings, prof = self.machine()
+        os.environ['CLAUDECODE'] = '1'
+        self.assertEqual(self.cli('init', '--yes', '--profile', str(prof))[0], 0)
+        builder = todo.file_of('name:builder')
+        self.assertEqual([it['title'] for it in todo.parse(builder)], ['ship the parser'])
+        builder.write_text('')                                          # done and deleted
+        reg = self.tmp / 'home' / 'windows.json'
+        reg.write_text(json.dumps({'maker': {'duty': 'builds'}, 'boss': {'duty': 'governs'}}))   # builder renamed
+        before = [it['title'] for it in todo.parse(todo.file_of('name:boss'))]
+        self.assertEqual(self.cli('init', '--yes', '--profile', str(prof))[0], 0)
+        after = [it['title'] for it in todo.parse(todo.file_of('name:boss'))]
+        self.assertEqual(after, before)
+        self.assertFalse(any('ship the parser' in x for x in after))
+
 if __name__ == '__main__':
     unittest.main()
