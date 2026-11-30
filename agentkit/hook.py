@@ -311,7 +311,7 @@ def duty_question(ctx):
 
 def daily_lines(ctx, s, delivery):
     st = store.read_json(store.state('daily.json'), {})
-    rows = [x for x in st.get('todo', []) if x['state'] in ('changed', 'due', 'stale', 'unapproved')
+    rows = [x for x in st.get('todo', []) if x['state'] in ('invalid', 'changed', 'due', 'stale', 'unapproved')
             and x.get('seat') == ctx['seat']]
     run = st.get('run')
     if not rows or s.get('daily_told') == run:
@@ -342,7 +342,7 @@ def daily_lines(ctx, s, delivery):
 
 def view(ctx):
     """What this session has been shown of the shared files: a fingerprint per global and own memory entry,
-    the titles of its to-dos, its duty. Compared before each user message, whoever changed them and however
+    its to-do fields and its duty. Compared before each user message, whoever changed them and however
     (another session's tool, a shell command, an editor, the daily run)."""
     files = {}
     if config.feature('memory'):
@@ -353,11 +353,19 @@ def view(ctx):
 
 
 def todo_view(seat):
-    """Each to-do as one line: title and its fields (a changed due date is a change)."""
+    """Snapshot each to-do's title and fields, independent of its position in the file."""
     if not seat:
         return []
-    return [it['title'] + ''.join(f' | {k}: {it[k]}' for k in ('verify', 'open_if', 'due', 'waiting') if it.get(k))
-            for it in todo.mine(seat)]
+    return [{k: v for k, v in it.items() if k not in ('line', 'file')} for it in todo.mine(seat)]
+
+
+def legacy_todo_view(rows):
+    """Best-effort conversion of saved snapshots that used field names as delimiters."""
+    items = []
+    for row in rows:
+        parts = re.split(r' \| (verify|open_if|due|after|waiting): ', row)
+        items.append(dict(zip(parts[1::2], parts[2::2]), title=parts[0]))
+    return items
 
 
 def fingerprint(f):
@@ -396,12 +404,16 @@ def view_changes(s, ctx, delivery):
             else:
                 files = {f for f in old.keys() | new.keys() if f.startswith(glob + '/') == (label == 'global')}
                 memory_changes(delivery, ctx, directory, label, old, new, 1500, files)
-    added = [x for x in now['todo'] if x not in before.get('todo', [])]
-    gone = [x for x in before.get('todo', []) if x not in now['todo']]
-    titles = {x.split(' | ')[0] for x in added} & {x.split(' | ')[0] for x in gone}
-    changed = sorted(titles)  # same title, other fields: changed, not removed and added
-    added = [x.split(' | ')[0] for x in added if x.split(' | ')[0] not in titles]
-    gone = [x.split(' | ')[0] for x in gone if x.split(' | ')[0] not in titles]
+    old_todos = before.get('todo', [])
+    if old_todos and isinstance(old_todos[0], str):
+        old_todos = before['todo'] = legacy_todo_view(old_todos)
+    new_todos = now['todo']
+    added = [item['title'] for item in new_todos if item not in old_todos]
+    gone = [item['title'] for item in old_todos if item not in new_todos]
+    same_titles = set(added) & set(gone)
+    changed = sorted(same_titles)
+    added = [title for title in added if title not in same_titles]
+    gone = [title for title in gone if title not in same_titles]
     if added or gone or changed:
         text = t('view.todo', added='; '.join(added) or '-', changed='; '.join(changed) or '-', gone='; '.join(gone) or '-',
                  file=todo.file_of(ctx['seat']))
@@ -740,17 +752,22 @@ def on_after_tool(e, s, ctx):
             for path in _shell.touched(command, cwd)[0]:
                 if Path(path).suffix == '.md' and memory.rule_domain(path) and path not in paths:
                     paths.append(path)
+    rejected_paths = set()
     for p in paths:
         domain = memory.domain_of(p)
         if domain and not seats.authorize(ctx['seat'], ctx['session'], 'domain_write', domain, reg=ctx['registry']):
             feedback.append(t('rule.governance-files', path=p))
+            rejected_paths.add(os.path.realpath(p))
             continue
-        feedback += after_write(p, s, ctx, me, tl)
+        problems = after_write(p, s, ctx, me, tl)
+        if problems:
+            rejected_paths.add(os.path.realpath(p))
+            feedback.extend(problems)
         saw_own_write(s, ctx, p)
         jot(journal.wrote, s, ctx, p)
     if tl.get('kind') == 'shell':
         ctx['response'] = tl.get('response')
-        shell_effects(tl.get('command', ''), s, ctx)
+        shell_effects(tl.get('command', ''), s, ctx, rejected_paths)
         if not rules.read_only(tl.get('command', '')):
             jot(journal.ran, s, ctx, tl.get('command', ''), tl.get('response'))
     told = s.pop('notes', [])  # warnings: said, without stopping the agent
@@ -767,8 +784,7 @@ def on_after_tool(e, s, ctx):
 
 def after_write(p, s, ctx, me, tl):
     out = []
-    if config.extra_match(p, 'todo_files_extra'):
-        s['touched_todo'] = True
+    is_todo = todo.is_todo_file(p)
     if config.extra_match(p, 'durable_paths_extra'):
         s['touched_durable'] = True
     d = memory.store_of(p)
@@ -792,8 +808,7 @@ def after_write(p, s, ctx, me, tl):
                     if config.feature('norms'):
                         for f in norms.render(config.config().get('harnesses') or []):
                             activity.log('', 'render', f)
-    elif todo.is_todo_file(p):
-        s['touched_todo'] = True
+    elif is_todo:
         if config.feature('todo'):
             problems = todo.lint(p)
             out += problems
@@ -820,6 +835,8 @@ def after_write(p, s, ctx, me, tl):
         elif (store.rel(p) or '').startswith('rules/'):
             s['touched_durable'] = True
             keep(ctx, p, f'rules: {Path(p).name}')
+    if not out and (is_todo or config.extra_match(p, 'todo_files_extra')):
+        s['touched_todo'] = True
     if tl.get('kind') == 'write':
         s['edits'][p] = s['edits'].get(p, 0) + 1
         if s['edits'][p] == 4 and ctx['seat']:
@@ -828,7 +845,7 @@ def after_write(p, s, ctx, me, tl):
     return out
 
 
-def shell_effects(cmd, s, ctx):
+def shell_effects(cmd, s, ctx, rejected_paths):
     from . import shell
     pats = config.policy().get('patterns', {})
     if any(shell.has_ci(r) for r in shell.pushed_repos(cmd, ctx.get('cwd', ''))):
@@ -856,7 +873,7 @@ def shell_effects(cmd, s, ctx):
         if shell.simple_read_only(c, tuple(config.policy().get('read_commands_extra') or [])):
             continue
         for w in shell.mentioned_paths(c, here):
-            if config.extra_match(w, 'todo_files_extra'):
+            if config.extra_match(w, 'todo_files_extra') and os.path.realpath(w) not in rejected_paths:
                 s['touched_todo'] = True
             if config.extra_match(w, 'durable_paths_extra'):
                 s['touched_durable'] = True

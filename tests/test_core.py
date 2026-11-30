@@ -478,7 +478,7 @@ class Core(Home):
         self.assertIn('changed elsewhere: added build-host', out)
         self.assertIn('Global memory changed: added deploy-target', out)
         g.write_text(g.read_text().replace('staging', 'production'))  # edited in an editor: no hook saw it
-        todo.add(seat2, 'rerun the release job', 'due: 2030-01-01')
+        todo.add(seat2, 'rerun the release job', 'due: 2030-01-01\nafter: release quota resets')
         seats.admit(seat2, 'builds and releases', None)
         out, _, _ = self.prompt('two', 's2', other)
         self.assertIn('Global memory changed: added -; changed deploy-target', out)
@@ -493,6 +493,40 @@ class Core(Home):
         self.assertNotIn('changed elsewhere', out)
         from agentkit import activity
         self.assertTrue(any(r['kind'] == 'changed' for r in activity.rows(seat2)))
+
+    def test_todo_view_detects_changes_when_fields_contain_the_old_separator(self):
+        from agentkit import todo
+
+        title = 'Check the logs | staging'
+        item = f'- [ ] {title}\n  due: 2099-01-01\n  after: the build'
+        f = todo.file_of(self.me())
+        f.write_text(item + ' | waiting: user\n')
+        self.start()
+        f.write_text(item + '\n  waiting: user\n')
+        out, _, _ = self.prompt('What changed?')
+        self.assertIn(f'to-dos were changed elsewhere: added -; changed {title}; removed -', out)
+        out, _, _ = self.prompt('What changed now?')
+        self.assertNotIn('to-dos were changed elsewhere', out)
+
+    def test_todo_view_preserves_saved_snapshots_from_older_sessions(self):
+        from agentkit import session, todo
+
+        title = 'Check the logs | staging'
+        item = f'- [ ] {title}\n  due: 2099-01-01\n  after: '
+        f = todo.file_of(self.me())
+        f.write_text(item + 'the build\n')
+        self.start()
+        saved = session.load('s1')
+        saved['view']['todo'] = [f'{title} | due: 2099-01-01 | after: the build']
+        session.save('s1', saved)
+        out, _, _ = self.prompt('What changed?')
+        self.assertNotIn('to-dos were changed elsewhere', out)
+        self.assertEqual(session.load('s1')['view']['todo'], [
+            {'title': title, 'due': '2099-01-01', 'after': 'the build'},
+        ])
+        f.write_text(item + 'the release\n')
+        out, _, _ = self.prompt('What changed now?')
+        self.assertIn(f'to-dos were changed elsewhere: added -; changed {title}; removed -', out)
 
     # ------------------------------------------------------------------ what a session is given, and when
 
@@ -582,6 +616,156 @@ class Core(Home):
 
     # ------------------------------------------------------------------ to-dos and stop checks
 
+    def test_todo_lint_requires_a_dependency_for_due_dates_after_two_days(self):
+        from unittest.mock import patch
+        from agentkit import todo
+        from agentkit.i18n import t
+
+        f = todo.file_of(self.me())
+        location = {'f': f'{f.parent.name}/todo.md', 'line': 1}
+        cases = (
+            ('2026-02-27', '', None),  # today
+            ('2026-02-28', '', None),  # tomorrow
+            ('2026-03-01', '', None),  # the day after tomorrow
+            ('2026-03-02', '', 'todo.late-no-dep'),
+            ('2026-03-02', '  after: the build completes\n', None),
+            ('2026-03-02', '  waiting: user\n', None),
+            ('2026-03-02', '  after:\n', 'todo.late-no-dep'),
+            ('2026-03-02', '  after:   \n  waiting:   \n', 'todo.late-no-dep'),
+            ('2026-02-30', '', 'todo.bad-date'),
+            ('20260302', '', 'todo.bad-date'),
+            ('', '', 'todo.bad-date'),
+        )
+        with patch.object(todo.store, 'today', return_value='2026-02-27'):
+            for due, fields, error in cases:
+                with self.subTest(due=due, fields=fields):
+                    f.write_text(f'- [ ] Check the logs\n  due: {due}\n{fields}')
+                    self.assertEqual(todo.lint(f), [t(error, **location, due=due)] if error else [])
+            f.write_text('- [ ] Check the logs\n  after: the build completes\n')
+            self.assertEqual(todo.lint(f), [t('todo.no-done-when', **location)])
+
+    def test_todo_lint_limits_the_cli_to_the_target_and_the_hook_checks_the_whole_file(self):
+        from agentkit import todo
+        from agentkit.i18n import t
+
+        self.start()
+        own = todo.file_of(self.me())
+        other = todo.file_of('name:other')
+        own.write_text('- [ ] Check the logs\n  due: 2026-02-30\n- [ ] Check the build\n  due:\n')
+        other.write_text('- [ ] Check the release\n  waiting: user\n')
+        expected = [t('todo.bad-date', f=f'{own.parent.name}/todo.md', line=n) for n in (1, 3)]
+        for args, want in ((('other',), []), ((self.me(),), expected), ((), expected)):
+            with self.subTest(args=args):
+                code, out, err = self.cli('todo', 'lint', *args)
+                self.assertEqual(code, bool(want), err)
+                self.assertEqual(out.splitlines(), ['ERROR ' + message for message in want])
+        _, err, code = self.write(own)
+        self.assertEqual(code, 2)
+        for message in expected:
+            self.assertIn(message, err)
+
+    def test_todo_assign_validates_only_the_new_item_before_writing_or_committing(self):
+        from unittest.mock import patch
+        from agentkit import store, todo
+        from agentkit.i18n import t
+
+        self.start()
+        self.govern_here()
+        seat = 'name:other'
+        f = todo.file_of(seat, create=False)
+        self.assertFalse(f.parent.exists())
+        location = {'f': f'{f.parent.name}/todo.md', 'line': 1}
+        cases = (
+            ('due: 2026-02-30', 'todo.bad-date'),
+            ('due:', 'todo.bad-date'),
+            ('due: 2099-01-01', 'todo.late-no-dep'),
+            ('after: the build', 'todo.no-done-when'),
+        )
+        with patch.object(store, 'commit') as commit:
+            for fields, error in (*cases, ('', 'todo.no-done-when')):
+                with self.subTest(fields=fields):
+                    with self.assertRaises(ValueError) as caught:
+                        todo.add(seat, 'Check the logs', fields)
+                    self.assertEqual(str(caught.exception), t(error, **location, due='2099-01-01'))
+                    self.assertFalse(f.parent.exists())
+            commit.assert_not_called()
+
+        todo.file_of(seat).write_text('- [ ] Older item\n  due:\n')
+        before = f.read_bytes()
+        head = store.git('rev-parse', 'HEAD').stdout
+        location['line'] = 3
+        env = {'CLAUDE_CODE_SESSION_ID': 's1'}
+        for fields, error in cases:
+            with self.subTest(fields=fields):
+                code, out, err = self.cli('todo', 'assign', 'other', 'Check the logs', '--done-when', fields, env=env)
+                self.assertEqual((code, out, err.strip()), (1, '', t(error, **location, due='2099-01-01')))
+                self.assertEqual(f.read_bytes(), before)
+                self.assertEqual(store.git('rev-parse', 'HEAD').stdout, head)
+
+        for options in ((), ('--done-when', '')):
+            with self.subTest(options=options):
+                code, out, err = self.cli('todo', 'assign', 'other', 'Check the logs', *options, env=env)
+                self.assertEqual(code, 0, out + err)
+                before += b'- [ ] Check the logs\n  waiting: user\n'
+                self.assertEqual(f.read_bytes(), before)
+
+    def test_todo_assign_rejects_malformed_and_duplicate_field_lines(self):
+        from unittest.mock import patch
+        from agentkit import store, todo
+        from agentkit.i18n import t
+
+        self.start()
+        seat = self.me()
+        f = todo.file_of(seat)
+        original = f.read_bytes() if f.exists() else None
+        cases = (
+            ('waiting: user\nstatus: pending', 'todo.bad-field', 3, ''),
+            ('waiting: user\nplain text', 'todo.bad-field', 3, ''),
+            ('waiting: user\n\nafter: the build', 'todo.bad-field', 3, ''),
+            ('   ', 'todo.bad-field', 2, ''),
+            ('due: 2026-02-30\n  due: 2000-01-01', 'todo.duplicate-field', 3, 'due'),
+            ('waiting: user\nafter:\nafter: the build', 'todo.duplicate-field', 4, 'after'),
+        )
+        with patch.object(store, 'commit') as commit:
+            for fields, error, line, field in cases:
+                with self.subTest(fields=fields):
+                    expected = t(error, f=f'{f.parent.name}/todo.md', line=line, field=field)
+                    with self.assertRaises(ValueError) as caught:
+                        todo.add(seat, 'Check the logs', fields)
+                    self.assertEqual(str(caught.exception), expected)
+                    code, out, err = self.cli('todo', 'assign', seat, 'Check the logs', '--done-when', fields)
+                    self.assertEqual((code, out, err.strip()), (1, '', expected))
+                    self.assertEqual(f.read_bytes() if f.exists() else None, original)
+            commit.assert_not_called()
+
+    def test_todo_assign_and_list_include_the_dependency(self):
+        self.start()
+        fields = 'verify: echo ready\nopen-if: ready\ndue: 2099-01-01\nwaiting: user\nafter: the build completes'
+        code, out, err = self.cli('todo', 'assign', self.me(), 'Check the logs', '--done-when', fields)
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.cli('todo', 'list')
+        self.assertEqual(code, 0, err)
+        self.assertIn('(verify, 2099-01-01, after: the build completes)', out)
+        code, out, err = self.cli('todo', 'list', '--json')
+        self.assertEqual(code, 0, err)
+        item = json.loads(out)[0]
+        self.assertEqual((item['open_if'], item['waiting'], item['after']), ('ready', 'user', 'the build completes'))
+
+    def test_todo_guidance_explains_late_dependencies_in_both_languages(self):
+        from agentkit import config
+        from agentkit.i18n import t
+
+        for language, readme, threshold, dependency in (
+                ('en', 'README.md', 'later than the day after tomorrow', 'after: <dependency>'),
+                ('zh', 'README.zh-CN.md', '晚于后天', 'after: <依赖>')):
+            with self.subTest(language=language):
+                config.set_config(language=language)
+                for text in (t('rule.promise-todo', phrase='Check the logs'),
+                             t('todo.no-done-when', f='todo.md', line=1), (REPO / readme).read_text()):
+                    self.assertIn(threshold, text)
+                    self.assertIn(dependency, text)
+                    self.assertIn('waiting: user', text)
+
     def test_stop_checks_remind_at_tier_zero_and_block_at_tier_one(self):
         self.start()
         from agentkit import todo
@@ -601,11 +785,13 @@ class Core(Home):
         _, err, code = self.stop("After the build finishes, I'll check the logs.")
         self.assertEqual(code, 2)
         self.assertIn('AK-promise-todo', err)
+        self.assertIn('after: <dependency> or waiting: user', err)
         _, _, code = self.stop("After the build finishes, I'll check the logs.", active=True)
         self.assertEqual(code, 0)  # at most once per turn
         self.prompt('next')
-        f.write_text('- [ ] check the build logs\n  due: 2030-01-01\n')
-        self.write(f)
+        f.write_text('- [ ] check the build logs\n  due: 2030-01-01\n  after: the build completes\n')
+        _, err, code = self.write(f)
+        self.assertEqual(code, 0, err)
         _, _, code = self.stop("After the build finishes, I'll check the logs.")
         self.assertEqual(code, 0)
         self.prompt('is it all done?')                                  # a later turn says the same promise again
@@ -615,6 +801,49 @@ class Core(Home):
         self.prompt('and now?')
         _, _, code = self.stop("After the build finishes, I'll check the logs: that is in my to-dos.")
         self.assertEqual(code, 2)                                       # saying so with no to-do there does not pass
+
+    def test_promise_rule_counts_only_todo_writes_that_pass_the_post_write_check(self):
+        from agentkit import session, todo
+
+        self.start()
+        self.govern_here()
+        f = todo.file_of(self.me())
+        self.policy(todo_files_extra=[str(f)])
+        for kind in ('write', 'shell'):
+            with self.subTest(kind=kind):
+                self.prompt('check the build logs later')
+                f.write_text('- [ ] Check the logs\n  due:\n')
+                _, err, code = self.write(f) if kind == 'write' else self.bash(f'touch "{f}"', post=True)
+                self.assertEqual(code, 2, err)
+                self.assertIn('due must be a valid YYYY-MM-DD date', err)
+                self.assertFalse(session.load('s1')['touched_todo'])
+                _, err, code = self.stop("After the build finishes, I'll check the logs.")
+                self.assertEqual(code, 2, err)
+                self.assertIn('AK-promise-todo', err)
+
+        self.prompt('fix the to-do')
+        f.write_text('- [ ] Check the logs\n  waiting: user\n')
+        _, err, code = self.write(f)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(session.load('s1')['touched_todo'])
+
+        f.unlink()
+        self.prompt('assign the to-do')
+        _, err, code = self.bash('agent-kit todo assign other "Check the logs"', post=True)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(session.load('s1')['touched_todo'])
+
+    def test_todo_docs_cover_late_dependencies_and_invalid_cleanup(self):
+        from xml.etree import ElementTree
+
+        html = (REPO / 'docs' / 'loops.html').read_text(encoding='utf-8')
+        diagram = ElementTree.fromstring(html[html.index('<svg '):])
+        labels = [element.text or '' for element in diagram.iter('{http://www.w3.org/2000/svg}text')]
+        dependency = labels[labels.index('核对命令 ｜ 到期日 ｜ 等用户') + 1]
+        for part in ('due 晚于后天', 'after:', 'waiting: user'):
+            self.assertIn(part, dependency)
+        command = (REPO / 'commands' / 'todo.md').read_text(encoding='utf-8')
+        self.assertIn('marked invalid, changed, due or stale come first', command)
 
     def test_standing_instruction_must_land_but_questions_are_not_instructions(self):
         self.start()
@@ -1109,6 +1338,40 @@ class Core(Home):
         log = store.state('checks', f'{store.today()}.log')
         self.assertIn(str(log), item['text'])
         self.assertIn('OK   check 79', log.read_text())                  # the whole output is kept
+
+    def test_daily_todo_check_marks_invalid_dates_and_keeps_checking(self):
+        from unittest.mock import patch
+        from agentkit import daily, store, todo
+        from agentkit.i18n import t
+
+        self.start()
+        f = todo.file_of(self.me())
+        todo.file_of('name:other').write_text('- [ ] Other window item\n  due:\n')
+        f.write_text('- [ ] Impossible date\n  due: 2026-02-30\n  verify: echo broken\n'
+                     '- [ ] Empty date\n  due:\n'
+                     '- [ ] Noncanonical date\n  due: 20260227\n'
+                     '- [ ] Due now\n  due: 2026-02-27\n'
+                     '- [ ] Due tomorrow\n  due: 2026-02-28\n'
+                     '- [ ] Check the build\n  verify: echo ready\n  open-if: ready\n')
+        todo.approve('echo broken')
+        todo.approve('echo ready')
+        with patch.object(store, 'today', return_value='2026-02-27'), \
+                patch.object(todo, 'run_verify', return_value=(0, 'ready')) as verify:
+            daily.run()
+        verify.assert_called_once_with('echo ready', self.me())
+        rows = {row['title']: row for row in store.read_json(store.state('daily.json'))['todo']}
+        self.assertEqual({title: row['state'] for title, row in rows.items()}, {
+            'Impossible date': 'invalid', 'Empty date': 'invalid', 'Noncanonical date': 'invalid',
+            'Due now': 'due', 'Due tomorrow': 'open', 'Check the build': 'open', 'Other window item': 'invalid',
+        })
+        for title, line in (('Impossible date', 1), ('Empty date', 4), ('Noncanonical date', 6)):
+            self.assertEqual(rows[title]['output'], t('todo.bad-date', f=f'{f.parent.name}/todo.md', line=line))
+        out, _, _ = self.prompt('What needs attention?')
+        for title in ('Impossible date', 'Empty date', 'Noncanonical date'):
+            self.assertIn(f"- [invalid] {title} ({rows[title]['output']})", out)
+        self.assertNotIn('Other window item', out)
+        out, _, _ = self.prompt('Anything else?')
+        self.assertNotIn('[invalid]', out)
 
     def test_daily_run(self):
         self.start()

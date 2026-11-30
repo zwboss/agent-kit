@@ -906,6 +906,7 @@ class Hierarchy(Home):
         self.denied('rl', 'todo', 'list', 'agent-child')
         self.denied('rank-child', 'todo', 'list', 'ranklist-lead')
         self.denied('rl', 'todo', 'check', 'agent-child')
+        self.denied('rl', 'todo', 'lint', 'agent-child')
         self.assertIn('rank task', self.ok('rank-child', 'todo', 'check'))
         self.assertFalse((self.tmp / 'lead-ran').exists())
         checked = self.ok('rl', 'todo', 'check')

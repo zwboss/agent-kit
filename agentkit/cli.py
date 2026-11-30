@@ -624,11 +624,11 @@ def cmd_todo(a):
         todo.add(seat, a.text, a.done_when or 'waiting: user')
         print(t('cli.done'))
         return 0
+    if a.action in ('check', 'lint') and a.seat:
+        seat = resolve_seat(a.seat)
+        seats._require(observer, 'todo_read', seat, reg=reg)
+        targets = [seat]
     if a.action == 'check':
-        if a.seat:
-            seat = resolve_seat(a.seat)
-            seats._require(observer, 'todo_read', seat, reg=reg)
-            targets = [seat]
         for r in todo.check_all(targets):
             print(f"[{r['state']}] {seats.label(r['seat'])}: {r['title']} ({r['output']})")
         return 0
@@ -639,7 +639,12 @@ def cmd_todo(a):
         if a.json:
             return dump(rows, True)
         for r in rows:
-            print(f"- {r['title']}  ({r.get('verify') and 'verify' or r.get('due') or r.get('waiting') and 'waiting' or '-'})")
+            status = r.get('due') or (r.get('waiting') and 'waiting')
+            if r.get('after'):
+                status = ', '.join(filter(None, (r.get('verify') and 'verify', status, f"after: {r['after']}")))
+            elif r.get('verify'):
+                status = 'verify'
+            print(f"- {r['title']}  ({status or '-'})")
         return 0
     code = 0
     for f in todo.all_files() if targets is None else (todo.file_of(seat, create=False) for seat in targets):
@@ -907,7 +912,10 @@ def run(argv=None):
     p.add_argument('action', nargs='?', choices=['list', 'lint', 'check', 'pending', 'approve', 'revoke', 'assign'], default='list')
     p.add_argument('seat', nargs='?', default='')
     p.add_argument('text', nargs='?', default='')
-    p.add_argument('--done-when', dest='done_when', default='')
+    p.add_argument('--done-when', default='',
+                   help='to-do fields, one per line (verify: <command> with open-if: <output>, '
+                        'due: YYYY-MM-DD, or waiting: user). Add after: <dependency> on its own line. '
+                        'Use each field at most once')
     p.add_argument('--json', action='store_true')
     p.add_argument('--pending', nargs='?', const='', default=None, metavar='LIST_ID',
                    help='approve the list `agent-kit todo pending` showed (its id), nothing added since')

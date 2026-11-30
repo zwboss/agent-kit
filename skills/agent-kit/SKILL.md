@@ -101,10 +101,14 @@ changed rule runs as a trial until the user confirms that version: ask with opti
 - [ ] Re-run the release job after the quota resets
   verify: gh run list --limit 1 --json conclusion -q '.[0].conclusion'
   open-if: failure
+  after: release quota resets
 ```
 
-Every item says how to tell it is done: `verify:` (+ `open-if:`), `due:`, or `waiting: user`. Delete done
-items. A promise in your reply ("after X I'll…") becomes a to-do in the same turn, or say "no to-do needed,
+Every item says how to tell it is done: `verify:` (+ `open-if:`), `due:`, or `waiting: user`. Base `due:`
+on measured time and use today's date if the work can finish today. For a `due:` later than the day after
+tomorrow, name the actual dependency in `after:` or use `waiting: user` for a user decision. If the work
+is queued in a window, name the task ahead of it in `after:`. Delete done items.
+A promise in your reply ("after X I'll…") becomes a to-do in the same turn, or say "no to-do needed,
 because …". The daily run executes a `verify:` command only after the user approved it
 (`agent-kit todo approve "<command>" --quote "<their words>"`; for all of them, show the list `agent-kit todo pending`
 prints and approve exactly it: `--pending <list id>`. One quote approves once; `agent-kit todo revoke "<command>"`

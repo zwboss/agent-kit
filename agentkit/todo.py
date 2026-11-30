@@ -3,8 +3,9 @@
     - [ ] what to do (one line, short)
       verify: <command>        how to tell it is done: a read-only command,
       open-if: <output>        whose output while the item is still open is this,
-      due: YYYY-MM-DD          or a date,
+      due: YYYY-MM-DD          or the expected completion date,
       waiting: user            or: it waits for the user's decision
+      after: <dependency>      what comes before this item or what non-user dependency it waits for
 
 Done items are deleted, not ticked; history stays in git. Work for another seat goes through governance
 (`agent-kit propose --kind crossseat`), which writes it into that seat's file and tells the seat. The daily
@@ -15,13 +16,14 @@ import hashlib
 import re
 import subprocess
 import time
+from datetime import date
 from pathlib import Path
 
 from . import config, shell, store
 from .i18n import t
 
 ITEM = re.compile(r'^- \[ \] (.+)$')
-FIELD = re.compile(r'^\s+(verify|open-if|due|waiting):\s*(.*)$')
+FIELD = re.compile(r'^\s+(verify|open-if|due|waiting|after):\s*(.*)$')
 
 
 def file_of(seat, *, create=True):
@@ -40,12 +42,16 @@ def is_todo_file(path):
 
 
 def parse(path):
-    items, cur = [], None
     try:
         lines = Path(path).read_text().splitlines()
     except OSError:
         return []
-    for n, line in enumerate(lines, 1):
+    return parse_lines(path, lines)
+
+
+def parse_lines(path, lines, start=1):
+    items, cur = [], None
+    for n, line in enumerate(lines, start):
         m = ITEM.match(line)
         if m:
             cur = {'title': m.group(1).strip(), 'line': n, 'file': str(path)}
@@ -57,6 +63,33 @@ def parse(path):
         elif line.strip() and not line.startswith(' '):
             cur = None
     return items
+
+
+def parse_due(value):
+    """Return a calendar date for a canonical YYYY-MM-DD field, or None."""
+    try:
+        due = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return due if due.isoformat() == value else None
+
+
+def item_problems(it, name, today, cap_chars):
+    errors = []
+    line = it['line']
+    if cap_chars and len(it['title']) > cap_chars:
+        errors.append(t('todo.long', f=name, line=line, n=len(it['title']), cap=cap_chars))
+    if not (it.get('verify') or 'due' in it or it.get('waiting')):
+        errors.append(t('todo.no-done-when', f=name, line=line))
+    if 'due' in it:
+        due = parse_due(it['due'])
+        if due is None:
+            errors.append(t('todo.bad-date', f=name, line=line))
+        elif (due - today).days > 2 and not (it.get('waiting') or it.get('after')):
+            errors.append(t('todo.late-no-dep', f=name, line=line, due=it['due']))
+    if it.get('verify') and not shell.is_command(it['verify']):
+        errors.append(t('todo.verify-not-command', f=name, line=line))
+    return errors
 
 
 def lint(path):
@@ -72,16 +105,10 @@ def lint(path):
             errors.append(t('todo.ticked', f=name, line=n))
         elif re.match(r'^[-*] (?!\[ \] )', line):
             errors.append(t('todo.bad-item', f=name, line=n))
-    items = parse(path)
+    items = parse_lines(path, raw)
+    today = date.fromisoformat(store.today())
     for it in items:
-        if cap_chars and len(it['title']) > cap_chars:
-            errors.append(t('todo.long', f=name, line=it['line'], n=len(it['title']), cap=cap_chars))
-        if not (it.get('verify') or it.get('due') or it.get('waiting')):
-            errors.append(t('todo.no-done-when', f=name, line=it['line']))
-        if it.get('due') and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', it['due']):
-            errors.append(t('todo.bad-date', f=name, line=it['line']))
-        if it.get('verify') and not shell.is_command(it['verify']):
-            errors.append(t('todo.verify-not-command', f=name, line=it['line']))
+        errors.extend(item_problems(it, name, today, cap_chars))
     if cap_items and len(items) > cap_items:
         errors.append(t('todo.too-many', f=name, n=len(items), cap=cap_items))
     return errors
@@ -93,13 +120,33 @@ def mine(seat):
 
 
 def add(seat, title, done_when):
-    """Append an item to a seat's file (governance, for cross-seat work). done_when: 'verify: ...' etc."""
-    f = file_of(seat)
+    """Append an item to a seat's file with one to-do field per line in done_when."""
+    f = file_of(seat, create=False)
     store.managed_path(f, f.parent)
+    fields = [f'  {line}' for line in done_when.splitlines()]
     with store.locked(f):
-        text = f.read_text() if f.exists() else ''
-        store.write_text(f, text.rstrip('\n') + ('\n' if text.strip() else '') + f'- [ ] {title}\n  {done_when}\n',
-                         within=f.parent)
+        text = f.read_text().rstrip('\n') if f.exists() else ''
+        prefix = text + '\n' if text else ''
+        start = len(prefix.splitlines()) + 1
+        name = f'{f.parent.name}/todo.md'
+        if not title.strip() or title.splitlines() != [title]:
+            raise ValueError(t('todo.bad-item', f=name, line=start))
+        seen = set()
+        for line_number, line in enumerate(fields, start + 1):
+            match = FIELD.fullmatch(line)
+            if not match:
+                raise ValueError(t('todo.bad-field', f=name, line=line_number))
+            field = match.group(1)
+            if field in seen:
+                raise ValueError(t('todo.duplicate-field', f=name, line=line_number, field=field))
+            seen.add(field)
+        lines = [f'- [ ] {title}', *fields]
+        item = parse_lines(f, lines, start)[0]
+        problems = item_problems(item, name, date.fromisoformat(store.today()), config.budget('todo_item'))
+        if problems:
+            raise ValueError('\n'.join(problems))
+        file_of(seat)  # record the seat only once the item can be written
+        store.write_text(f, prefix + '\n'.join(lines) + '\n', within=f.parent)
     store.commit(f'todo: {f.parent.name} (added by governance)', 'governance', [f])
 
 
@@ -180,6 +227,7 @@ def check_all(seats=None):
     seen_file = store.state('todo-seen.json')
     seen = store.read_json(seen_file, {})
     stale_days = config.budget('todo_stale_days') or 7
+    today = date.fromisoformat(store.today())
     rows = []
     targets = ((seat_of_file(f), f) for f in all_files()) if seats is None else (
         (seat, file_of(seat, create=False)) for seat in seats)
@@ -191,7 +239,11 @@ def check_all(seats=None):
             key = hashlib.sha1(f"{f}|{it['title']}".encode()).hexdigest()[:16]
             first = seen.setdefault(key, time.time())
             base = dict(file=str(f), seat=seat, title=it['title'][:120])
-            if it.get('verify') and not shell.is_command(it['verify']):
+            due = parse_due(it['due']) if 'due' in it else None
+            if 'due' in it and due is None:
+                message = t('todo.bad-date', f=f'{f.parent.name}/todo.md', line=it['line'])
+                rows.append(dict(base, state='invalid', output=message))
+            elif it.get('verify') and not shell.is_command(it['verify']):
                 rows.append(dict(base, state='invalid', output=it['verify'][:200]))  # a sentence: never run
             elif it.get('verify'):
                 if not approved(it['verify']):
@@ -200,8 +252,8 @@ def check_all(seats=None):
                 code, out = run_verify(it['verify'], seat)
                 state = 'error' if code != 0 else 'open' if out == it.get('open_if', '') else 'changed'
                 rows.append(dict(base, state=state, output=out[-200:]))
-            elif it.get('due'):
-                rows.append(dict(base, state='due' if it['due'] <= store.today() else 'open', output=it['due']))
+            elif due is not None:
+                rows.append(dict(base, state='due' if due <= today else 'open', output=it['due']))
             elif not it.get('waiting') and time.time() - first > stale_days * 86400:
                 rows.append(dict(base, state='stale', output=''))
     store.write_json(seen_file, seen)

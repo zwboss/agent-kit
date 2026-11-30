@@ -16,7 +16,9 @@ Codex and Antigravity, with one shared memory.
   replaces the harnesses' own memory (it switches off Claude Code's auto memory, with your yes, and puts it
   back on uninstall), so there is one memory, not two.
 - **To-dos** say how to tell they are done (a command you approved, a date, or "waiting for the user") and
-  are checked every day. A promise in a reply ("after the build I'll check…") does not end the turn unrecorded.
+  are checked every day. If `due:` is later than the day after tomorrow, use `after: <dependency>` or
+  `waiting: user` to say what the item is waiting for. A promise in a reply ("after the build I'll check…")
+  does not end the turn unrecorded.
 - **Mistakes feed back.** Corrections, blocks, retractions, reverts and repeated work are recorded; a
   governance window finds the root cause, lands a rule with tests, and escalates a mistake that recurs
   (text → reminder → block).
