@@ -228,6 +228,8 @@ claude plugin test plugins/claude-pane
 python3 tests/smoke/run.py          # live, on Claude Code, Codex and Antigravity (a few model calls each)
 ```
 
+Before pushing to a public fork, install the push check once per clone: `sh .githooks/install /path/to/denylist.txt`. The list (one extended regex per line, kept outside the repository) names what must never be published; a push is refused while the list is missing, differs from the sha256 in `.githooks/denylist.sha256`, or any commit pushed matches it.
+
 ## License
 
 MIT

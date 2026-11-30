@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Pre-push check for a public repository: nothing private may be pushed (hosts, accounts, paths, project and
+# window names). Every commit being pushed - its files and its message - is checked against a private word list:
+# one extended regex per line, matched case-insensitively; '#' lines are comments. The list itself never enters
+# the repository.
+#
+#   git config agentkit.denylist   where the list is on this machine (set by .githooks/install)
+#   .githooks/denylist.sha256      sha256 of the list the repository's maintainers use now (optional): a copy that
+#                                  differs is out of date, so nothing is pushed until it is replaced. Whoever changes
+#                                  the list writes its new sha256 here in the same push.
+#
+# A check that cannot run does not pass: no list, an unreadable one or an out-of-date one refuses the push.
+# On a machine where agent-kit has registered windows, every window name must be matched by the list too.
+set -u
+repo=$(git rev-parse --show-toplevel)
+deny=$(git config --get agentkit.denylist || true)
+deny=${deny/#\~/$HOME}
+if [ -z "$deny" ] || [ ! -r "$deny" ]; then
+  echo "pre-push: no private word list (git config agentkit.denylist = '${deny}'); nothing is pushed." >&2
+  echo "          install it with: sh .githooks/install /path/to/denylist.txt" >&2
+  exit 1
+fi
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+have=$(sha256 "$deny")
+pattern=$(grep -v '^#' "$deny" | grep -v '^[[:space:]]*$' | paste -sd'|' -)
+if [ -z "$pattern" ]; then
+  echo "pre-push: the word list $deny is empty; nothing is pushed." >&2
+  exit 1
+fi
+names=$(PYTHONPATH="$repo" python3 -c "
+from agentkit import seats
+for s in seats.registry()['seats']:
+    if s.startswith('name:') and len(s) > 7:
+        print(s[5:])
+" 2>/dev/null || true)
+missing=$(printf '%s\n' "$names" | while IFS= read -r n; do
+  [ -n "$n" ] && ! printf '%s\n' "$n" | grep -qiE "$pattern" && printf '%s\n' "$n"; done)
+if [ -n "$missing" ]; then
+  echo "pre-push: window names the word list does not cover (add them to $deny and update .githooks/denylist.sha256):" >&2
+  printf '  %s\n' $missing >&2
+  exit 1
+fi
+bad=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case $local_sha in *[!0]*) ;; *) continue ;; esac   # a branch being deleted
+  want=$(git show "$local_sha:.githooks/denylist.sha256" 2>/dev/null | tr -d '[:space:]')
+  if [ -n "$want" ] && [ "$want" != "$have" ]; then
+    echo "pre-push: the word list $deny is not the one this repository expects (sha256 $have, wanted $want)." >&2
+    echo "          Copy the current list from the maintainer's machine; if you changed the list, write its sha256" >&2
+    echo "          into .githooks/denylist.sha256 and commit that." >&2
+    exit 1
+  fi
+  case $remote_sha in *[!0]*) range="$remote_sha..$local_sha" ;; *) range="$local_sha" ;; esac
+  git cat-file -e "$remote_sha^{commit}" 2>/dev/null || range="$local_sha"   # remote history this clone has not seen
+  for c in $(git rev-list "$range"); do
+    hits=$( { git grep -n -I -i -E "$pattern" "$c" -- . ':!.githooks/denylist.sha256'
+              git log -1 --format=%B "$c" | grep -n -i -E "$pattern" | sed "s/^/$c:message:/"; } 2>/dev/null)
+    if [ -n "$hits" ]; then
+      echo "pre-push: commit $c has private words; this repository is public:" >&2
+      printf '%s\n' "$hits" | head -5 | cut -c1-160 >&2
+      bad=1
+    fi
+  done
+done
+exit $bad

@@ -1,0 +1,20 @@
+#!/bin/sh
+# Install the pre-push check in this clone:  sh .githooks/install /path/to/denylist.txt
+# It points git at .githooks (so the check follows the repository), records where the private list is, and
+# checks the list against .githooks/denylist.sha256.
+set -eu
+[ $# -eq 1 ] || { echo "usage: sh .githooks/install /path/to/denylist.txt" >&2; exit 2; }
+list=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+[ -r "$list" ] || { echo "install: cannot read $list" >&2; exit 1; }
+top=$(git rev-parse --show-toplevel)
+git -C "$top" config core.hooksPath .githooks
+git -C "$top" config agentkit.denylist "$list"
+chmod +x "$top/.githooks/pre-push"
+if command -v sha256sum >/dev/null 2>&1; then have=$(sha256sum "$list" | cut -d' ' -f1); else have=$(shasum -a 256 "$list" | cut -d' ' -f1); fi
+want=$(tr -d '[:space:]' < "$top/.githooks/denylist.sha256" 2>/dev/null || true)
+echo "pre-push check installed: hooks from .githooks, word list $list"
+if [ -n "$want" ] && [ "$want" != "$have" ]; then
+  echo "but the list is not the one the repository expects (sha256 $have, wanted $want): pushes are refused until it is" >&2
+  exit 1
+fi
+echo "the list matches the repository's (sha256 $have)"

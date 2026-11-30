@@ -148,6 +148,8 @@ claude plugin test plugins/claude-pane
 python3 tests/smoke/run.py          # 在 Claude Code、Codex、Antigravity 上实机跑（每家几次模型调用）
 ```
 
+往公开仓库推送前，每个检出装一次推送前检查：`sh .githooks/install /path/to/denylist.txt`。词表放在仓库外，每行一个扩展正则，列出不能公开的内容；词表缺失、和 `.githooks/denylist.sha256` 里的哈希不一致，或者要推的任何提交命中词表，都拒绝推送。
+
 ## 许可
 
 MIT
