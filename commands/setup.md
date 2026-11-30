@@ -58,3 +58,20 @@ description: Check the installation and guide the user through setup one choice 
    Tell the user what passed and what still needs attention. When the chosen setup checks out, run
    `agent-kit setup --done`. The user can revisit the checklist at any time with `agent-kit setup` or
    mark the guide pending again with `agent-kit setup --reset`.
+
+## Switching levels anytime (1 ↔ 2 ↔ 3)
+
+When the user says “帮我升级成三级”, “降回二级”, or “退回单窗口”, run
+`agent-kit setup --level <1|2|3>` with the requested number. Add `--json` for the same read-only plan
+as structured data. Use the preview to identify the windows and commands for the switch.
+
+| Switch | What to run |
+| --- | --- |
+| 1 → 2 | In the chosen governance window, run `agent-kit seat governance --quote "..."` with the user's exact words. Recommend one global window tagged `journal` for memory review. |
+| 2 → 3 | From governance, run `agent-kit seat new <lead> --lead --adopt <work1,work2>`, or use `seat admit` for an existing lead candidate. Use `seat new <work> --parent <lead>` for a new work window. |
+| 3 → 2 | From governance, run `agent-kit seat flatten`. To demote only one lead, run `agent-kit seat demote <lead>`. |
+| 2 → 1 or 3 → 1 | From governance, run `agent-kit seat governance --clear --quote "..."` with the user's exact request. Level 3 domains are retired in the same registry update. The preview identifies any `policy.json` settings that block the return to Tier 0. |
+
+Downgrading keeps seat memories, to-dos and global norms. Retired domain files stay in their
+original directories, and open domain items move to the governance inbox. Check the result with
+`agent-kit setup --level <number>`.

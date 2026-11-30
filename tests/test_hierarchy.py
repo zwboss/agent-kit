@@ -1,6 +1,7 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -47,6 +48,239 @@ class SetupDepth(Home):
                         self.assertEqual(self.cli('doctor', env=env)[0], 0)
                         self.assertFalse(self.home().exists())
                     self.assertFalse(store.path('domains').exists())
+
+    def test_level_switch_preview_in_both_languages_is_read_only(self):
+        from agentkit import shell
+
+        def snapshot():
+            return {p.relative_to(self.home()): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                    for p in self.home().rglob('*')}
+
+        for current in (1, 2, 3):
+            if current == 2:
+                seats.set_governance('name:control')
+                seats.admit('name:direct')
+                seats.admit('name:review', tags_=['journal'])
+            if current == 3:
+                seats.admit('name:lead', lead=True, adopt=['name:direct'])
+                seats.admit('name:empty-lead', lead=True)
+            before = snapshot()
+            for target in (1, 2, 3):
+                for language, marker in (('en_US.UTF-8', 'Level switch preview'), ('zh_CN.UTF-8', '级别切换预览')):
+                    with self.subTest(current=current, target=target, language=language):
+                        args = ('setup', '--level', str(target))
+                        code, out, err = self.cli(*args, env={'LANG': language})
+                        self.assertEqual(code, 0, err)
+                        self.assertIn(marker, out)
+                        code, out_json, err = self.cli(*args, '--json', env={'LANG': language})
+                        self.assertEqual(code, 0, err)
+                        plan = json.loads(out_json)
+                        self.assertEqual((plan['level'], plan['target_level']), (current, target))
+                        self.assertEqual(plan['tier'], int(current > 1))
+                        self.assertEqual(plan['governance_id'], 'name:control' if current > 1 else None)
+                        commands = [cmd for step in plan['steps'] for cmd in step['commands']]
+                        if current == target:
+                            self.assertEqual(commands, [])
+                            self.assertIn('Already at level' if language.startswith('en') else '已处于', out)
+                        elif target == 1:
+                            self.assertEqual(commands, ['agent-kit seat governance --clear --quote "..."'])
+                        elif current == 3:
+                            self.assertIn('agent-kit seat flatten', commands)
+                            self.assertIn('agent-kit seat demote name:empty-lead', commands)
+                            self.assertEqual({d['seat_id']: d['seats'] for d in plan['domains']},
+                                             {'name:lead': 1, 'name:empty-lead': 0})
+                        elif current == 2:
+                            self.assertEqual([seat['id'] for seat in plan['direct_work_seats']], ['name:direct'])
+                            self.assertEqual(len([c for c in commands if '--adopt' in c]), 2)
+                        else:
+                            self.assertIn('agent-kit seat governance --quote "..."', commands)
+                            self.assertTrue(any('--tags journal' in c for c in commands))
+                        self.assertTrue(shell.read_only(f'agent-kit setup --level {target} --json'))
+                        self.assertTrue(shell.read_only(f'agent-kit setup --json --level={target}'))
+            self.assertEqual(snapshot(), before)
+            if current == 1:
+                self.assertFalse(self.home().exists())
+        for option in ('--done', '--skip', '--reset'):
+            self.assertEqual(self.cli('setup', '--level', '2', option)[0], 2)
+            self.assertFalse(shell.read_only(f'agent-kit setup --level 2 {option}'))
+
+    def test_setup_preview_does_not_create_bytecode_in_a_fresh_checkout(self):
+        checkout = self.tmp / 'checkout'
+        for part in ('agentkit', 'bin', 'policy'):
+            shutil.copytree(store.REPO / part, checkout / part, ignore=shutil.ignore_patterns('__pycache__'))
+        result = subprocess.run([str(checkout / 'bin' / 'agent-kit'), 'setup', '--level', '3', '--json'],
+                                capture_output=True, text=True, cwd=self.project)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(checkout.rglob('__pycache__')), [])
+        self.assertFalse(self.home().exists())
+
+
+class LevelSwitches(Home):
+    def start(self, name):
+        with mock.patch.dict(os.environ, {'AGENT_KIT_SEAT': name}):
+            self.assertEqual(self.run_hook('claude', self.claude('SessionStart', name, source='startup'))[2], 0)
+
+    def say(self, name, words):
+        self.run_hook('claude', self.claude('UserPromptSubmit', name, prompt=words))
+
+    def seat(self, *args, sid='control', code=0):
+        result, out, err = self.cli('seat', *args, env={'CLAUDE_CODE_SESSION_ID': sid})
+        self.assertEqual(result, code, out + err)
+        return out + err
+
+    def appoint_governance(self):
+        words = 'Make this the governance window'
+        self.say('control', words)
+        self.seat('governance', '--quote', words)
+        self.assertEqual(seats.governance(), 'name:control')
+        self.assertEqual(seats.tier(), 1)
+
+    def test_all_transitions_keep_data_and_allow_reupgrade(self):
+        names = ('control', 'work-a', 'work-b', 'lead-b', 'review')
+        for name in names:
+            self.start(name)
+        self.assertEqual(seats.tier(), 0)
+        self.appoint_governance()  # 1 -> 2
+        self.seat('admit', 'review', '--tags', 'journal')
+        self.seat('new', 'lead-a', '--lead', '--name', 'Lead A', '--duty', 'Review supplies', '--adopt', 'work-a')
+        self.start('lead-a')
+        self.seat('admit', 'lead-b', '--lead', '--adopt', 'work-b')  # 2 -> 3
+        domain_a, domain_b = (seats.lead_domain(f'name:lead-{letter}') for letter in ('a', 'b'))
+        old_epoch = seats.membership('name:work-a')[1]
+        self.assertEqual(session.load('work-a')['domain_epoch'], old_epoch)
+        self.assertEqual(session.load('work-b')['domain'], domain_b)
+        self.assertEqual({seats.domain('name:work-a'), seats.domain('name:work-b')}, {domain_a, domain_b})
+
+        saved = [norms.global_file(), memory.global_dir() / 'fact.md']
+        for name in (*names, 'lead-a'):
+            saved.extend([memory.seat_dir('name:' + name) / 'fact.md', todo.file_of('name:' + name)])
+        saved.extend(memory.domain_home(domain_id) / filename for domain_id in (domain_a, domain_b)
+                     for filename in ('norms.md', 'memory/fact.md', 'rules/check.py'))
+        for p in saved:
+            store.write_text(p, f'Fixture for {p.name}\n')
+        contents = {p: p.read_bytes() for p in saved}
+        inbox_a = govern.add('proposal', 'Open in domain A', 'name:work-a')
+        inbox_b = govern.add('proposal', 'Open in domain B', 'name:work-b')
+        confirmation = govern.add('confirm', 'Pending rule approval', 'name:lead-a')
+        closed = govern.add('proposal', 'Already closed', 'name:work-a')
+        govern.close(closed, 'reason', 'already resolved')
+
+        self.seat('demote', 'lead-a', sid='lead-b', code=1)
+        self.seat('flatten', sid='work-a', code=1)
+        self.seat('demote', 'lead-a')
+        self.assertEqual(seats.membership('name:work-a'), ('', ''))
+        self.assertNotEqual(seats.registry()['seats']['name:work-a']['domain_epoch'], old_epoch)
+        self.assertEqual(session.load('work-a')['domain'], '')
+        self.assertEqual(session.load('lead-a')['domain'], '')
+        self.assertEqual(seats.domain('name:work-b'), domain_b)
+        lead_a = seats.registry()['seats']['name:lead-a']
+        self.assertEqual((lead_a['name'], lead_a['duty']), ('Lead A', 'Review supplies'))
+        routes = {item['id']: item['handler'] for item in govern.inbox()['items']}
+        self.assertEqual((routes[inbox_a], routes[inbox_b], routes[closed]), ('governance', domain_b, domain_a))
+        self.assertEqual(routes[confirmation], 'governance')
+        self.assertEqual(govern.close(confirmation, 'done', 'The domain has been archived.',
+                                      actor=('name:control', 'control')), '')
+
+        self.seat('admit', 'lead-a', '--lead', '--adopt', 'work-a')
+        new_a = seats.domain('name:work-a')
+        self.assertNotEqual(new_a, domain_a)
+        inbox_new = govern.add('proposal', 'Open in the new domain', 'name:work-a')
+        self.seat('flatten')  # 3 -> 2 with both leads active
+        reg = seats.registry()
+        self.assertFalse(any(v.get('leads_domain') or v.get('parent_domain') for v in reg['seats'].values()))
+        self.assertEqual(set(reg['retired_domains']), {domain_a, domain_b, new_a})
+        self.assertEqual(seats.reviewer(reg), 'name:review')
+        routes = {item['id']: item['handler'] for item in govern.open_items()}
+        self.assertEqual([routes[i] for i in (inbox_a, inbox_b, inbox_new)], ['governance'] * 3)
+
+        words = '退回单窗口'
+        self.say('control', words + '？请先解释影响。')
+        self.seat('governance', '--clear', '--quote', words, code=1)
+        for other in ('Please downgrade to level 2', '我们不取消总控'):
+            self.say('control', other)
+            self.seat('governance', '--clear', '--quote', other, code=1)
+        self.say('work-a', words)
+        self.seat('governance', '--clear', '--quote', words, sid='work-a', code=1)
+        self.say('control', words)
+        self.seat('governance', '--clear', '--quote', words)  # 2 -> 1
+        reg = seats.registry()
+        self.assertEqual((reg['governance'], reg['governance_sessions'], seats.tier()), ('', [], 0))
+        self.assertTrue(reg['tier0_cleared'])
+        self.appoint_governance()
+        self.assertNotIn('tier0_cleared', seats.registry())
+        self.seat('admit', 'lead-a', '--lead', '--adopt', 'work-a,work-b')
+        domain_last = seats.domain('name:work-b')
+        self.assertNotIn(domain_last, {domain_a, domain_b, new_a})
+        inbox_last = govern.add('proposal', 'Pending during clear', 'name:work-b')
+        words = 'Please clear governance and return to single-window use'
+        self.say('control', words)
+        self.seat('governance', '--clear', '--quote', words)  # 3 -> 1
+        self.assertEqual(seats.tier(), 0)
+        self.assertIn(domain_last, seats.registry()['retired_domains'])
+        self.assertEqual(session.load('work-b')['domain'], '')
+        self.assertEqual(next(item['handler'] for item in govern.open_items() if item['id'] == inbox_last), 'governance')
+        self.assertEqual({p: p.read_bytes() for p in saved}, contents)
+        self.appoint_governance()
+        self.seat('admit', 'lead-b', '--lead', '--adopt', 'work-b')
+        self.assertEqual(self.cli('doctor')[0], 0)
+
+    def test_adopt_rolls_back_every_change_for_an_invalid_target(self):
+        self.start('control')
+        self.appoint_governance()
+        self.seat('new', 'journal', '--tags', 'journal')
+        self.seat('new', 'other-lead', '--lead')
+        self.seat('new', 'other-child', '--parent', 'other-lead')
+        self.seat('new', 'work-a', '--scope', str(self.project))
+        self.seat('new', 'work-b', '--scope', str(self.tmp / 'elsewhere'))
+        self.seat('new', 'lead', '--name', 'Original', '--duty', 'Original duty')
+        self.start('work-a')
+        path = store.path(seats.REGISTRY)
+        before, membership = path.read_bytes(), session.load('work-a')
+        for bad in ('work-b', 'control', 'journal', 'other-lead', 'other-child', 'lead', 'missing'):
+            with self.subTest(target=bad):
+                out = self.seat('admit', 'lead', '--lead', '--name', 'New name', '--scope', str(self.project),
+                                '--adopt', f'work-a,{bad}', code=1)
+                self.assertIn(f'cannot adopt name:{bad}', out)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(session.load('work-a'), membership)
+        self.seat('new', 'new-lead', '--lead', '--adopt', 'work-a,missing', code=1)
+        self.seat('admit', 'lead', '--adopt', 'work-a', code=1)
+        self.assertEqual(path.read_bytes(), before)
+        self.seat('admit', 'lead', '--lead', '--adopt', 'work-a')
+        self.seat('admit', 'lead', '--lead', '--adopt', 'work-b')
+        self.assertEqual(seats.domain('name:work-a'), seats.domain('name:work-b'))
+
+    def test_policy_blockers_leave_governance_and_domains_unchanged(self):
+        self.start('control')
+        self.appoint_governance()
+        self.seat('new', 'lead', '--lead')
+        words = 'Please return to single-window use'
+        self.say('control', words)
+        path = store.path(seats.REGISTRY)
+        before = path.read_bytes()
+        for values, keys in (({'strict': True}, ['strict']),
+                             ({'governance_seat': 'control'}, ['governance_seat', 'strict']),
+                             ({'strict': False}, ['governance_seat'])):
+            self.policy(**values)
+            out = self.seat('governance', '--clear', '--quote', words, code=1)
+            self.assertIn(', '.join(keys), out)
+            code, out, err = self.cli('setup', '--level', '1', '--json')
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)['blockers'], keys)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_human_clear_preserves_an_empty_intentionally_cleared_registry(self):
+        from agentkit import cli
+        # Historical governance evidence can outlive the last registered seat.
+        store.ensure_repo()
+        store.write_json(store.path(seats.REGISTRY), {'governance': 'name:old', 'seats': {}})
+        store.commit('fixture', paths=[store.path(seats.REGISTRY)])
+        with mock.patch.object(cli, 'human', return_value=True), mock.patch('builtins.print'):
+            self.assertEqual(cli.main(['seat', 'governance', '--clear']), 0)
+        self.assertEqual(seats.registry()['seats'], {})
+        self.assertEqual(seats.tier(), 0)
+        self.start('control')
+        self.appoint_governance()
 
 
 class Hierarchy(Home):
@@ -130,8 +364,8 @@ class Hierarchy(Home):
                    f'examples: {json.dumps({"block": [sample], "pass": ["echo ordinary"]})}\n---\n{note}\n')
         return path, content
 
-    def bash(self, sid, command, event='PreToolUse'):
-        return self.run_hook('claude', self.claude(event, sid, tool_name='Bash', tool_input={'command': command}))
+    def bash(self, sid, command, event='PreToolUse', *, cwd=None):
+        return self.run_hook('claude', self.claude(event, sid, cwd, tool_name='Bash', tool_input={'command': command}))
 
     def test_domain_rule_runtime_and_try_use_the_seats_domain(self):
         path, content = self.domain_rule(memory.domain_dir(self.rank_domain))
@@ -958,6 +1192,8 @@ class Hierarchy(Home):
             store.write_text(p, text)
             files[name] = p
         for message, quote in (('Should we reject rule-b?', 'reject rule-b'),
+                               ('For rule-b, should we reject rule-b? Please explain the trade-offs.', 'reject rule-b'),
+                               ('For rule-b, should we reject rule-b？ Please explain.', 'reject rule-b'),
                                ('Can we reject rule-b', 'reject rule-b'),
                                ('Will you reject rule-b', 'reject rule-b'),
                                ('是否驳回 rule-b', '驳回 rule-b'),
@@ -971,15 +1207,24 @@ class Hierarchy(Home):
         self.denied('rl', 'memory', 'reject', 'rule-b', 'rule-c', '--quote', message)
         self.denied('rl', 'memory', 'reject', 'rule-a', 'rule-b', '--quote', message)
         self.assertTrue(all(p.is_file() for p in files.values()))
+        for message in ('Please reject rule-a and keep rule-b.', '请驳回 rule-a，并保留 rule-b。'):
+            self.prompt('rl', message)
+            self.denied('rl', 'memory', 'reject', 'rule-b', '--quote', message)
+            self.denied('rl', 'memory', 'reject', 'rule-a', 'rule-b', '--quote', message)
+            self.assertTrue(all(p.is_file() for p in files.values()))
+        message = 'Please reject rule-a and keep rule-b.'
+        self.prompt('rl', message)
         self.ok('rl', 'memory', 'reject', 'rule-a.md', '--quote', message)
         self.assertFalse(files['rule-a'].exists())
+        self.assertTrue(files['rule-b'].exists())
         for action, message, quote in (('approve', 'Can we approve the check', 'approve the check'),
                                        ('governance', 'Should we set the governance seat?', 'governance seat'),
                                        ('confirm', 'Confirm rule-b, 可以吗', 'Confirm rule-b')):
             self.prompt('rl', message)
             self.assertFalse(govern.user_said(quote, 'name:ranklist-lead', action=action, session='rl'))
-        self.prompt('rl', 'Confirm rule-b and RULE-C together')
-        self.ok('rl', 'memory', 'confirm', 'rule-b', 'rule-c', '--quote', 'Confirm rule-b and RULE-C together')
+        message = 'Confirm rule-b and confirm RULE-C together'
+        self.prompt('rl', message)
+        self.ok('rl', 'memory', 'confirm', 'rule-b', 'rule-c', '--quote', message)
         confirmed = store.read_json(store.path(*govern.CONFIRMED))
         self.assertIn(f'{self.rank_domain}:rule-b', confirmed)
         self.assertIn(f'{self.rank_domain}:rule-c', confirmed)
@@ -1014,6 +1259,11 @@ class Hierarchy(Home):
             self.assertEqual(self.bash('rl', command)[2], 2, command)
         glob = self.claude('PreToolUse', 'rl', tool_name='Glob', tool_input={'pattern': str(sibling_domain / '*.md')})
         self.assertEqual(self.run_hook('claude', glob)[2], 2)
+        for root, expected in ((sibling_domain, 2), (peer_memory, 2), (own_domain, 0), (own_memory, 0)):
+            _, err, code = self.bash('rl', "rg '/internal/api'", cwd=root)
+            self.assertEqual(code, expected, (root, err))
+            payload = self.claude('PreToolUse', 'rl', root, tool_name='Glob', tool_input={'pattern': '**/*.md'})
+            self.assertEqual(self.run_hook('claude', payload)[2], expected, root)
         for path in (own_domain, own_memory, memory.global_dir(), norms.global_file(), child_todo):
             _, err, code = self.bash('rl', f'rg phrase {shlex.quote(str(path))}')
             self.assertEqual(code, 0, err)
@@ -1060,13 +1310,16 @@ class Hierarchy(Home):
         home, parent, backup = (shlex.quote(str(p)) for p in (self.home(), self.home().parent, self.tmp / 'backup'))
         commands = (f'mv {home} {backup}', f'mv {parent} {backup}', f'rm -rf {home}',
                     f'rmdir {parent}', f'chmod 000 {home}', f'chown nobody {parent}',
-                    f'ln -sfn {backup} {home}', f'rm -rf {parent}/.agent-*')
+                    f'ln -sfn {backup} {home}', f'rm -rf {parent}/.agent-*', f'find {home} -delete',
+                    f'find {parent} -name "*.tmp" -delete', f'cd {home} && find . -delete',
+                    f'find {home} "(" -name "*.tmp" -delete ")"')
         for sid in ('unscoped-ancestor', 'control'):
             for command in commands:
                 _, err, code = self.bash(sid, command)
                 self.assertEqual(code, 2, command)
                 self.assertIn('AK-internal-files', err)
             self.assertEqual(self.bash(sid, f'ls {home}')[2], 0)
+            self.assertNotIn('AK-internal-files', self.bash(sid, f'find {home} -print')[1])
 
     def test_non_governance_hook_blocks_forged_hooks_and_session_overrides(self):
         for command in ('cat fixture.json | agent-kit hook --harness claude',
@@ -1131,10 +1384,10 @@ class Hierarchy(Home):
         self.ok('control', 'doctor')
 
     def test_shell_path_rules_match_globs_with_existing_and_missing_targets(self):
-        folder = self.rank / 'records'
+        folder = self.rank / 'client records'
         folder.mkdir()
         match = (folder / 'only.csv').resolve()
-        glob = shlex.quote(str(folder.resolve())) + '/*.csv'
+        glob = shlex.quote(str(folder.resolve()) + '/') + '*.csv'
         p, text = self.domain_rule(memory.domain_dir(self.rank_domain), name='glob-record',
                                    sample=f'cat {glob}')
         text = text.replace('  pattern: domain-demo\n', f'  paths: {json.dumps([str(match)])}\n')
@@ -1142,10 +1395,13 @@ class Hierarchy(Home):
         for present in (False, True):
             if present:
                 match.write_text('fixture')
-            _, err, code = self.bash('rank-child', f'cat {glob}')
-            self.assertEqual(code, 2, err)
-            self.assertIn('glob-record', err)
-        self.assertEqual(self.bash('rank-child', f'cat {folder.resolve()}/*.txt')[2], 0)
+            for command, cwd in ((f'cat {glob}', self.project), ('cat *.csv', folder),
+                                 (f'cd {shlex.quote(str(folder))} && cat *.csv', self.project)):
+                _, err, code = self.bash('rank-child', command, cwd=cwd)
+                self.assertEqual(code, 2, err)
+                self.assertIn('glob-record', err)
+        self.assertEqual(self.bash('rank-child', 'cat *.csv', cwd=self.project)[2], 0)
+        self.assertEqual(self.bash('rank-child', 'cat *.txt', cwd=folder)[2], 0)
         self.assertEqual(self.bash('rank-child', 'echo unrelated')[2], 0)
 
         regex_rule, text = self.domain_rule(memory.domain_dir(self.rank_domain), name='glob-regex', sample=f'cat {glob}')

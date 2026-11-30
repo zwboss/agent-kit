@@ -9,4 +9,10 @@ while [ -L "$src" ]; do
 done
 root=$(cd -P "$(dirname "$src")/.." && pwd -P)
 py=${AGENT_KIT_PYTHON:-$(command -v python3 || echo /usr/bin/python3)}
-exec "$py" -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0] = "agent-kit"; import agentkit.__main__' "$root" "$@"
+exec "$py" -I -c '
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+sys.argv[0] = "agent-kit"
+sys.dont_write_bytecode = sys.argv[1:2] == ["setup"]
+import agentkit.__main__
+' "$root" "$@"

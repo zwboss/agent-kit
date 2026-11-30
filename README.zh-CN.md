@@ -52,6 +52,20 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 
 在 Claude Code 中用 `/agent-kit:setup` 可以逐步配置，也可以直接请 agent 引导。随时可用 `agent-kit setup --skip` 跳过引导。
 
+### 随时切换级别（1 ↔ 2 ↔ 3）
+
+可以直接在窗口里说「帮我升级成三级」「降回二级」或「退回单窗口」。用
+`agent-kit setup --level <1|2|3>` 预览切换步骤，把占位符换成目标级别数字即可。加上 `--json` 可查看结构化计划。
+
+| 切换 | 操作 |
+| --- | --- |
+| 1 → 2 | 在选定窗口运行 `agent-kit seat governance --quote "..."`，引用你指定总控的原话。建议配一个带 `journal` 标签的全局记忆巡检窗口。 |
+| 2 → 3 | 由总控运行 `agent-kit seat new <主管> --lead --adopt <工作窗口1,工作窗口2>`。任命已有窗口时用 `seat admit`。 |
+| 3 → 2 | 由总控运行 `agent-kit seat flatten` 撤销所有主管角色。只撤销一个主管时用 `agent-kit seat demote <主管>`。 |
+| 2 → 1 或 3 → 1 | 由总控运行 `agent-kit seat governance --clear --quote "..."`，引用你要求退回单窗口的原话。你也可以在终端亲自确认。命令会同时撤销现有主管角色，预览会列出阻止退回单窗口的 `policy.json` 设置。 |
+
+降级会保留各窗口的记忆、待办和全局规范。停用领域的文件留在原目录，领域待处理事项转入总控收件箱。
+
 `init --plan` 和 `init --dry-run` 什么都不写；不在终端里运行时要带 `--yes` 并写明答案，有一步失败就返回非零。重复接管不会重复导入。`agent-kit uninstall` 会把 `~/.claude/settings.json` 逐字节恢复成安装前的样子（安装后别人改过的话，只撤掉 agent-kit 加的部分），把接管过的规范文件恢复成原样（你之后另加的内容保留）。
 
 **机器上已经有自己的一套**（自己的钩子脚本、共用的待办文件、定时自检）也用同一条命令迁过来：把你的 `policy.json`、`config.json` 和 `rules/` 放在一个配置目录里，运行 `agent-kit init --profile 目录`。策略里的 `adopt` 写明要接管什么：

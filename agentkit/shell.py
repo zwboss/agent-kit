@@ -252,6 +252,12 @@ def commands(cmd, depth=0):
 
     while i < len(tokens):
         tok = tokens[i]
+        if tok in ('(', ')'):
+            unwrapped = _unwrap(argv)
+            if unwrapped and os.path.basename(unwrapped[0]) == 'find':
+                argv.append(tok)  # quoted or escaped grouping in a find expression
+                i += 1
+                continue
         if tok and set(tok) <= OPS | {'\n'}:
             op = tok.replace('\n', '')
             if op in REDIRECTS:
@@ -488,7 +494,9 @@ def simple_read_only(c, extra=()):
     if name == 'agent-kit':
         sub = w[1:3]
         if sub[:1] == ['setup']:
-            return all(a in ('--json', '-h', '--help') for a in w[2:])
+            args = [a for a in w[2:] if a not in ('--json', '-h', '--help')]
+            return not args or args in (['--level', '1'], ['--level', '2'], ['--level', '3'],
+                                        ['--level=1'], ['--level=2'], ['--level=3'])
         return (sub[:1] in (['status'], ['doctor'], ['rules'], ['help'], ['--help'], ['version'], ['activity'], ['watch'], ['journal'])
                 or sub in (['inbox'], ['inbox', 'list'], ['inbox', 'show'], ['seat'], ['seat', 'list'], ['memory'],
                            ['memory', 'list'], ['memory', 'lint'], ['todo'], ['todo', 'list'], ['todo', 'lint'], ['norms'],
@@ -609,7 +617,7 @@ DEFAULT_READ_CWD = {'ls', 'find', 'rg', 'ag', 'ack', 'tree', 'du'}
 
 
 def mentioned_paths(c, cwd=''):
-    """Paths a simple command names (its arguments with a slash or a dot-name, and redirection targets; not the
+    """Paths a simple command names (arguments with a slash, dot-name or glob, and redirection targets; not the
     program itself), made absolute against `cwd`. Heredoc text counts too: a script fed to python or a shell may
     write anything it names."""
     found = []
@@ -618,14 +626,14 @@ def mentioned_paths(c, cwd=''):
     raw = re.sub(r'\w+://\S+', ' ', text.replace(c.argv[0], ' ', 1) if c.argv else text)  # not the program, not a URL
     raw = re.sub(r'\$\([^)]*\)|`[^`]*`|[<>]\([^)]*\)', ' ', raw)  # a substitution is checked as a command of its own
     raw = re.sub(r'\S*\$\{?\w\S*', ' ', os.path.expandvars(raw))  # a word with a variable nothing resolves names no path
-    # a quoted argument with spaces is text (a command for watch, a message): the paths in it come from the scan below
+    # shlex keeps a quoted prefix and adjoining glob in one argument, even when the prefix contains spaces.
     tokens = [a for a in c.argv[1:] if '://' not in a and '$(' not in a and '`' not in a and '<(' not in a
-              and not re.search(r'\s', a)] + \
+              and (glob.has_magic(a) or not re.search(r'\s', a))] + \
         [t for _, t in c.redirects] + \
         re.findall(r'[~\w./-]*/[\w.@+-]+(?:/[\w.@+-]*)*', raw)
     for w in tokens:
         for part in re.split(r'[=:,]', w) if not w.startswith('/') else [w]:
-            if '/' in part or re.fullmatch(r'\.?[\w-]+\.(?:md|jsonl?|py|toml|ya?ml|txt|sh)', part):
+            if '/' in part or glob.has_magic(part) or re.fullmatch(r'\.?[\w-]+\.(?:md|jsonl?|py|toml|ya?ml|txt|sh)', part):
                 found.append(absolute(part, cwd))
     return [p for p in dict.fromkeys(found) if p]
 
@@ -664,7 +672,7 @@ def search_roots(c, cwd, named):
             if word.startswith('-') or word in ('!', '(', ')'):
                 break
             roots.append(absolute(word, cwd))
-        return roots or [cwd]
+        return roots or [absolute('.', cwd)]
     if c.name not in ('rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack'):
         return named or [cwd]
 
@@ -691,7 +699,7 @@ def search_roots(c, cwd, named):
         else:
             operands.append(arg)
     roots = operands if has_pattern else operands[1:]
-    return [p for arg in roots if arg != '-' for p in [absolute(arg, cwd)] if p] if roots else [cwd]
+    return [p for arg in roots if arg != '-' for p in [absolute(arg, cwd)] if p] if roots else [absolute('.', cwd)]
 
 
 def recursive_follows_links(c):
@@ -771,6 +779,8 @@ def touched(c, cwd=''):
         return redirected, []  # reading code, a variable assignment: nothing written but by redirection
     if c.name == 'git':
         return write_targets(c, cwd) + redirected, []  # its repository; a commit message is text
+    if c.name == 'find' and '-delete' in c.argv[1:]:
+        return search_roots(c, cwd, []) + redirected, []  # any entry under the search roots may be removed
     named = python_targets(c, cwd)
     if named is not None:
         return named + redirected, []

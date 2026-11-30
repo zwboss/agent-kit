@@ -20,7 +20,7 @@ def patch_lines(patch):
 SHELL = ('Bash', 'shell', 'local_shell', 'exec_command', 'unified_exec', 'container.exec')
 
 
-def to_tool(name, inp):
+def to_tool(name, inp, cwd=''):
     inp = inp or {}
     if name in SHELL or (name not in claude.WRITE and ('command' in inp or 'cmd' in inp)
                          and 'Begin Patch' not in shell_text(inp.get('command', ''))):
@@ -31,14 +31,14 @@ def to_tool(name, inp):
         t = tool(name, 'write', paths=patch_paths(str(patch)), text=added)
         t['old'] = removed
         return t
-    return claude.to_tool(name, inp)
+    return claude.to_tool(name, inp, cwd)
 
 
 def parse(data):
     e = claude.parse(data)
     e['harness'] = 'codex'
     if e['event'] in ('before_tool', 'after_tool'):
-        e['tool'] = to_tool(data.get('tool_name', ''), data.get('tool_input'))
+        e['tool'] = to_tool(data.get('tool_name', ''), data.get('tool_input'), e['cwd'])
         if e['event'] == 'after_tool':
             e['tool']['response'] = data.get('tool_response')
     if e['event'] == 'turn_stop':

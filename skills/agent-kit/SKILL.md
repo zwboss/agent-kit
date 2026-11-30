@@ -244,5 +244,24 @@ keep what matters, after the user picks), `/agent-kit:todo`, `/agent-kit:review`
 6. Check the selected setup with `agent-kit doctor`, then run `agent-kit setup --done`. The user can view
    progress anytime with `agent-kit setup` or mark the guide pending again with `agent-kit setup --reset`.
 
+## Switching levels anytime (1 ↔ 2 ↔ 3)
+
+For a request such as “帮我升级成三级”, “降回二级”, or “退回单窗口”, read
+`agent-kit setup --level <1|2|3> --json` with the requested number and follow the plan from the
+appropriate window.
+
+- **1 → 2.** In the chosen governance window, run `agent-kit seat governance --quote "..."` with
+  the user's exact words. Recommend one global `journal` window for memory review.
+- **2 → 3.** From governance, run `agent-kit seat new <lead> --lead --adopt <work1,work2>`.
+  Use `seat admit` to appoint an existing window. Choose direct work seats within the lead's scope.
+- **3 → 2.** From governance, use `agent-kit seat flatten` for all domains or
+  `agent-kit seat demote <lead>` for one. A demoted lead and its work seats become direct work seats.
+- **2 → 1 or 3 → 1.** From governance, run `agent-kit seat governance --clear --quote "..."` with
+  the user's exact request to return to single-window use. This also demotes all active leads.
+  The preview shows whether `policy.json` pins governance through `governance_seat` or `strict`.
+
+Downgrading preserves seat memories, to-dos and global norms. Retired domain files stay under
+`~/.agent-kit/domains/<id>/`, and open domain items move to the governance inbox.
+
 `agent-kit off --quote "<user's words>"` pauses the current work session. The governance seat can pause
 the current project or use `--all`. Run it on the user's request.

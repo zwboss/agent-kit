@@ -205,13 +205,13 @@ def fixed_part(pattern):
 
 def shell_writes_to(cmd, patterns, cwd=''):
     """A simple command that is not read-only names a path matching one of the patterns."""
-    for c in shell.commands(cmd):
-        if shell.simple_read_only(c, tuple(config.policy().get('read_commands_extra') or [])):
+    for c, here in shell.walk(cmd, cwd):
+        if c.remote or shell.simple_read_only(c, tuple(config.policy().get('read_commands_extra') or [])):
             continue
-        named = shell.touched_paths(c, cwd)
+        named = shell.touched_paths(c, here)
         for g in patterns:
             frag = fixed_part(g)
-            if any(path_matches(p, g) for p in named) or (c.opaque and len(frag) >= 3 and frag in c.raw):
+            if any(shell_path_matches(p, g) for p in named) or (c.opaque and len(frag) >= 3 and frag in c.raw):
                 return True
     return False
 

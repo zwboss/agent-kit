@@ -11,7 +11,7 @@ WRITE = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')
 READ = ('Read', 'Glob', 'Grep', 'LS')
 
 
-def to_tool(name, inp):
+def to_tool(name, inp, cwd=''):
     inp = inp or {}
     if name == 'Bash':
         return tool(name, 'shell', command=str(inp.get('command', '')))
@@ -25,6 +25,8 @@ def to_tool(name, inp):
     if name in READ:
         base = inp.get('file_path') or inp.get('path') or ''
         pattern = inp.get('pattern') if name == 'Glob' else ''
+        if name == 'Glob' and not base:
+            base = cwd
         paths = [base] if base else []
         if isinstance(pattern, str) and '/' in pattern:
             paths.append(os.path.join(base, pattern))
@@ -59,7 +61,7 @@ def parse(data):
     elif ev == 'user_turn':
         e['prompt'] = data.get('prompt', '')
     elif ev in ('before_tool', 'after_tool'):
-        e['tool'] = to_tool(data.get('tool_name', ''), data.get('tool_input'))
+        e['tool'] = to_tool(data.get('tool_name', ''), data.get('tool_input'), e['cwd'])
         if ev == 'after_tool':
             e['tool']['response'] = data.get('tool_response')
     elif ev == 'turn_stop':

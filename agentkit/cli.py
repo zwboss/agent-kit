@@ -241,6 +241,10 @@ def cmd_error(a):
 def cmd_seat(a):
     actor = caller()
     me, sid = actor
+    if a.adopt is not None and (a.action not in ('new', 'admit') or not a.lead):
+        raise ValueError('--adopt requires seat new or seat admit with --lead')
+    if a.clear and (a.action != 'governance' or a.seat or a.name is not None):
+        raise ValueError('--clear requires seat governance without a seat or --name')
     if a.action in (None, 'list'):
         reg = seats.registry()
         gov = seats.governance()
@@ -267,7 +271,15 @@ def cmd_seat(a):
                        ref=me, dedupe=f'admit:{me}', session=sid)
         print(t('cli.done'))
         return 0
-    if a.action == 'governance':  # the user names the governance seat: tier 1 from now on
+    if a.action == 'governance':
+        if a.clear:
+            terminal = human()
+            if not terminal and not govern.user_said(a.quote, me, action='clear-governance', session=sid or None):
+                print(t('cli.need-user-quote', action=t('action.clear-governance')))
+                return 1
+            seats.downgrade(clear=True, actor=None if terminal else actor)
+            print(t('seat.governance-cleared'))
+            return 0
         seat = resolve_seat(a.seat) if a.seat else me
         if not human():
             if seats.governance():
@@ -277,6 +289,12 @@ def cmd_seat(a):
                 return 1
         seats.set_governance(seat, session_id=sid if seat == me else '', name=a.name, actor=actor)
         print(t('seat.governance-set', seat=seats.label(seat)))
+        return 0
+    if a.action == 'flatten':
+        if a.seat:
+            raise ValueError('seat flatten applies to all leads and takes no seat ID')
+        seats.downgrade(actor=actor)
+        print(t('cli.done'))
         return 0
     ref = a.seat or ''
     if not ref:
@@ -296,9 +314,12 @@ def cmd_seat(a):
             raise ValueError('--replace requires --lead')
         if a.session and (not a.lead or not seat.startswith('dir:')):
             raise ValueError('--session must identify a known session of the directory lead')
+        adopt = [child.strip() for child in a.adopt.split(',')] if a.adopt is not None else []
+        if '' in adopt:
+            raise ValueError('--adopt requires comma-separated seat IDs')
         seats.admit(seat, a.duty or '', tags, by=me, scope_=scope, read_scope_=reads,
                     session_id=a.session or '', name=a.name, actor=actor, lead=a.lead, parent=parent,
-                    replace=resolve_seat(a.replace) if a.replace else '')
+                    replace=resolve_seat(a.replace) if a.replace else '', adopt=tuple(map(resolve_seat, adopt)))
         if a.action == 'admit':
             govern_close_admit(seat, actor)
         else:
@@ -334,6 +355,8 @@ def cmd_seat(a):
         g = seats.governance()
         if g:
             todo.reassign(seat, g)
+    elif a.action == 'demote':
+        seats.downgrade(seat, actor=actor)
     elif a.action == 'duty':
         seats.admit(seat, a.duty or '', by=me, scope_=scope, read_scope_=reads, actor=actor, name=a.name)
     elif a.action == 'move':
@@ -458,7 +481,7 @@ def cmd_memory(a):
             spec = memory.read_rule(p)
             if spec is None:
                 raise ValueError(f'{name}: not a declarative rule')
-            if not terminal and not govern.rule_named(source[2], spec['id'], p.stem):
+            if not terminal and not govern.rule_action_named(source[2], a.action, spec['id'], p.stem):
                 raise ValueError(t('cli.quote-rule-name', rule=p.stem))
             selected[p] = spec
         done = []
@@ -791,6 +814,7 @@ def run(argv=None):
     setup.add_argument('--done', dest='action', action='store_const', const='done', help=t('setup.done-help'))
     setup.add_argument('--skip', dest='action', action='store_const', const='skipped', help=t('setup.skip-help'))
     setup.add_argument('--reset', dest='action', action='store_const', const='pending', help=t('setup.reset-help'))
+    setup.add_argument('--level', type=int, choices=(1, 2, 3), help=t('setup.level-help'))
     sub.add_parser('uninstall')
     sub.add_parser('doctor')
     sub.add_parser('status')
@@ -817,13 +841,15 @@ def run(argv=None):
     p.add_argument('--text', default='')
     p = sub.add_parser('seat')
     p.add_argument('action', nargs='?', choices=['list', 'admit', 'approve', 'drop', 'duty', 'governance', 'new', 'propose-duty',
-                                                 'rename', 'move'])
+                                                 'rename', 'move', 'demote', 'flatten'])
     p.add_argument('seat', nargs='?')
     p.add_argument('--name', help=t('seat.name-help'))
     p.add_argument('--duty')
     p.add_argument('--tags')
     p.add_argument('--scope', help='writable directories; recommended for a domain lead')
     p.add_argument('--lead', action='store_true')
+    p.add_argument('--adopt', help='with --lead: take these comma-separated direct work seats into the domain')
+    p.add_argument('--clear', action='store_true', help='governance: return to single-window use')
     p.add_argument('--parent')
     p.add_argument('--reassign', help='drop: move the lead’s children to this lead or governance')
     p.add_argument('--replace', help='with --lead: take over this lead’s existing domain')
@@ -918,7 +944,7 @@ def run(argv=None):
         return cmd_init(a)
     if a.cmd == 'setup':
         from . import onboarding
-        return onboarding.main(a.action, a.json)
+        return onboarding.main(a.action, a.json, a.level)
     if a.cmd == 'uninstall':
         from . import install
         print('\n'.join(install.uninstall()))

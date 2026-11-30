@@ -272,7 +272,8 @@ def agent_kit_sub(c):
 
 
 GOVERNANCE_CMDS = {('seat', 'admit'), ('seat', 'drop'), ('seat', 'rename'), ('seat', 'duty'), ('seat', 'governance'), ('seat', 'approve'),
-                   ('seat', 'new'), ('seat', 'move'), ('inbox', 'close'), ('inbox', 'escalate'), ('grant',), ('norms', 'render'), ('error', 'classify'),
+                   ('seat', 'new'), ('seat', 'move'), ('seat', 'demote'), ('seat', 'flatten'),
+                   ('inbox', 'close'), ('inbox', 'escalate'), ('grant',), ('norms', 'render'), ('error', 'classify'),
                    ('import-memory',), ('tell',), ('transcript',), ('memory', 'promote'), ('memory', 'confirm'),
                    ('memory', 'reject'), ('todo', 'assign'), ('todo', 'approve'), ('todo', 'revoke'), ('rules', 'try'), ('init',),
                    ('uninstall',), ('daily',)}
@@ -457,7 +458,8 @@ def scoped_reads(e, ctx):
     history += [str(store.state(name)) for name in ('daily.json', 'activity.jsonl')]
     history += [str(store.path('governance', 'digests')) + '/', str(store.path(*govern.ERRORS))]
     transcript_paths = {}
-    for p in dict.fromkeys(paths + [shell.absolute(q) for p in paths for q in shell.glob_paths(p)]):
+    named = paths + searches
+    for p in dict.fromkeys(named + [shell.absolute(q) for p in named for q in shell.glob_paths(p)]):
         if not privileged:
             target = Path(p)
             if under(p, protected) or target in (domains_root, seats_root):

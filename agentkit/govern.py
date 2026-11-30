@@ -52,6 +52,8 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
     else:
         route = 'governance'
     with store.update_json(store.path(*INBOX)) as d:
+        if route == origin and origin and not seats.lead_of(origin):
+            route = 'governance'  # the domain may have retired while this item was being queued
         d.setdefault('next', 1)
         d.setdefault('items', [])
         if ref.startswith('E-'):
@@ -79,6 +81,24 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
         if receiver:
             push(receiver, t('inbox.notify', id=iid, kind=kind, text=text[:200]))
     return iid
+
+
+def reassign_retired_domains(domains):
+    """Persist the governance route while retaining the item's original domain and requested scope."""
+    path = store.path(*INBOX)
+    if not domains or not path.exists():
+        return []
+    retired = set(domains)
+    with store.locked(path):
+        data = inbox()
+        changed = False
+        for item in data['items']:
+            if item['status'] == 'open' and (item.get('handler') or item.get('origin_domain')) in retired:
+                item['handler'] = 'governance'
+                changed = True
+        if changed:
+            store.write_json(path, data)
+    return [path] if changed else []
 
 
 def open_items():
@@ -117,7 +137,8 @@ def close(iid, left, note='', who='governance', *, actor=None):
             return t('inbox.no-item', id=iid)
         if it['status'] != 'open':
             return t('inbox.closed-already', id=iid)
-        if actor is not None and it['kind'] == 'confirm' and it.get('origin_domain'):
+        origin = it.get('origin_domain')
+        if actor is not None and it['kind'] == 'confirm' and origin and seats.lead_of(origin):
             return t('confirm.use-command')
         err = evidence_scope(actor, it, left) or check_left(it, left, note)
         if err:
@@ -418,18 +439,20 @@ ACTION_WORDS = {
     'pause': r'暂停|关掉|关闭|停用|先停|\b(?:pause|off|disable|stop)\b',
     'resume': r'恢复|打开|开启|重新启用|\b(?:resume|on|enable)\b',
     'approve': r'批准|同意|允许|可以|通过|没问题|\b(?:approve|allow|yes|ok|okay|go ahead)\b',
-    'confirm': r'确认|同意|可以|就这样|生效|\b(?:confirm|yes|ok|okay|agreed)\b',
-    'reject': r'拒绝|驳回|否决|删除|\b(?:reject|decline|discard|remove|delete)\b',
+    'confirm': r'确认|同意|可以|就这样|生效|(?<![\w:-])(?:confirm|yes|ok|okay|agreed)(?![\w-])',
+    'reject': r'拒绝|驳回|否决|删除|(?<![\w:-])(?:reject|decline|discard|remove|delete)(?![\w-])',
     'governance': r'总控|治理|\bgovern',
+    'clear-governance': (r'退回单窗口|取消总控|降回[一1]级|降级为[一1]级|单窗口|'
+                         r'\b(?:single[ -]window|clear governance|tier 0|downgrade)\b'),
     'grant': r'同意|可以|允许|批准|改|\b(?:yes|ok|allow|approve|change)\b',
 }
 MIN_QUOTE = 6
 
 
-NEGATION = (r'不要|别|不用|不需要|先不|暂不|不想|不能|不确认|不同意|不批准|不拒绝'
+NEGATION = (r'不要|别|不用|不需要|先不|暂不|不想|不能|不确认|不同意|不批准|不拒绝|不取消|不降级|不降回|不退回'
             r'|(?<![\w-])(?:don[’\']?t|can[’\']t|cannot|do not|not|never|no need)(?![\w-])')
-APPROVAL_ACTIONS = {'confirm', 'reject', 'governance', 'approve'}
-QUESTION = re.compile(r'[?？][\s"\'”’」』]*$|(?:要不要|是否|可以吗|能否|能不能)|'
+APPROVAL_ACTIONS = {'confirm', 'reject', 'governance', 'clear-governance', 'approve'}
+QUESTION = re.compile(r'[?？]|(?:要不要|是否|可以吗|能否|能不能)|'
                       r'(?:吗|么|呢)[。.]?\s*$|'
                       r'^\s*["\'“‘]*(?:(?:should|can|could|shall|would|may|will|do|did|are|is)\s+(?:we|i|you|it)\b)',
                       re.I)
@@ -445,7 +468,8 @@ def user_said(quote, seat=None, minutes=30, action=None, session=None):
 def quote_source(quote, seat=None, minutes=30, action=None, session=None):
     """Identify the recent user message that supplied the quote."""
     quote = (quote or '').strip().strip('"\'“”')
-    if len(quote) < MIN_QUOTE:
+    # “单窗口” is also a complete answer when selecting a level.
+    if len(quote) < (3 if action == 'clear-governance' else MIN_QUOTE):
         return None
     if action and not re.search(ACTION_WORDS[action], quote, re.I):
         return None
@@ -469,13 +493,24 @@ def quote_source(quote, seat=None, minutes=30, action=None, session=None):
     stamp, sid, text = max(matches)
     if (action and re.search(NEGATION, text, re.I)) or (action in APPROVAL_ACTIONS and QUESTION.search(text)):
         return None
+    if action == 'clear-governance' and re.search(
+            r'降(?:回|级为)[二三23]级|\bdowngrade\s+to\s+(?:(?:level|tier)\s+)?(?:two|three|[23])\b', text, re.I):
+        return None
     token = hashlib.sha256(json.dumps([stamp, text], ensure_ascii=False).encode()).hexdigest()
     return sid, token, text
 
 
-def rule_named(text, *names):
-    """Match a rule ID or filename stem without accepting a longer rule name as the target."""
-    return any(re.search(r'(?<![\w:-])' + re.escape(name) + r'(?![\w-])', text, re.I) for name in names)
+CLAUSE = re.compile(r'[,;!?，；。！？\n]|\.(?=\s|$)|(?<![\w-])(?:and|but|keep)(?![\w-])|但|并\s*保留', re.I)
+
+
+def rule_action_named(text, action, *names):
+    """Require the action and the exact rule ID or filename stem in the same clause."""
+    target = re.compile(r'(?<![\w:-])(?:' + '|'.join(map(re.escape, names)) + r')(?![\w-])', re.I)
+    for clause in CLAUSE.split(text):
+        remainder, count = target.subn(' ', clause)
+        if count and re.search(ACTION_WORDS[action], remainder, re.I):
+            return True
+    return False
 
 
 def consume_rule_quote(source, domain, name, digest, action):

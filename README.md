@@ -91,6 +91,22 @@ or any names you like. The window ID in `agent-kit seat list` is the reference t
 
 For a guided walkthrough, use `/agent-kit:setup` in Claude Code or ask your agent to guide you. To skip the guide, run `agent-kit setup --skip`.
 
+### Switching levels anytime (1 ↔ 2 ↔ 3)
+
+Ask your agent to upgrade to level 3, go back to level 2, or return to single-window use.
+Run `agent-kit setup --level <1|2|3>` with the target number to preview the switch. Add `--json`
+for structured output.
+
+| Switch | Command |
+| --- | --- |
+| 1 → 2 | In the chosen governance window, run `agent-kit seat governance --quote "..."` with your exact words. We recommend one global `journal` window for memory review. |
+| 2 → 3 | From governance, run `agent-kit seat new <lead> --lead --adopt <work1,work2>` or use `seat admit` to appoint an existing window. |
+| 3 → 2 | From governance, run `agent-kit seat flatten` to demote every lead, or `agent-kit seat demote <lead>` to demote one. |
+| 2 → 1 or 3 → 1 | Run `agent-kit seat governance --clear --quote "..."` from governance, or confirm in a human terminal. The command also demotes any active leads. The preview identifies any `policy.json` settings that pin governance. |
+
+Downgrading keeps seat memories, to-dos and global norms. Retired domain files stay in their
+original directories, and open domain items move to the governance inbox.
+
 `init --plan` and `init --dry-run` write nothing; outside a terminal `init` needs `--yes` with explicit answers, and
 it exits non-zero when a step failed. Taking over twice imports nothing twice. `agent-kit uninstall` puts
 `~/.claude/settings.json` back byte for byte when nobody changed it since (otherwise it takes out only what

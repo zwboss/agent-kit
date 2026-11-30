@@ -24,7 +24,7 @@ from pathlib import Path
 from . import config, onboarding, store
 
 REGISTRY = 'seats.json'
-REGISTRY_KEYS = {'governance', 'governance_sessions', 'seats', 'pending', 'retired_domains', 'renamed'}
+REGISTRY_KEYS = {'governance', 'governance_sessions', 'seats', 'pending', 'retired_domains', 'renamed', 'tier0_cleared'}
 SEAT_KEYS = {'name', 'duty', 'since', 'by', 'tags', 'scope', 'read_scope', 'sessions', 'leads_domain',
              'lead_sessions', 'parent_domain', 'domain_epoch'}
 DOMAIN_ID = re.compile(r'd-[a-z0-9][a-z0-9-]*\Z')
@@ -86,7 +86,7 @@ def _load(path):
             if r == {}:
                 raise ValueError('empty seat registry object')
         _validate(r)
-        if r and not any(r.get(k) for k in ('seats', 'governance', 'retired_domains')):
+        if r and not any(r.get(k) for k in ('seats', 'governance', 'retired_domains', 'tier0_cleared')):
             if _registry_expected():
                 raise ValueError('wiped registry for an active governance or domain installation')
     except (OSError, ValueError, RuntimeError) as exc:
@@ -184,6 +184,9 @@ def _validate(r, check_scope=True):
         raise ValueError('invalid seats, pending, or governance')
     if not _strings(r.get('governance_sessions', [])):
         raise ValueError('invalid governance sessions')
+    if 'tier0_cleared' in r and (r['tier0_cleared'] is not True or stored or r.get('governance_sessions')
+                                 or 'governance' not in r or 'seats' not in r):
+        raise ValueError('invalid Tier 0 clearance marker')
     retired = r.get('retired_domains', [])
     if not isinstance(retired, list) or not all(_domain_id(d) for d in retired):
         raise ValueError('invalid retired domains')
@@ -410,6 +413,12 @@ def reviewer(reg=None):
     return next((s for s, v in sorted(reg['seats'].items()) if s != g and 'journal' in v.get('tags', [])), '')
 
 
+def direct_work_seats(reg):
+    reserved = named_in_policy() | {governance_of(reg)}
+    return {seat for seat, entry in reg['seats'].items() if seat not in reserved
+            and not entry.get('parent_domain') and not entry.get('leads_domain') and 'journal' not in entry.get('tags', [])}
+
+
 def authorize(seat, sid, action, target=None, *, reg=None):
     """Check a live actor against the registry. History targets carry their recorded domain."""
     reg = registry() if reg is None else reg
@@ -488,6 +497,10 @@ def _require(actor, action, target=None, *, reg=None):
 
 def strict():
     return bool(config.policy().get('strict'))
+
+
+def tier0_blockers():
+    return [key for key, pinned in (('governance_seat', policy_governance()), ('strict', strict())) if pinned]
 
 
 def tier():
@@ -669,8 +682,12 @@ def _set_parent(entry, parent, reg):
 
 
 def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_=None, read_scope_=None, name=None,
-          *, actor=None, lead=False, parent=KEEP_PARENT, replace=''):
+          *, actor=None, lead=False, parent=KEEP_PARENT, replace='', adopt=()):
+    from . import session
+    if adopt and not lead:
+        raise ValueError('--adopt requires --lead')
     with _edit(seat) as (r, current):
+        adopt = tuple(dict.fromkeys(canonical_seat(child, current) for child in adopt))
         existing = current['seats'].get(seat)
         if lead or replace:
             _require(actor, 'hierarchy', reg=current)
@@ -729,6 +746,17 @@ def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_
             if not entry.get('leads_domain'):
                 entry['domain_epoch'] = uuid.uuid4().hex
             entry['leads_domain'] = domain_id or f'd-{slug or "domain"}-{uuid.uuid4().hex}'
+            if adopt:
+                updated = _with_imports(r)
+                eligible = direct_work_seats(current) - {seat}
+                for child in adopt:
+                    if child not in eligible:
+                        raise ValueError(f'cannot adopt {child}: expected an existing direct work seat')
+                    conflicts = _scope_conflicts(current['seats'][child], updated['seats'][seat])
+                    if conflicts:
+                        raise ValueError(f'cannot adopt {child}: domain scope exceeds the lead ceiling: '
+                                         + ', '.join(conflicts))
+                    _set_parent(r['seats'].setdefault(child, {}), entry['leads_domain'], updated)
         elif parent is not KEEP_PARENT or actor_domain and existing is None:
             new_parent = actor_domain if parent is KEEP_PARENT else _parent(parent, current)
             if actor_domain and new_parent != actor_domain:
@@ -742,6 +770,8 @@ def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_
                     entry['domain_epoch'] = uuid.uuid4().hex
         if not pending or not lead or pending == bound:
             r['pending'].pop(seat, None)
+    if adopt:
+        session.update_seats({seat, *adopt})
     store.commit(f'seats: admit {label(seat)}', by, [store.path(REGISTRY)])
 
 
@@ -761,6 +791,51 @@ def move(seat, parent, *, actor=None):
         _set_parent(entry, _parent(parent, current), current)
     session.update_seats({seat})
     store.commit(f'seats: move {label(seat)}', 'governance', [store.path(REGISTRY)])
+
+
+def _retire_leads(raw, current, leads):
+    domains = {raw['seats'][seat].pop('leads_domain') for seat in leads}
+    for seat in leads:
+        entry = raw['seats'][seat]
+        entry.pop('lead_sessions', None)
+        entry['domain_epoch'] = uuid.uuid4().hex
+    children = set()
+    for seat, entry in raw['seats'].items():
+        if entry.get('parent_domain') in domains:
+            _set_parent(entry, '', current)
+            children.add(seat)
+    raw['retired_domains'].extend(sorted(domains))
+    return children | set(leads)
+
+
+def downgrade(lead=None, *, clear=False, actor=None):
+    """Retire one or all active domains, optionally returning to Tier 0 in the same registry write."""
+    from . import govern, session
+    with _edit() as (raw, current):
+        if clear:
+            blockers = tier0_blockers()
+            if blockers:
+                raise ValueError(tier0_blocker_message(blockers))
+        _require(actor, 'hierarchy', reg=current)
+        active = [seat for seat, entry in current['seats'].items() if entry.get('leads_domain')]
+        if lead is not None:
+            if lead not in active:
+                raise ValueError(f'{lead} is not an active domain lead')
+            active = [lead]
+        affected = _retire_leads(raw, current, active)
+        if clear:
+            raw.update(governance='', governance_sessions=[], tier0_cleared=True)
+    # Retired domains route to governance immediately, even before their stored handlers are updated.
+    inbox_paths = govern.reassign_retired_domains(raw['retired_domains'])
+    if affected:
+        session.update_seats(affected)
+    message = 'clear governance' if clear else f'demote {lead}' if lead else 'flatten domains'
+    store.commit(f'seats: {message}', 'governance', [store.path(REGISTRY), *inbox_paths])
+
+
+def tier0_blocker_message(blockers):
+    from .i18n import t
+    return t('setup.clear-blocked', keys=', '.join(blockers))
 
 
 def drop(seat, reassign=KEEP_PARENT, *, actor=None):
@@ -881,6 +956,7 @@ def set_governance(seat, by='user', session_id='', name=None, *, actor=None):
         if policy_governance() and policy_governance() != seat:
             raise ValueError('policy.governance_seat takes precedence; replace it in policy')
         r['governance'] = seat
+        r.pop('tier0_cleared', None)
         r['governance_sessions'] = [session_id] if seat.startswith('dir:') and session_id else []
         entry = r.setdefault('seats', {}).setdefault(seat, {'duty': '', 'tags': [], 'since': store.today(), 'by': by})
         if name is not None:
