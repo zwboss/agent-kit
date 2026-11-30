@@ -573,7 +573,8 @@ json.dump(d, open(f, 'w'), indent=2)
         self.assertFalse(any('old-guard.sh' in c or 'notes-hook' in c for c in commands))
         self.assertIn('~/bin/lint-hook', commands)                       # the user's other hook stays
         self.assertEqual(sorted(ev for ev, es in d['hooks'].items() if any(install.is_ours(h['command']) for e in es for h in e['hooks'])),
-                         ['PostToolUse', 'PreToolUse', 'SessionStart', 'Stop', 'UserPromptSubmit'])
+                         ['PostToolUse', 'PostToolUseFailure', 'PreToolUse', 'SessionStart', 'Stop',
+                          'SubagentStart', 'SubagentStop', 'UserPromptSubmit'])
         self.assertEqual((d['theme'], d['autoMemoryEnabled']), ('dark', False))
         self.assertTrue(d['enabledPlugins']['agent-kit@agent-kit'])
         self.assertTrue(store.path('rules', 'mine.py').exists())          # the profile came in
@@ -587,6 +588,37 @@ json.dump(d, open(f, 'w'), indent=2)
         self.assertEqual(code, 0, out)
         self.assertEqual(settings.read_bytes(), before)                  # exactly as before, plugins and all
         self.assertFalse((Path(self.tmp / 'home') / 'codex-called').exists())  # a shell it never installed is not touched
+
+    def test_reinit_adds_question_failure_and_subagent_hooks_to_an_existing_install(self):
+        from unittest.mock import patch
+        from agentkit import install, store
+
+        settings, _ = self.machine()
+        custom = {'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': '~/bin/failure-hook'}]}
+        data = json.loads(settings.read_text())
+        data['hooks']['PostToolUseFailure'] = [custom]
+        settings.write_text(json.dumps(data))
+        before = settings.read_bytes()
+
+        lifecycle = ('SubagentStart', 'SubagentStop')
+        old_events = tuple(entry for entry in install.HOOK_EVENTS if entry[0] not in ('PostToolUseFailure', *lifecycle))
+        with patch.object(install, 'HOOK_EVENTS', old_events):
+            install.apply(harnesses=['claude'], manage=False, daily='none')
+        self.assertEqual(json.loads(settings.read_text())['hooks']['PostToolUseFailure'], [custom])
+
+        for _ in range(2):
+            code, out, err = self.cli('init', '--yes', '--harness', 'claude', '--no-manage', '--daily', 'none')
+            self.assertEqual(code, 0, out + err)
+            hooks = json.loads(settings.read_text())['hooks']
+            command = {'type': 'command', 'command': install.hook_command(), 'timeout': 15}
+            self.assertEqual(hooks['PostToolUseFailure'], [custom, {'matcher': 'AskUserQuestion', 'hooks': [command]}])
+            for event in lifecycle:
+                self.assertEqual(hooks[event], [{'matcher': '*', 'hooks': [command]}])
+            self.assertEqual(store.state('claude-settings.before').read_bytes(), before)
+
+        code, out, err = self.cli('uninstall')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(settings.read_bytes(), before)
 
     def test_a_settings_file_changed_since_gets_only_agent_kits_part_undone(self):
         from agentkit import install

@@ -3,10 +3,10 @@ model is plain stdout (SessionStart, UserPromptSubmit) or hookSpecificOutput.add
 import json
 import os
 
-from . import tail_lines, text_of, tool
+from . import QUESTION_TOOLS, tail_lines, text_of, tool
 
 EVENTS = {'SessionStart': 'session_start', 'UserPromptSubmit': 'user_turn', 'PreToolUse': 'before_tool',
-          'PostToolUse': 'after_tool', 'Stop': 'turn_stop'}
+          'PostToolUse': 'after_tool', 'Stop': 'turn_stop', 'SubagentStart': 'subagent_start', 'SubagentStop': 'subagent_stop'}
 WRITE = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')
 READ = ('Read', 'Glob', 'Grep', 'LS')
 
@@ -53,9 +53,16 @@ def last_assistant_text(transcript):
 
 
 def parse(data):
-    ev = EVENTS.get(data.get('hook_event_name', ''))
-    e = {'harness': 'claude', 'event': ev, 'session': data.get('session_id', ''),
-         'cwd': data.get('cwd') or os.getcwd(), 'transcript': data.get('transcript_path', '') or ''}
+    name = data.get('hook_event_name', '')
+    ev = EVENTS.get(name)
+    if name == 'PostToolUseFailure' and data.get('tool_name') in QUESTION_TOOLS['claude']:
+        ev = 'tool_failure'
+    agent_id = data.get('agent_id')
+    if ev in ('subagent_start', 'subagent_stop') and not agent_id:
+        ev = None
+    transcript_key = 'agent_transcript_path' if agent_id else 'transcript_path'
+    e = {'harness': 'claude', 'event': ev, 'session': data.get('session_id', ''), 'agent_id': agent_id,
+         'cwd': data.get('cwd') or os.getcwd(), 'transcript': data.get(transcript_key) or ''}
     if ev == 'session_start':
         e['reason'] = data.get('source', 'startup')
     elif ev == 'user_turn':
@@ -64,7 +71,7 @@ def parse(data):
         e['tool'] = to_tool(data.get('tool_name', ''), data.get('tool_input'), e['cwd'])
         if ev == 'after_tool':
             e['tool']['response'] = data.get('tool_response')
-    elif ev == 'turn_stop':
+    elif ev in ('turn_stop', 'subagent_stop'):
         e['reply'] = data.get('last_assistant_message') or last_assistant_text(e['transcript'])
         e['stop_active'] = bool(data.get('stop_hook_active'))
     return e

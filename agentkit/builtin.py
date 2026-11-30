@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 
 from . import config, shell, store
-from .adapters import tool
+from .adapters import QUESTION_TOOLS, tool
 from .i18n import t
 from .rules import Rule, read_only
 
@@ -654,6 +654,102 @@ def promise_todo(e, ctx):
                 return t('rule.promise-todo', phrase=m.group(0)[:40])
 
 
+REPLY_FENCE = re.compile(r'(`{3,}(?=[^`]*$)|~{3,})')
+REPLY_LIST_ITEM = re.compile(r'(?:[-+*]|\d{1,9}[.)]) +')
+SOURCE_HEADING = re.compile(r'(?:#{1,6}[ \t]+)?(?:\*\*|__)?(?:sources?|references?|citations?|来源|参考(?:资料|链接|文献)?)'
+                            r'(?:\*\*|__)?[ \t]*[:：]?(?:\*\*|__)?(?:[ \t]+#+)?', re.I)
+SOURCE_LINK = re.compile(r'(?:(?:[-+*]|\d+[.)])[ \t]+)?(?:\[[^]]+\](?:\(.+\)|\[[^]]*\]|:[ \t]+\S)|<?https?://\S+)')
+PARAGRAPH_BREAK = re.compile(r'\n[ \t]*\n')
+REPLY_QUOTE = re.compile(r'(?m)^[ \t]*>[^\n]*|`+[^`\n]*`+|"[^"]*"|(?<![A-Za-z0-9])\'[^\n]*?\'(?![A-Za-z0-9])|'
+                         r'“[^”]*”|‘[^\n]*?’(?![A-Za-z0-9])|「[^」]*」|『[^』]*』')
+ANSWERED_QUESTION = re.compile(r'(?:[^.!?。！？\n]|\.(?!\s|$))*[?？](?:\*\*|__)?\s*(?:\*\*|__)?'
+                               r'(?:(?:yes|no|是的?|不(?:是|用|需要)?|对的?|可以)'
+                               r'|(?:无需|无须|不需要|不必|不用|确实需要|有必要)[^,，.。!?！？:：;；\n]*'
+                               r'|(?:not|(?:no|a|an) [^,.!?\n]+? (?:is|are)) (?:needed|required|necessary)\b'
+                               r'[^,，.。!?！？:：;；\n]*)(?:\*\*|__)?(?=\s*(?:[,，.。!！:：;；]|$))', re.I)
+
+
+def reply_without_fences(reply):
+    """Remove fenced blocks and record the content at each list-item boundary."""
+    lines, list_indents = [], []
+    items = {}
+    fence, fence_base = '', 0
+    for line in reply.expandtabs(4).splitlines():
+        content = line.lstrip(' ')
+        indent = len(line) - len(content)
+        if fence:
+            if not content or indent >= fence_base:
+                end = content.rstrip()
+                if indent <= fence_base + 3 and end.startswith(fence) and not end.strip(fence[0]):
+                    fence = ''
+                continue
+            fence = ''  # dedenting out of a list also ends its fence
+        if not content:
+            lines.append('')
+            continue
+        while list_indents and indent < list_indents[-1]:
+            list_indents.pop()
+        container = base = list_indents[-1] if list_indents else 0
+        item_start = indent
+        while indent <= base + 3 and (item := REPLY_LIST_ITEM.match(content)):
+            indent += item.end()
+            content = content[item.end():]
+            base = indent
+            list_indents.append(base)
+        if indent <= base + 3 and (opening := REPLY_FENCE.match(content)):
+            fence, fence_base = opening[0], base
+            lines.extend(('', ''))
+        else:
+            if indent > item_start:
+                items[len(lines)] = content
+            lines.append(line[container:])
+    return lines, items
+
+
+def last_reply_paragraph(reply):
+    """The last paragraph before trailing code or a labelled source appendix."""
+    lines, items = reply_without_fences(reply)
+    for i in range(len(lines) - 1, -1, -1):
+        if SOURCE_HEADING.fullmatch(lines[i].strip()):
+            appendix = PARAGRAPH_BREAK.split('\n'.join(lines[i + 1:]))
+            if all(not part.strip() or SOURCE_LINK.match(part.lstrip()) for part in appendix):
+                lines = lines[:i]
+            break
+    prose = []
+    for i, line in enumerate(lines):
+        if i in items:
+            prose.extend(('', items[i]))
+        else:
+            prose.append(line)
+    for paragraph in reversed(PARAGRAPH_BREAK.split('\n'.join(prose))):
+        paragraph = paragraph.strip('\n')
+        if not paragraph.strip():
+            continue
+        if all(line.startswith('    ') for line in paragraph.splitlines()):
+            continue  # indented code block
+        return paragraph
+    return ''
+
+
+def dangling_question(e, ctx):
+    if (ctx.get('state') or {}).get('asked_user'):
+        return None
+    paragraph = last_reply_paragraph(e.get('reply') or '')
+    if paragraph.lstrip().startswith('>'):
+        return None  # a block quote may continue on unmarked lines within the paragraph
+    clean = REPLY_QUOTE.sub(lambda m: ' ' * len(m[0]), paragraph)
+    # Catalogue examples describe the shipped patterns even when the user replaces them.
+    policy = store.read_json(config.DEFAULT_POLICY, {}) if ctx.get('self_test') else config.policy()
+    for pattern in policy.get('patterns', {}).get('dangling_question', []):
+        for match in re.finditer(pattern, clean, re.I):
+            if ANSWERED_QUESTION.match(clean, match.start()):
+                continue
+            phrase = ' '.join(paragraph[match.start():match.end()].split())
+            harness = e.get('harness', 'claude')
+            tools = QUESTION_TOOLS[harness]
+            return t('rule.dangling-question', phrase=phrase[:80], tool=' / '.join(tools) if harness == 'codex' else tools[0])
+
+
 def standing_instruction(said):
     """The standing-instruction word in a user message, unless the sentence it sits in is a question."""
     pat = config.policy().get('patterns', {}).get('standing') or r'$^'
@@ -710,7 +806,7 @@ def push_ci(e, ctx):
 # ------------------------------------------------------------ the catalogue
 
 F = dict  # registry fields
-SOFT_AT_TIER0 = ('AK-promise-todo', 'AK-rule-landed', 'AK-reply-language')  # remind once instead of sending back
+SOFT_AT_TIER0 = ('AK-promise-todo', 'AK-dangling-question', 'AK-rule-landed', 'AK-reply-language')  # remind once
 
 RULES = [
     Rule('AK-hook-bypass', ['before_tool'], hook_bypass, fields=F(
@@ -762,6 +858,14 @@ RULES = [
         examples=[({'event': 'turn_stop', 'reply': '跑完后我会再核对结果。'}, 'block'),
                   ({'event': 'turn_stop', 'reply': "Once the build finishes, I'll check the logs."}, 'block'),
                   ({'event': 'turn_stop', 'reply': '已经做完了。'}, 'pass')]),
+    Rule('AK-dangling-question', ['turn_stop'], dangling_question, fields=F(
+        reversible='yes, but the next step is left waiting for the user',
+        evidence='replies end by asking the user to decide whether work should continue',
+        detect='decision handoff in the last paragraph, no question tool called this turn'),
+        examples=[({'event': 'turn_stop', 'reply': '要不要我再跑一次测试？'}, 'block'),
+                  ({'event': 'turn_stop', 'reply': 'Would you like me to review the logs?'}, 'block'),
+                  ({'event': 'turn_stop', 'reply': 'Want me to review the logs?', 'state': {'asked_user': True}}, 'pass'),
+                  ({'event': 'turn_stop', 'reply': '要不要我再跑一次测试？\n\n测试已通过。'}, 'pass')]),
     Rule('AK-rule-landed', ['turn_stop'], rule_landed, norm='norm.seed-phrase', fields=F(
         reversible='yes, but the instruction lives only in this conversation', evidence='standing instructions forgotten after a restart',
         detect='standing-instruction words in a user sentence that is not a question, nothing durable written this turn'),

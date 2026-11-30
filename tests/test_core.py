@@ -833,6 +833,200 @@ class Core(Home):
         self.assertEqual(code, 0, err)
         self.assertTrue(session.load('s1')['touched_todo'])
 
+    def test_dangling_question_reminds_or_blocks_once_per_turn(self):
+        self.start()
+        reply = '要不要我再跑一次测试？'
+        self.prompt('check the build')
+        for active in (False, True):
+            _, err, code = self.stop(reply, active=active)
+            self.assertEqual(code, 0, err)
+        out, _, _ = self.prompt('check the logs')
+        self.assertEqual(out.count('AK-dangling-question'), 1)
+        self.assertIn(reply, out)
+        self.assertIn('AskUserQuestion', out)
+
+        self.govern_here()
+        _, err, code = self.stop(reply)
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-dangling-question', err)
+        _, err, code = self.stop(reply, active=True)
+        self.assertEqual(code, 0, err)
+
+    def test_dangling_question_checks_the_last_paragraph_of_prose(self):
+        self.start()
+        self.govern_here()
+        for phrase in ('要我再跑一次吗？', '需要的话，我可以再核对结果。', '你看怎么处理？', '你决定，我等你确认。',
+                       '等你确认再继续。', 'Want me to review the logs?', 'Should I review the logs?',
+                       "Let me know if you'd like a summary.", 'Would you like me to review the logs?'):
+            with self.subTest(phrase=phrase):
+                self.prompt('summarize the results')
+                reply = f'The build passed. {phrase}\n\n```text\nSample output\n```\n\n**Sources:**\n- [Build logs](https://example.com/logs)'
+                _, err, code = self.stop(reply)
+                self.assertEqual(code, 2, err)
+                self.assertIn('AK-dangling-question', err)
+
+        for reply in ('Want me to review the logs?\n\nAll tests passed.',
+                      'The original question was "Is it done? Want me to check?"',
+                      '你原来问的是“现在检查吗？要不要我再跑一次测试？”',
+                      '你说‘现在检查吗？要不要我再跑一次测试？’',
+                      'You wrote:\n\n> Want me to review the logs?',
+                      'You wrote:\n\n> The build passed.\nWant me to review the logs?',
+                      'All tests passed.\n\n```text\nWant me to review the logs?\n```',
+                      'All tests passed.\n\n~~~~text\n\nWant me to review the logs?\n~~~\n~~~~',
+                      'All tests passed.\n\n    Want me to review the logs?',
+                      'The template is `Want me to review the logs?`.',
+                      'All tests passed.\n\n### Sources\n- [Want me to review the logs?](https://example.com/logs)',
+                      'Yes. You can safely rerun the tests.'):
+            with self.subTest(reply=reply):
+                self.prompt('Can I safely rerun the tests?')
+                _, err, code = self.stop(reply)
+                self.assertEqual(code, 0, err)
+
+    def test_dangling_question_distinguishes_decisions_from_answers_and_rhetorical_questions(self):
+        self.start()
+        self.govern_here()
+        cases = (
+            ('Should I rerun the migration? Yes, and it already passed.', 0),
+            ('Should I rerun the migration? No rerun is needed.', 0),
+            ('Should I rerun the migration? Not needed.', 0),
+            ('Should I rerun the migration? A rerun is needed.', 0),
+            ('要不要我重跑迁移？是的，已经跑过并通过了。', 0),
+            ('要不要我再跑一遍？无需重跑，刚才的全量测试已通过。', 0),
+            ('要不要我重跑迁移？不需要重跑。', 0),
+            ('要不要我重跑迁移？确实需要重跑。', 0),
+            ('你看日志第一行就能确认，对吧？', 0),
+            ('Should I check package.json? No, it already passed validation. Should I review the logs?', 2),
+            ('Should I rerun the migration? No rerun is needed. Want me to check?', 2),
+            ('你看要不要保留日志？', 2),
+            ('你看选哪个？', 2),
+            ('你看怎么处理？', 2),
+            ('你看这样行不行？', 2),
+            ('测试都通过了，要不要我再跑一遍？', 2),
+            ('如果你愿意，我可以再跑一次。', 2),
+            ('如需进一步核对，我可以再跑一遍。', 2),
+            ('Should I check package.json?', 2),
+        )
+        for reply, expected in cases:
+            with self.subTest(reply=reply):
+                self.prompt('summarize the results')
+                _, err, code = self.stop(reply)
+                self.assertEqual(code, expected, err)
+                if expected:
+                    self.assertIn('AK-dangling-question', err)
+                    self.assertNotIn('No, it already passed', err)
+
+    def test_dangling_question_checks_the_last_markdown_list_item(self):
+        self.start()
+        self.govern_here()
+        cases = (
+            ('- 要不要我再跑一次？\n- 已经跑完，全量通过。', 0),
+            ('1. 要不要我再跑一次？\n2. 已经跑完，全量通过。', 0),
+            ('1) 要不要我再跑一次？', 2),
+            ('1) 已经跑完，全量通过。\n2) 要不要我再跑一次？', 2),
+            ('- 要不要我再跑一次？\n  无需重跑，刚才的全量测试已通过。', 0),
+            ('1) Summary\n   - Want me to check?\n   - All tests passed.', 0),
+            ('1) Summary\n   - All tests passed.\n   - Want me to check?', 2),
+        )
+        for reply, expected in cases:
+            with self.subTest(reply=reply):
+                self.prompt('summarize the results')
+                _, err, code = self.stop(reply)
+                self.assertEqual(code, expected, err)
+                if expected:
+                    self.assertIn('AK-dangling-question', err)
+                    self.assertNotIn('「1)', err)
+                    self.assertNotIn('"1)', err)
+
+    def test_dangling_question_skips_labelled_sources_and_fences_in_nested_lists(self):
+        self.start()
+        self.govern_here()
+        question = 'Want me to check?'
+        cases = (
+            (question + '\n\n**Sources:**\n- [Build logs](https://example.com/logs) — latest run', 2),
+            (question + '\n\n**Sources:**\n- [Build logs](https://example.com/logs)\n  Latest run', 2),
+            (question + '\n\n来源\n\n- [Build logs](https://example.com/logs) — latest run', 2),
+            (question + '\n\n### 参考\n- https://example.com/logs — latest run', 2),
+            (question + '\n\nReferences:\n1. [Build logs](https://example.com/logs) — latest run', 2),
+            (question + '\n\n- [迁移已通过](https://example.com/log)', 0),
+            ('Sources:\n- [Build logs](https://example.com/logs)\n\n' + question, 2),
+            (f'1. Example:\n   - Code:\n     ```text\n     {question}\n     ```', 0),
+            (f'1. Example:\n   - ```text\n     {question}\n     ```', 0),
+            (f'1. Example:\n   - {question}\n\n     ```text\n     Sample output\n     ```', 2),
+        )
+        for reply, expected in cases:
+            with self.subTest(reply=reply):
+                self.prompt('summarize the results')
+                _, err, code = self.stop(reply)
+                self.assertEqual(code, expected, err)
+                if expected:
+                    self.assertIn('AK-dangling-question', err)
+
+    def test_dangling_question_respects_a_question_tool_call_only_in_its_turn(self):
+        self.start()
+        self.govern_here()
+        reply = 'Would you like me to review the logs?'
+        self.prompt('check the build')
+        # A call counts even if the hook has no answer to record.
+        self.run_hook('claude', self.claude('PostToolUse', tool_name='AskUserQuestion', tool_input={}))
+        _, err, code = self.stop(reply)
+        self.assertEqual(code, 0, err)
+        self.prompt('check the logs')
+        _, err, code = self.stop(reply)
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-dangling-question', err)
+
+    def test_dangling_question_counts_failed_claude_question_calls_without_recording_an_answer(self):
+        from agentkit import session
+
+        self.start()
+        self.govern_here()
+        reply = 'Would you like me to review the logs?'
+        for tool, expected in [('AskUserQuestion', 0), ('Bash', 2)]:
+            with self.subTest(tool=tool):
+                self.prompt('check the build')
+                result = self.run_hook('claude', self.claude('PostToolUseFailure', tool_name=tool, tool_input={},
+                                                           error='Question was cancelled', is_interrupt=True))
+                self.assertEqual(result, ('', '', 0))
+                state = session.load('s1')
+                self.assertEqual(state['asked_user'], tool == 'AskUserQuestion')
+                self.assertFalse(state.get('answers'))
+                _, err, code = self.stop(reply)
+                self.assertEqual(code, expected, err)
+
+    def test_dangling_question_patterns_can_be_replaced_in_policy(self):
+        from agentkit import rules
+
+        self.start()
+        self.govern_here()
+        self.policy(patterns={'dangling_question': ['The next step is up to you']})
+        self.assertEqual(rules.self_test(only={'AK-dangling-question'}), [])
+        self.prompt('check the build')
+        _, err, code = self.stop('Want me to review the logs?')
+        self.assertEqual(code, 0, err)
+        self.prompt('check the logs')
+        _, err, code = self.stop('The next step is up to you.')
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-dangling-question', err)
+
+    def test_session_prune_removes_old_subagent_states_in_both_harnesses(self):
+        from agentkit import session
+
+        expired, recent = time.time() - 15 * 86400, time.time() - 13 * 86400
+        cases = (('codex-parent', 'codex'), (('codex-parent', 'worker'), 'codex'),
+                 (('claude-parent', 'worker'), 'claude'))
+        paths = []
+        for key, harness in cases:
+            for age in (expired, recent):
+                age_key = (*key[:-1], f'{key[-1]}-{age}') if isinstance(key, tuple) else f'{key}-{age}'
+                session.save(age_key, {'harness': harness})
+                path = session._file(age_key)
+                os.utime(path, (age, age))
+                paths.append((path, age))
+
+        session.prune()
+        for path, age in paths:
+            self.assertEqual(path.exists(), age == recent)
+
     def test_todo_docs_cover_late_dependencies_and_invalid_cleanup(self):
         from xml.etree import ElementTree
 

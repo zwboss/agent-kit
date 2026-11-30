@@ -37,7 +37,9 @@ CLAUDE_SETTINGS = ('.claude', 'settings.json')
 CALLER_ENV = (('claude', ('CLAUDECODE', 'CLAUDE_CODE_SESSION_ID')), ('codex', ('CODEX_THREAD_ID', 'CODEX_SESSION_ID')),
               ('antigravity', ('ANTIGRAVITY_AGENT',)))
 HOOK_EVENTS = (('SessionStart', None, 20), ('UserPromptSubmit', None, 15), ('PreToolUse', '*', 15),
-               ('PostToolUse', 'Write|Edit|MultiEdit|NotebookEdit|Bash|AskUserQuestion', 30), ('Stop', None, 15))
+               ('PostToolUse', 'Write|Edit|MultiEdit|NotebookEdit|Bash|AskUserQuestion', 30),
+               ('PostToolUseFailure', 'AskUserQuestion', 15), ('Stop', None, 15),
+               ('SubagentStart', '*', 15), ('SubagentStop', '*', 15))
 PLUGIN_KEYS = ('agent-kit@agent-kit', 'agent-kit-pane@agent-kit')
 
 

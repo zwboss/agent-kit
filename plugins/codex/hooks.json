@@ -4,6 +4,8 @@
     "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT:-$CLAUDE_PLUGIN_ROOT}/bin/agent-kit\" hook --harness codex", "timeout": 15}]}],
     "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT:-$CLAUDE_PLUGIN_ROOT}/bin/agent-kit\" hook --harness codex", "timeout": 15}]}],
     "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT:-$CLAUDE_PLUGIN_ROOT}/bin/agent-kit\" hook --harness codex", "timeout": 30}]}],
+    "SubagentStart": [{"matcher": "*", "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT:-$CLAUDE_PLUGIN_ROOT}/bin/agent-kit\" hook --harness codex", "timeout": 15}]}],
+    "SubagentStop": [{"matcher": "*", "hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT:-$CLAUDE_PLUGIN_ROOT}/bin/agent-kit\" hook --harness codex", "timeout": 15}]}],
     "Stop": [{"hooks": [{"type": "command", "command": "\"${PLUGIN_ROOT:-$CLAUDE_PLUGIN_ROOT}/bin/agent-kit\" hook --harness codex", "timeout": 15}]}]
   }
 }

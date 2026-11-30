@@ -102,6 +102,8 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 
 **声明式规则存放在全局记忆或领域记忆里。** 每条规则用一个 Markdown 文件，包含 `when`（事件与正则、条件或路径）、`action`（`remind` 或 `block`）、`fields` 和 `examples`。正文是触发时给 agent 的话。领域规则只约束本域主管和工作窗口，内置规则与全局规则同时生效。总控可用 `action: off`，或在策略的 `rule_overrides` 中按 `<领域ID>:<规则名>` 停用某条领域规则。
 
+内置规则 `AK-promise-todo` 检查回复中的承诺是否记进待办。`AK-dangling-question` 检查回复最后一段是否把决定留给用户，且本轮没有调用提问工具。每轮最多触发一次，Tier 0 发提醒，Tier 1 起打回回复。可以在 `policy.json` 中用 `patterns.dangling_question` 覆盖匹配模式。
+
 规则可用 `norm: 不要强推` 关联规范，`agent-kit norms list` 会列出执行力度。每日任务自测规则示例。打开 `"confirm_new_rules": true` 后，新规则和修改过的规则先试运行，等你确认当前版本才生效。复杂的全局检查可以写在 `~/.agent-kit/rules/` 下。可选的场景包包括 `coding`、`research` 和 `ops`。
 
 **窗口在什么时候拿到什么。** 默认窗口会长期开着。开场：全量（职责、记忆索引、待办、通知；规范只在各家不会自己加载时才给）。每次压缩后：各家不会自己恢复的（职责、记忆索引、一句待办指向）。每条消息前：只给变了的。每个会话自己记着上次看到的样子（规范、每条全局和本窗口记忆、待办、职责），和文件一比就知道变了什么，所以不管是谁、用什么方式改的（别的窗口、shell 命令、编辑器、每日任务）都能收到；自己写的不会再报给自己。开场或压缩那一下漏了（hook 失败，或者那一家没有这个事件），下一条消息时补上。

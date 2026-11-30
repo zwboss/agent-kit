@@ -36,12 +36,12 @@ def to_tool(name, inp, cwd=''):
 
 def parse(data):
     e = claude.parse(data)
-    e['harness'] = 'codex'
+    e.update(harness='codex', turn_id=data.get('turn_id'))
     if e['event'] in ('before_tool', 'after_tool'):
         e['tool'] = to_tool(data.get('tool_name', ''), data.get('tool_input'), e['cwd'])
         if e['event'] == 'after_tool':
             e['tool']['response'] = data.get('tool_response')
-    if e['event'] == 'turn_stop':
+    if e['event'] in ('turn_stop', 'subagent_stop'):
         e['reply'] = data.get('last_assistant_message') or ''
     if e['event'] == 'session_start' and e.get('reason') == 'fork':
         e['reason'] = 'resume'

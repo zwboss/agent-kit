@@ -9,10 +9,15 @@ import time
 from . import store
 
 TURN_FIELDS = dict(turn_start=0.0, prompt='', pushed=False, ci_checked=False, touched_todo=False, touched_durable=False,
-                   proposed=False, stop_blocked=[], blocks={}, edits={})
+                   proposed=False, asked_user=False, stop_blocked=[], blocks={}, edits={})
 
 
 def _file(sid):
+    """State files for a session id or a (parent session id, subagent id) pair."""
+    if isinstance(sid, tuple):
+        sid, agent_id = sid
+        key = hashlib.sha1(f'{sid}\0{agent_id}'.encode()).hexdigest()[:20]
+        return store.state('sessions', 'agents', f'{key}.json')
     key = hashlib.sha1((sid or 'unknown').encode()).hexdigest()[:20]
     return store.state('sessions', f'{key}.json')
 
@@ -88,10 +93,15 @@ def new_turn(s, prompt):
     for k, v in TURN_FIELDS.items():
         s[k] = v if not isinstance(v, (list, dict)) else type(v)()
     s['turn_start'] = time.time()
+    remember_prompt(s, prompt)
+
+
+def remember_prompt(s, prompt):
     s['prompt'] = prompt or ''
     if prompt:  # the user's words of the last half hour, for quotes (`agent-kit off --quote ...`)
-        s['prompts'] = [x for x in s.get('prompts', []) if x['t'] > time.time() - 1800][-19:] + \
-            [{'t': s['turn_start'], 'text': prompt, 'full': True}]
+        now = time.time()
+        s['prompts'] = [x for x in s.get('prompts', []) if x['t'] > now - 1800][-19:] + \
+            [{'t': now, 'text': prompt, 'full': True}]
 
 
 def update_domain(s, domain, epoch, *, new=False):
@@ -186,9 +196,10 @@ def once(s, key):
 def prune(days=14):
     cutoff = time.time() - days * 86400
     d = store.state('sessions')
-    for f in d.glob('*.json') if d.exists() else []:
-        try:
-            if f.stat().st_mtime < cutoff:
-                f.unlink()
-        except OSError:
-            pass
+    for directory in (d, d / 'agents'):
+        for f in directory.glob('*.json'):
+            try:
+                if f.stat().st_mtime < cutoff:
+                    f.unlink()
+            except OSError:
+                pass

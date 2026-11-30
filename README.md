@@ -160,7 +160,11 @@ built-in and global rules. Governance can turn off a domain rule with `action: o
 so `agent-kit norms list` shows each norm's real strength without ids cluttering the norms. Built-in rules
 hold for anyone (never skip commit hooks, never force-push, never print private keys, never hide a test's
 exit code behind a pipe, never edit a running shell script in place, agent-kit's own state changes only
-through its commands, promises become to-dos, standing instructions get written down, the final reply is in the user's language); complex checks are
+through its commands, promises become to-dos with `AK-promise-todo`, standing instructions get written
+down, and the final reply is in the user's language). `AK-dangling-question` checks the last paragraph
+of the reply for decisions left to the user without a question-tool call in that turn. It reminds once
+at Tier 0 and sends the reply back once per turn at Tier 1 or higher. Override its phrases with
+`patterns.dangling_question` in `policy.json`. Complex checks are
 Python scripts in `~/.agent-kit/rules/`; the daily run self-tests every example. Every command check goes
 through one shell parser (pipes, `&&`, `bash -c`, `ssh host '…'`, `env`/`sudo`/`timeout` wrappers, heredocs).
 One broken rule never switches off the others. With `"confirm_new_rules": true` a new or changed rule runs

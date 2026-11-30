@@ -3,7 +3,7 @@ harness accepts (Codex rejects unknown keys; Antigravity's PostToolUse must answ
 import json
 import unittest
 
-from helpers import Home, load
+from helpers import REPO, Home, load
 
 CODEX_TOP = {'continue', 'decision', 'hookSpecificOutput', 'reason', 'stopReason', 'suppressOutput', 'systemMessage'}
 CODEX_SPECIFIC = {'PreToolUse': {'hookEventName', 'permissionDecision', 'permissionDecisionReason', 'additionalContext', 'updatedInput'},
@@ -38,8 +38,9 @@ class Adapters(Home):
         e = codex.parse(load('codex/pre_tool_patch.json'))
         self.assertEqual(e['tool']['kind'], 'write')
         self.assertEqual(e['tool']['paths'], ['src/a.py', 'docs/b.md'])
-        e = codex.parse(load('codex/stop.json'))
+        e = codex.parse(dict(load('codex/stop.json'), agent_id='worker', agent_transcript_path='worker.jsonl'))
         self.assertEqual(e['reply'], '跑完后我会再核对结果。')
+        self.assertEqual((e['turn_id'], e['agent_id'], e['transcript']), ('t-1', 'worker', 'worker.jsonl'))
 
     def test_antigravity_parse(self):
         from agentkit.adapters import antigravity
@@ -114,6 +115,191 @@ class Adapters(Home):
         self.run_hook('antigravity', self.fix(dict(load('antigravity/pre_invocation.json'), invocationNum=0)))
         out, _, _ = self.run_hook('antigravity', self.fix(load('antigravity/stop.json')))
         self.assertEqual(json.loads(out)['decision'], 'continue')
+
+    def test_codex_question_tools_survive_a_same_turn_followup(self):
+        from agentkit import session
+
+        self.govern()
+        reply = 'Would you like me to review the logs?'
+        for tool, response in (('request_user_input_async', '{"accepted":true}'),
+                               ('request_user_input', {'answers': {'review': ['Review the logs']}})):
+            with self.subTest(tool=tool):
+                self.run_hook('codex', self.claude('UserPromptSubmit', tool, turn_id='t-1', prompt='Check the build'))
+                self.run_hook('codex', self.claude('PostToolUse', tool, turn_id='t-1', tool_name=tool, tool_input={},
+                                                 tool_response=response))
+                self.run_hook('codex', self.claude('UserPromptSubmit', tool, turn_id='t-1', prompt='也列出目标平台'))
+                out, err, code = self.run_hook('codex', self.claude('Stop', tool, turn_id='t-1', last_assistant_message=reply))
+                self.assertEqual((out, err, code), ('', '', 0))
+                state = session.load(tool)
+                self.assertTrue(state['asked_user'])
+                self.assertEqual([a['text'] for a in state.get('answers', [])],
+                                 ['Review the logs'] if tool == 'request_user_input' else [])
+
+                out, err, code = self.run_hook('codex', self.claude('Stop', tool, turn_id='t-2', last_assistant_message=reply))
+                self.assertEqual(code, 0, err)
+                feedback = json.loads(out)['reason']
+                self.assertIn('AK-dangling-question', feedback)
+                self.assertIn('request_user_input_async / request_user_input', feedback)
+                self.assertNotIn('AskUserQuestion', feedback)
+
+    def test_allowed_question_is_recorded_without_a_post_tool_event(self):
+        from unittest.mock import patch
+        from agentkit import rules, session
+
+        self.govern()
+        cases = (('claude', 'AskUserQuestion'), ('codex', 'request_user_input'),
+                 ('codex', 'request_user_input_async'))
+        for harness, tool in cases:
+            with self.subTest(harness=harness, tool=tool):
+                start = self.claude('UserPromptSubmit', tool, turn_id='t-1', prompt='Check the build')
+                call = self.claude('PreToolUse', tool, turn_id='t-1', tool_name=tool, tool_input={})
+                stop = self.claude('Stop', tool, turn_id='t-1', last_assistant_message='Want me to check?')
+                self.run_hook(harness, start)
+                with patch.object(rules, 'run', return_value=([('test-rule', 'Call refused')], [], [])):
+                    out, err, _ = self.run_hook(harness, call)
+                self.assertIn('Call refused', out + err)
+                self.assertFalse(session.load(tool)['asked_user'])
+
+                self.assertEqual(self.run_hook(harness, call), ('', '', 0))
+                self.assertTrue(session.load(tool)['asked_user'])
+                self.assertFalse(session.load(tool).get('answers'))
+                self.assertEqual(self.run_hook(harness, stop), ('', '', 0))
+
+    def test_claude_subagent_questions_cannot_exempt_the_parent_stop(self):
+        from agentkit import session
+
+        self.govern()
+        for event in ('PreToolUse', 'PostToolUse', 'PostToolUseFailure'):
+            with self.subTest(event=event):
+                self.run_hook('claude', self.claude('UserPromptSubmit', prompt='Check the build'))
+                parent = session.load('s1')
+                payload = self.claude(event, agent_id=event, tool_name='AskUserQuestion', tool_input={},
+                                      tool_response={'answers': {'Check the build?': 'Check it'}})
+                self.assertEqual(self.run_hook('claude', payload), ('', '', 0))
+                child = session.load(('s1', event))
+                self.assertTrue(child['asked_user'])
+                self.assertEqual([a['text'] for a in child.get('answers', [])],
+                                 ['Check it'] if event == 'PostToolUse' else [])
+                self.assertEqual(session.load('s1'), parent)
+                _, err, code = self.run_hook('claude', self.claude('Stop', last_assistant_message='Want me to check?'))
+                self.assertEqual(code, 2, err)
+                self.assertIn('AK-dangling-question', err)
+
+    def test_codex_stop_deduplication_uses_turn_ids_and_isolates_subagents(self):
+        from agentkit import session
+
+        self.govern()
+        self.run_hook('codex', self.claude('UserPromptSubmit', turn_id='t-1', prompt='Check the build'))
+        reply = "Once the build finishes, I'll check the logs.\n\nWant me to check?"
+        stop = self.claude('Stop', turn_id='t-1', last_assistant_message=reply)
+        out, err, code = self.run_hook('codex', stop)
+        self.assertEqual(code, 0, err)
+        first = json.loads(out)['reason']
+        for rule in ('AK-promise-todo', 'AK-dangling-question'):
+            self.assertIn(rule, first)
+        start = session.load('s1')['turn_start']
+
+        self.run_hook('codex', self.claude('UserPromptSubmit', turn_id='t-1', prompt='也列出目标平台'))
+        parent = session.load('s1')
+        self.assertEqual(parent['turn_start'], start)
+        self.assertEqual([p['text'] for p in parent['prompts']], ['Check the build', '也列出目标平台'])
+
+        child = {'agent_id': 'worker', 'turn_id': 'child-turn'}
+        self.run_hook('codex', self.claude('UserPromptSubmit', **child, prompt='Read the worker log'))
+        self.run_hook('codex', self.claude('PostToolUse', **child, tool_name='request_user_input_async', tool_input={}))
+        self.run_hook('codex', dict(stop, **child))
+        self.assertTrue(session.load(('s1', 'worker'))['asked_user'])
+        self.assertEqual(session.load('s1'), parent)
+
+        self.assertEqual(self.run_hook('codex', dict(stop, stop_hook_active=True)), ('', '', 0))
+        self.run_hook('codex', self.claude('UserPromptSubmit', turn_id='t-2', prompt='也列出目标平台'))
+        out, _, _ = self.run_hook('codex', dict(stop, turn_id='t-2'))
+        self.assertEqual(json.loads(out)['reason'], first)
+
+    def test_codex_subagent_todo_writes_belong_to_the_dispatch_turn(self):
+        from agentkit import session, todo
+
+        self.govern()
+        path = todo.file_of(f'dir:{self.project.resolve()}')
+        reply = "Once the build finishes, I'll check the logs."
+        for tool in ('apply_patch', 'Bash'):
+            with self.subTest(tool=tool):
+                sid = f'session-{tool}'
+                self.run_hook('codex', self.claude('UserPromptSubmit', sid, turn_id='t-1', prompt='Check the build'))
+                start = self.claude('SubagentStart', sid, turn_id='t-1', agent_id='worker')
+                self.run_hook('codex', start)
+                inp = {'input': f'*** Begin Patch\n*** Update File: {path}\n*** End Patch'} if tool == 'apply_patch' else {
+                    'command': f'touch "{path}"'}
+                call = self.claude('PreToolUse', sid, turn_id='child-turn', agent_id='worker', tool_name=tool, tool_input=inp)
+                self.assertEqual(self.run_hook('codex', call), ('', '', 0))
+                path.write_text('- [ ] Check the logs\n  due:\n')
+                post = dict(call, hook_event_name='PostToolUse')
+                out, _, _ = self.run_hook('codex', post)
+                self.assertIn('due must be a valid YYYY-MM-DD date', json.loads(out)['reason'])
+                self.assertFalse(session.load(sid)['touched_todo'])
+
+                self.run_hook('codex', call)
+                path.write_text('- [ ] Check the logs\n  waiting: user\n')
+                self.assertEqual(self.run_hook('codex', post), ('', '', 0))
+                self.assertTrue(session.load(sid)['touched_todo'])
+                stop = self.claude('Stop', sid, turn_id='t-1', last_assistant_message=reply)
+                self.assertEqual(self.run_hook('codex', stop), ('', '', 0))
+
+                self.run_hook('codex', dict(start, agent_id='late-worker'))
+                self.run_hook('codex', self.claude('UserPromptSubmit', sid, turn_id='t-2', prompt='Check the next build'))
+                self.run_hook('codex', dict(call, agent_id='late-worker'))
+                path.write_text('- [ ] Check the archived logs\n  waiting: user\n')
+                self.assertEqual(self.run_hook('codex', dict(post, agent_id='late-worker')), ('', '', 0))
+                self.assertTrue(session.load((sid, 'late-worker'))['touched_todo'])
+                self.assertFalse(session.load(sid)['touched_todo'])
+                out, _, _ = self.run_hook('codex', dict(stop, turn_id='t-2'))
+                self.assertIn('AK-promise-todo', json.loads(out)['reason'])
+
+    def test_subagent_stop_archives_only_the_subagent_journal(self):
+        from agentkit import journal, session, store
+
+        self.govern()
+        hooks = json.loads((REPO / 'plugins' / 'codex' / 'hooks.json').read_text())['hooks']
+        for name in ('SubagentStart', 'SubagentStop'):
+            self.assertIn('hook --harness codex', hooks[name][0]['hooks'][0]['command'])
+
+        for harness in ('codex', 'claude'):
+            with self.subTest(harness=harness):
+                sid = f'{harness}-session'
+                self.run_hook(harness, self.claude('UserPromptSubmit', sid, turn_id='t-1', prompt='Check the build'))
+                parent = session.load(sid)
+                self.run_hook(harness, self.claude('SubagentStart', sid, turn_id='t-1', agent_id='worker'))
+                path = self.project / 'output.txt'
+                path.write_text('Build passed.\n')
+                self.run_hook(harness, self.claude('PostToolUse', sid, turn_id='child-turn', agent_id='worker',
+                                                  tool_name='Write', tool_input={'file_path': str(path)}))
+                self.assertIn('j', session.load((sid, 'worker')))
+
+                stop = self.claude('SubagentStop', sid, turn_id='t-1', agent_id='worker', agent_transcript_path='worker.jsonl',
+                                   last_assistant_message='Build passed. Want me to check?')
+                self.assertEqual(self.run_hook(harness, dict(stop, agent_id=None)), ('', '', 0))
+                for _ in range(2):
+                    self.assertEqual(self.run_hook(harness, stop), ('', '', 0))
+                self.assertNotIn('j', session.load((sid, 'worker')))
+                self.assertEqual(session.load(sid), parent)
+                records = [record for record in journal.records(store.today()) if record['session'] == sid]
+                self.assertEqual(len(records), 1)
+                record = records[0]
+                self.assertEqual((record['status'], record['transcript'], record['reply'], record['writes']),
+                                 ('done', 'worker.jsonl', 'Build passed. Want me to check?', ['output.txt']))
+
+    def test_dangling_question_feedback_names_the_clients_question_tool(self):
+        from agentkit import builtin, config
+
+        for lang in ('en', 'zh'):
+            config.set_config(language=lang)
+            for harness, tool in (('claude', 'AskUserQuestion'), ('antigravity', 'ask_question'),
+                                  ('codex', 'request_user_input_async / request_user_input')):
+                with self.subTest(harness=harness, lang=lang):
+                    message = builtin.dangling_question({'harness': harness, 'reply': 'Want me to check?'}, {})
+                    self.assertIn(tool, message)
+                    if harness != 'claude':
+                        self.assertNotIn('AskUserQuestion', message)
 
     def test_antigravity_checkpoint_counts_as_compaction(self):
         tr = self.tmp / 'transcript_full.jsonl'

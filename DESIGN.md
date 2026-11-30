@@ -16,7 +16,7 @@
 
 | 档 | 什么时候 | 用户感知到的 |
 |---|---|---|
-| 0 | 装上（默认） | 说一次就记住、犯一次就不再犯、待办每天核对、每天自检。没有治理窗口，每个窗口各管各的；回复结束时的检查（承诺没记待办、要求没落地、回复语言）只提醒一次，不把 agent 打回去；安全拦截不变 |
+| 0 | 装上（默认） | 说一次就记住、犯一次就不再犯、待办每天核对、每天自检。没有治理窗口，每个窗口各管各的；回复结束时，承诺没记待办（`AK-promise-todo`）、结尾把决定留给用户（`AK-dangling-question`）、要求没落地和回复语言这几项检查每轮各提醒一次；安全拦截照常 |
 | 1 | 用户指定一个治理窗口（在那个窗口里说一声，带用户原话运行 `agent-kit seat governance`） | 规范、全局记忆和巡检由治理窗口负责；新窗口自动纳入，第一次交代完事后请用户确认一次职责；回复结束时的检查照常拦 |
 | 2 | 用户在策略里打开 `strict` | 纳入前只读（提问、发消息、搜索不受影响）、指名窗口才有的权限（如运维）、工作标记（如研究） |
 
@@ -67,9 +67,11 @@ agent-kit/                      仓库根目录同时是三家的插件根
 
 ## 统一事件
 
-`session_start(reason)`、`user_turn(prompt)`、`before_tool(tool)`、`after_tool(tool)`、`turn_stop(reply, stop_active)`，另有 Antigravity 专用的 `step`。`tool` 统一成 `{name, kind: shell|write|read|other, command, paths, text, response}`；路径按会话的工作目录补全成绝对路径（Codex 的补丁是相对路径）。
+`session_start(reason)`、`user_turn(prompt)`、`before_tool(tool)`、`after_tool(tool)`、`turn_stop(reply, stop_active)`，另有 Antigravity 的 `step` 和 Claude Code 的 `tool_failure`（记录 `AskUserQuestion` 调用）。`tool` 统一成 `{name, kind: shell|write|read|other, command, paths, text, response}`；路径按会话的工作目录补全成绝对路径（Codex 的补丁是相对路径）。
 
 同一会话的事件在会话锁下串行处理，三家并行调用工具时，"本轮写过待办""本轮推送过"这类状态不会互相覆盖。回复结束时的检查不解析各家的会话记录，由核心自己记本轮状态；只有 Antigravity 的 Stop 不带回复文字，从它的对话记录末尾取最后一条 PLANNER_RESPONSE（只读末尾，长会话也不慢），取不到就放行。
+
+Codex 用 `turn_id` 判断轮次。同一 ID 的补充消息沿用本轮的工具调用记录和 Stop 去重状态。Codex 和 Claude Code 的子代理按 `agent_id` 保存提问和 Stop 状态。`SubagentStart` 记录派发时的父轮，子代理通过写后检查的待办变更记到该父轮。`SubagentStop` 归档子代理日志，两家的子代理状态文件都随会话状态在 14 天后清理。
 
 ## 通用机制和个人策略
 
@@ -77,6 +79,7 @@ agent-kit/                      仓库根目录同时是三家的插件根
 - 进策略：路径和主机规则、严格档、指名窗口的权限、关键词、大小上限、临时会话的标记（`ephemeral_env`、`ephemeral_paths`）、范围外允许写的目录、要不要先确认新规则。
 - 规则写成带触发条件的全局记忆，每条附"应该拦"和"不该拦"的例子，核心自动跑。表达不了的写成用户自己的规则脚本，同样配例子。非内置规则在时限内运行（写坏的正则卡不住每次 hook），脚本里的 print 到不了各家的回复。
 - 临时会话（别的工具起的工人、只读快照）只受安全规则约束，不建工位、不写记忆、不走回复结束时的检查。
+- `AK-dangling-question` 在 `turn_stop` 检查最后一个正文段落，列表收尾时只看最后一项。检查跳过代码块、有来源标题的末尾链接附录、引语和紧接明确答案的问句。通过 PreToolUse 检查的提问调用当即记入本轮，PostToolUse 记录用户答案。中英文模式由策略的 `patterns.dangling_question` 提供，命中时沿用 `AK-promise-todo` 的每轮一次机制。
 - 回复语言：中文环境下，回复结束时检查最终回复（中途的进度说明不查；去掉代码、命令、路径和 snake_case、file.ext 这类标识符后，英文字母超过 40 个且多于汉字的 4 倍算英文；各家自动生成的 API 报错文本不算；用户在这条消息里明确要英文时不查）。最终回复取各家 Stop 事件自带的回复文字，不读会话记录（记录可能还没写到最后一条）。重写后仍是英文再打回一次，之后放行，不会死循环。上下文压缩后提醒一次。
 - 窗口怎么开关、怎么推送给治理窗口，由用户自己的脚本接（策略 `notify_command`）。
 

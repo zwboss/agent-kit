@@ -35,6 +35,12 @@
    "\\bI(?:'ll| will) (?:follow up|get back to you|check (?:back|again|later)|report back|update you|come back to)",
    "\\b(?:later|tomorrow|next time|(?:after|once|when) [^.\\n]{1,60} (?:finishes|is done|completes|lands|passes|is back|comes back)),? I(?:'ll| will)\\b"
   ],
+  "dangling_question": [
+   "(?m)(?:^|(?<=[。！？.!?，,；;]))[ \\t]*(?:[-+*][ \\t]+)?(?:\\*\\*|__)?(?:要不要我[^。！？!?\\n]*|要我[^。！？!?\\n]*?[吗么][ \\t]*|(?:(?:如果)?你?需要的话|如果你?(?:需要|愿意)|如需[^。！？!?\\n，,]*)[ \\t]*[，,]?[ \\t]*我可以[^。！？!?\\n]*)[。！？!?]?",
+   "(?m)(?:^|(?<=[。！？.!?，,；;]))[ \\t]*(?:[-+*][ \\t]+)?(?:\\*\\*|__)?你看看?[，,]?[ \\t]*(?:要不要|选(?:哪[个项种]|什么)|(?:该|应该)?怎么(?:处理|办|选)|如何(?:选|处理)|(?:这样)?(?:行不行|可不可以)|是否)[^。！？!?\\n]*[?？]",
+   "(?m)(?:^|(?<=[。！？.!?]))[ \\t]*(?:[-+*][ \\t]+)?(?:\\*\\*|__)?(?:你(?:来)?决定(?:吧|就好|(?:要不要|是否|怎么)[^。！？!?\\n]*)?|(?:我)?等你确认(?:一下|(?:后[，,]?)?[ \\t]*(?:再|我(?:再|就|来))[^。！？!?\\n]*)?)(?=[ \\t]*(?:[。！？.!?]|[，,][ \\t]*我(?:再|就|等)|\\*\\*|__|$))",
+   "(?m)(?:^|(?<=[。！？.!?，,；;]))[ \\t]*(?:[-+*][ \\t]+)?(?:\\*\\*|__)?(?:(?:want me to|would you like me to|do you want me to|let me know if you(?:['’]d| would) like)\\b(?:[^.!?。！？\\n]|\\.(?=\\w))*[.!?。！？]?|should I\\b(?:[^.!?。！？\\n]|\\.(?=\\w))*[?？])"
+  ],
   "auto_followup": "自动(?:通知|收到|提醒|跟进)|会通知我|会直接通知|告诉我|\\bnotif(?:y|ies|ied) (?:me|you) automatically\\b|\\byou(?:'ll| will) be notified\\b",
   "standing": "以后|今后|往后|从现在起|每次都?|一律|都要|都得|不要再|别再|不许|永远|记住|记得要|规定|\\bfrom now on\\b|\\balways\\b|\\bnever again\\b|\\bevery time\\b|\\bremember to\\b|\\bdon'?t ever\\b|\\bgoing forward\\b",
   "correction": "不对|不合理|错了|不是这样|重来|搞错|别这样|不要这样|为什么又|又忘了|说过多少次|\\bthat'?s (?:wrong|not right|not what i)\\b|\\byou got it wrong\\b|\\bredo (?:it|this)\\b|\\bwhy did you\\b|\\bi told you\\b|\\bnot what i asked\\b",

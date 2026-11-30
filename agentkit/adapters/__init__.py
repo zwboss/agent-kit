@@ -2,8 +2,10 @@
 
 Unified event (a dict):
   harness     'claude' | 'codex' | 'antigravity'
-  event       'session_start' | 'user_turn' | 'before_tool' | 'after_tool' | 'turn_stop' | 'step'
+  event       'session_start' | 'user_turn' | 'before_tool' | 'after_tool' | 'tool_failure' | 'turn_stop' | 'step'
   session     session id;  cwd  working directory;  transcript  transcript path or ''
+  turn_id     Codex's active turn id, when available;  agent_id  the subagent's id, when present
+  subagent_start / subagent_stop   Codex and Claude Code subagent lifecycle events
   reason      session_start only: 'startup' | 'resume' | 'clear' | 'compact'
   prompt      user_turn: the user's message
   tool        before_tool / after_tool: {'name', 'kind': 'shell'|'write'|'read'|'other', 'command', 'paths', 'text',
@@ -24,6 +26,8 @@ from pathlib import Path
 
 PATCH_FILE = re.compile(r'^\*\*\* (?:Update|Add|Delete) File: (.+)$', re.M)
 PATCH_MOVE = re.compile(r'^\*\*\* Move to: (.+)$', re.M)
+QUESTION_TOOLS = {'claude': ('AskUserQuestion',), 'codex': ('request_user_input_async', 'request_user_input'),
+                  'antigravity': ('ask_question', 'ask_user')}
 
 
 def patch_paths(text):

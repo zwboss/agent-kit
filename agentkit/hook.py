@@ -33,7 +33,6 @@ from . import activity, adapters, builtin, config, govern, journal, memory, norm
 from .i18n import t
 
 NO_COMPACT_EVENT = ('antigravity',)
-QUESTION_TOOLS = ('AskUserQuestion', 'request_user_input', 'ask_question', 'ask_user')
 
 
 def paused(project_root, sid):
@@ -511,6 +510,8 @@ def jot(fn, *args, **kw):
 # ------------------------------------------------------------------ events
 
 def register_session(e, s, ctx):
+    if e.get('agent_id'):
+        return ''  # a Codex subagent shares the parent session's registration
     sid = e.get('session', '')
     status = seats.on_session_start(ctx['seat'], sid)
     s['seat_status'] = status
@@ -564,16 +565,30 @@ def needs_base(e, s):
     return e['harness'] in NO_COMPACT_EVENT and s.get('turns_since_base', 0) >= every
 
 
+def begin_turn(e, s):
+    turn_id = e.get('turn_id') or s.get('turn_id')
+    if turn_id and turn_id == s.get('turn_id'):
+        session.remember_prompt(s, e.get('prompt', ''))  # Codex can receive another user message in this turn
+        return False
+    jot(journal.close, s, 'interrupted')
+    session.new_turn(s, e.get('prompt', ''))
+    if turn_id:
+        s['turn_id'] = turn_id
+    return True
+
+
 def on_user_turn(e, s, ctx):
     if not s.get('seat_status') and ctx['seat']:  # no session start came: register the window now
         register_session(e, s, ctx)
-    jot(journal.close, s, 'interrupted')  # the last turn never reached its end
-    session.new_turn(s, e.get('prompt', ''))
-    s['turns_since_base'] = s.get('turns_since_base', 0) + 1
+    if begin_turn(e, s):
+        s['turns_since_base'] = s.get('turns_since_base', 0) + 1
     delivery = session.Delivery(session_budget())
     said = e.get('prompt', '')
     flags = prompt_flags(s, ctx, said)
-    jot(journal.start, s, ctx, said if flags is not None else '', flags or [], auto=flags is None)
+    if not s.get('j'):
+        jot(journal.start, s, ctx, said if flags is not None else '', flags or [], auto=flags is None)
+    elif flags:
+        s['j']['flags'] = list(dict.fromkeys(s['j']['flags'] + flags))
     start = needs_base(e, s)
     if start:
         compacted = bool(s.get('base_at')) and s.get('compacted_at', 0) > s['base_at']
@@ -659,6 +674,8 @@ def on_before_tool(e, s, ctx):
         if n == 2 and ctx['seat']:  # the same rule twice in one turn: the agent is trying another way round it
             govern.record_error('repeated-block', ctx['seat'], ctx['project'], context=f'{rule}: {msg[:200]}', key=rule,
                                 session=ctx['session'])
+    if not blocks and tl.get('name') in adapters.QUESTION_TOOLS[e['harness']]:
+        s['asked_user'] = True
     if not blocks and ctx['seat']:
         for st, f, name, desc in memory.recall(e.get('tool'), ctx['seat'], ctx['domain']):
             if session.once(s, f'recall:{st}/{f}'):
@@ -732,11 +749,14 @@ def on_after_tool(e, s, ctx):
     tl = e.get('tool') or {}
     feedback = []
     me = who(ctx)
-    if tl.get('name') in QUESTION_TOOLS:
-        before = len(s.get('answers', []))
-        session.remember_answers(s, tl.get('response'))
-        if len(s.get('answers', [])) > before:
-            jot(journal.answered, s, ctx, s['answers'][-1]['text'])
+    name = tl.get('name')
+    if name in adapters.QUESTION_TOOLS[e['harness']]:
+        s['asked_user'] = True
+        if name != 'request_user_input_async':  # the async tool returns a request receipt, not the user's answer
+            before = len(s.get('answers', []))
+            session.remember_answers(s, tl.get('response'))
+            if len(s.get('answers', [])) > before:
+                jot(journal.answered, s, ctx, s['answers'][-1]['text'])
     paths = list(tl.get('paths', [])) if tl.get('kind') == 'write' else []
     if tl.get('kind') == 'shell' and not rules.read_only(tl.get('command', '')):
         ctx['command'] = tl.get('command', '').replace('~', str(Path.home())).replace('$AGENT_KIT_HOME', str(store.home()))
@@ -837,6 +857,7 @@ def after_write(p, s, ctx, me, tl):
             keep(ctx, p, f'rules: {Path(p).name}')
     if not out and (is_todo or config.extra_match(p, 'todo_files_extra')):
         s['touched_todo'] = True
+        ctx['todo_written'] = True
     if tl.get('kind') == 'write':
         s['edits'][p] = s['edits'].get(p, 0) + 1
         if s['edits'][p] == 4 and ctx['seat']:
@@ -955,9 +976,14 @@ def on_step(e, s, ctx):
     return {'inject': delivery.parts}
 
 
+def on_tool_failure(e, s, ctx):
+    s['asked_user'] = True  # only Claude's failed AskUserQuestion is mapped to this event
+    return {}
+
+
 HANDLERS = {'session_start': on_session_start, 'user_turn': on_user_turn, 'before_tool': on_before_tool,
             'after_tool': on_after_tool, 'turn_stop': on_turn_stop, 'pre_invocation': on_pre_invocation,
-            'step': on_step}
+            'step': on_step, 'tool_failure': on_tool_failure}
 
 
 def run_ephemeral(e, s, ctx):
@@ -992,10 +1018,20 @@ def handle(harness, data):
 
 def run_event(harness, ad, e, started):
     sid = e.get('session', '')
+    agent_id = e.get('agent_id')
+    event = e['event']
+    state_key = (sid, agent_id) if agent_id else sid
     store.ensure_repo()
     with session.lock(sid):
-        s = session.load(sid)
-        new = not s.get('sid') and e['event'] == 'session_start' and e.get('reason') not in ('resume', 'compact')
+        s = session.load(state_key)
+        parent = session.load(sid) if agent_id else {}
+        parent_turn = parent.get('turn_id') or parent.get('turn_start')
+        if agent_id:
+            if not s.get('sid'):
+                s.update({key: parent[key] for key in ('seat', 'project', 'ephemeral') if key in parent})
+            if event == 'subagent_start' or 'parent_turn' not in s:
+                s['parent_turn'] = parent_turn
+        new = not s.get('sid') and event == 'session_start' and e.get('reason') not in ('resume', 'compact')
         s['sid'], s['harness'] = sid, harness
         s.setdefault('cwd', e.get('cwd', ''))
         if e.get('transcript'):
@@ -1007,12 +1043,19 @@ def run_event(harness, ad, e, started):
             if s.get('j') and (s['j'].get('domain', ''), s['j'].get('domain_epoch', '')) != (ctx['domain'], epoch):
                 jot(journal.close, s, 'interrupted')
             session.update_domain(s, ctx['domain'], epoch, new=new)
+            if event not in ('user_turn', 'subagent_start', 'subagent_stop') and e.get('turn_id') and e['turn_id'] != s.get('turn_id'):
+                begin_turn(e, s)  # a tool or Stop can be the first event observed for this turn
         pause = paused(ctx['project'], sid)
-        if pause:
+        if event == 'subagent_stop':
+            jot(journal.close, s, 'done', e.get('reply', ''))
             r = {}
-            if e['event'] in ('user_turn', 'pre_invocation') and e.get('prompt') != s.get('prompt'):
-                jot(journal.close, s, 'interrupted')  # paused: no journal until agent-kit is on again
-                session.new_turn(s, e.get('prompt', ''))  # `agent-kit on --quote` must still find the user's words
+        elif event == 'subagent_start':
+            r = {}
+        elif pause:
+            r = {}
+            if e['event'] in ('user_turn', 'pre_invocation') and (e.get('prompt') != s.get('prompt') or
+                    e.get('turn_id') and e['turn_id'] != s.get('turn_id')):
+                begin_turn(e, s)  # `agent-kit on --quote` must still find the user's words
             if e['event'] == 'before_tool':  # what would have been blocked is still recorded
                 boundaries = {'AK-internal-files', 'AK-governance-files', 'AK-seat-scope', 'AK-strict-readonly'}
                 enforced = []
@@ -1026,7 +1069,11 @@ def run_event(harness, ad, e, started):
         else:
             r = HANDLERS[e['event']](e, s, ctx)
         rendered = ad.render(e, r)
-        session.save(sid, s)
+        session.save(state_key, s)
+        if (agent_id and ctx.get('todo_written') and parent_turn and s.get('parent_turn') == parent_turn
+                and not parent['touched_todo']):
+            parent['touched_todo'] = True
+            session.save(sid, parent)
         if ctx['commit']:
             msgs = list(dict.fromkeys(m for _, m in ctx['commit']))
             store.commit('; '.join(msgs)[:200], who(ctx), [p for p, _ in ctx['commit']])
