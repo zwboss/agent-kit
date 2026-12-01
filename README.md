@@ -231,6 +231,24 @@ named governs; another window opened in that project is a work window); a new wi
 scope set first (`agent-kit seat new`); a window with a scope cannot write outside it (it may also be given input directories, `read_scope`: a program may read there, nothing is written there), and one tagged `readonly` writes nowhere (no scope means no scope check) (temporary and the harness's own working folders aside; what runs on another machine over `ssh` is not judged against this one). Tier 2 (`"strict": true`): windows not yet admitted are read-only
 (asking and messaging still work), and you can name windows that alone hold a permission.
 
+Set `"delete_extra": ["/mnt/shared"]` in `policy.json` to let scoped windows delete entries inside
+`/mnt/shared`. The default is an empty list. As with `scope_extra`, entries expand `~` and environment
+variables and are skipped if a variable is undefined or the result is relative. The deletion exception
+carries no permission for windows tagged `readonly`. For eligible windows, it
+covers `rm`, `rmdir`, `unlink`, `find … -delete`, and Antigravity's `delete_file` when available.
+It also covers the source of a positional `mv` to a writable location. The configured directory and
+its ancestors receive no exception. The usual write checks apply to move destinations, copies, edits,
+redirections, and `find -exec`. The other guards still apply. See the configured paths in
+`agent-kit doctor`, `agent-kit seat list`, and the session duty summary.
+
+Add `"governance_files_extra": ["/mnt/private-policy/policy.json", "/mnt/private-policy/rules/*.py"]`
+to `policy.json` to reserve those source files for the governance window. The default is `[]`.
+Entries use the same `~` and environment-variable expansion as `scope_extra`. Directory entries cover
+their contents, and `*` matches within a single path component. Work windows can still read protected
+files and edit other files in the same repository. The protection covers writes, moves and deletes,
+including deletions allowed by `delete_extra`. Request changes with `agent-kit propose` and see the
+configured paths and patterns in `agent-kit doctor`, `agent-kit seat list`, and the session duty summary.
+
 **The governance inbox.** Code files anything that needs judgment: new windows, proposed rules,
 corrections, failed self-tests, work for another window, rules and verify commands waiting for your OK,
 the daily review (norms, global memory, every window's memory, inbox items older than a

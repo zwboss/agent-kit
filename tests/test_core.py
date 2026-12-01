@@ -2106,11 +2106,14 @@ class Core(Home):
         p = store.path('policy.json')
         p.write_text(json.dumps({'packs': []}))
         store.commit('policy baseline', 'test', [p])
-        p.write_text(json.dumps({'packs': [], 'strict': True}))
+        p.write_text(json.dumps({'packs': [], 'strict': True, 'delete_extra': ['/mnt/shared'],
+                                 'governance_files_extra': ['/mnt/private-policy/policy.json']}))
         _, err, code = self.write(p)
         self.assertIn('put back', err)
         config._cache.clear()
         self.assertNotIn('strict', json.loads(p.read_text()))
+        self.assertNotIn('delete_extra', json.loads(p.read_text()))
+        self.assertNotIn('governance_files_extra', json.loads(p.read_text()))
         self.prompt('yes, change it: turn on strict mode for all windows')
         self.assertNotEqual(govern.grant('strict mode', self.me()), '')  # too short
         self.assertEqual(govern.grant('yes, change it: turn on strict mode', self.me()), '')
@@ -2741,6 +2744,336 @@ class Core(Home):
         self.assertIn('AK-seat-scope', err)
         _, _, code = self.bash(f'agent-kit todo assign tool "fix the build" --done-when "make passes"')
         self.assertNotEqual(code, 2)                                      # handing the work out is its job
+
+    def test_delete_extra_only_exempts_known_removals_through_pre_tool_use(self):
+        from agentkit import seats
+        shared, outside = self.other('shared'), self.other('outside')
+        sub, protected = shared / 'old', shared / 'keep'
+        sub.mkdir()
+        protected.mkdir()
+        (outside / 'link').symlink_to(sub)
+        self.policy(governance_seat='control', scope_temp=[],
+                    delete_extra=['$AGENT_KIT_TEST_SHARED', str(protected), 'outside',
+                                  '/mnt/${AGENT_KIT_TEST_UNDEFINED}'])
+        seats.admit('name:work', scope_=[str(self.project)], read_scope_=[str(shared)])
+        with mock.patch.dict(os.environ, {'AGENT_KIT_TEST_SHARED': str(shared)}):
+            os.environ.pop('AGENT_KIT_TEST_UNDEFINED', None)
+            self.start(seat_env='work')
+            for command, want in (
+                    (f'rm -rf {sub}', 0),
+                    (f'/bin/rm -f -- {sub}/old.txt', 0),
+                    (f'rmdir {sub}', 0),
+                    (f'unlink {sub}/old.txt', 0),
+                    (f'cd {shared} && rm -rf old', 0),
+                    (f'find {sub} -delete', 0),
+                    (f'find {sub} -delete -fprint {self.project}/removed.txt', 0),
+                    (f'mv {sub} {self.project}/old', 0),
+                    (f'rm -rf {shared}', 2),
+                    (f'rm -rf {shared.parent}', 2),
+                    (f'rm -rf {protected}', 2),
+                    (f'rm -rf {shared}/*', 2),
+                    (f'rm -rf {outside}/anything', 2),
+                    (f'rm -rf {outside}/link', 2),
+                    (f'rm -W {sub}/old.txt', 2),
+                    (f'rmdir -p {sub}', 2),
+                    (f'find {shared} -delete', 2),
+                    (f'find -L {sub} -delete', 2),
+                    (f"find {sub} -exec rm -f '{{}}' +", 2),
+                    (f"find {self.project} -delete -exec touch {sub}/new.txt ';'", 2),
+                    (f'find {sub} -delete -fprint {sub}/new.txt', 2),
+                    (f'rm -rf {sub} > {sub}', 2),
+                    (f'echo hello > {sub}/new.txt', 2),
+                    (f'touch {sub}/new.txt', 2),
+                    (f'cp a.txt {sub}/new.txt', 2),
+                    (f'cp --target-directory={sub} a.txt', 2),
+                    (f'mv a.txt {sub}/new.txt', 2),
+                    (f'mv --target-directory={sub} a.txt', 2),
+                    (f'mv {sub}/old.txt {outside}/new.txt', 2),
+                    (f'mv --exchange {sub}/old.txt {self.project}/old.txt', 2)):
+                with self.subTest(command=command):
+                    _, err, code = self.bash(command)
+                    self.assertEqual(code, want, err)
+                    if want:
+                        self.assertIn('AK-seat-scope', err)
+
+            self.assertEqual(self.write(sub / 'new.txt', post=False)[2], 2)
+            for workdir, want in ((shared, ''), (outside, 'AK-seat-scope'), (self.home(), 'AK-internal-files')):
+                name = 'state' if workdir == self.home() else 'old'
+                out, err, code = self.run_hook('codex', self.claude(
+                    'PreToolUse', 'codex-work', tool_name='exec_command',
+                    tool_input={'cmd': f'rm -rf {name}', 'workdir': str(workdir)}))
+                self.assertEqual(code, 0, err)
+                if want:
+                    self.assertIn(want, out)
+                else:
+                    self.assertEqual(out, '')
+            for args in (('doctor',), ('seat', 'list'), ('seat', 'list', '--tree')):
+                code, out, err = self.cli(*args)
+                self.assertEqual(code, 0, err)
+                line = next(line for line in out.splitlines() if 'delete_extra' in line)
+                self.assertIn(str(shared), line)
+                self.assertIn(str(protected), line)
+                self.assertNotIn('UNDEFINED', line)
+                self.assertNotIn('outside', line)
+
+            for path, want in ((sub / 'old.txt', ''), (shared, 'AK-seat-scope'), (outside / 'link', 'AK-seat-scope')):
+                code, out, err = self.cli('hook', '--harness', 'antigravity', input_text=json.dumps({
+                    'hookEventName': 'PreToolUse', 'conversationId': 'agy', 'cwd': str(self.project),
+                    'toolCall': {'name': 'delete_file', 'args': {'TargetFile': str(path)}},
+                }))
+                self.assertEqual(code, 0, err)
+                if want:
+                    self.assertIn(want, out)
+                else:
+                    self.assertEqual(out, '')
+
+            self.policy(delete_extra=str(shared))
+            _, err, code = self.bash(f'rm -rf {sub}')
+            self.assertEqual(code, 2, err)
+            self.assertIn('AK-seat-scope', err)
+
+    def test_delete_extra_preserves_other_pre_tool_use_guards(self):
+        from agentkit import seats, store
+        self.policy(governance_seat='control', scope_temp=[], delete_extra=[str(self.home().parent)])
+        seats.admit('name:work', scope_=[str(self.project)])
+        self.start(seat_env='work')
+        for command, rule in (
+                (f'rm -rf {self.home()}', 'AK-internal-files'),
+                (f'rm -rf {store.path("state", "journal")}', 'AK-internal-files'),
+                (f'rm -f {store.path("norms.md")}', 'AK-governance-files'),
+                (f'mv {self.home().parent}/id_ed25519 {self.project}/key', 'AK-private-key')):
+            with self.subTest(command=command):
+                _, err, code = self.bash(command)
+                self.assertEqual(code, 2, err)
+                self.assertIn(rule, err)
+
+    def test_find_read_only_exec_retains_head_input_semantics(self):
+        from agentkit import seats
+        shared, outside = self.other('shared'), self.other('outside')
+        self.policy(governance_seat='control', scope_temp=[], delete_extra=[], governance_files_extra=[])
+        seats.admit('name:work', scope_=[str(self.project)], read_scope_=[str(shared)])
+        self.start(seat_env='work')
+        read = f"find {shared} -name '*.log' -exec wc -l '{{}}' +"
+        for options in ('', f' -fprint {self.project}/list.txt'):
+            _, err, code = self.bash(read + options)
+            self.assertEqual(code, 0, err)
+        for command in (f'{read} -fprint {outside}/list.txt', f'{read} > {outside}/list.txt'):
+            _, err, code = self.bash(command)
+            self.assertEqual(code, 2, err)
+            self.assertIn('AK-seat-scope', err)
+
+        self.policy(governance_files_extra=[str(shared / 'protected.log')])
+        self.assertEqual(self.bash(read)[2], 0)
+        _, err, code = self.bash(f'{read} -fprint {shared}/list.txt')
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-seat-scope', err)
+
+    def test_delete_extra_checks_filtered_find_and_relative_glob_candidates(self):
+        from agentkit import seats
+        shared = self.other('shared')
+        (shared / 'nested').mkdir()
+        for name in ('old.log', 'restricted.log', 'nested/old.log'):
+            (shared / name).touch()
+        self.policy(governance_seat='control', scope_temp=[], delete_extra=[str(shared)])
+        seats.admit('name:work', scope_=[str(self.project)])
+        self.start(seat_env='work')
+        for command, rule in (
+                (f"find {shared} -mindepth 1 -maxdepth 1 -type f -name 'old.log' -delete", ''),
+                (f"find {shared} -mindepth 1 -path '{shared}/old.log' -delete", ''),
+                (f"find {shared} -type f -name 'missing.log' -delete", ''),
+                (f"find {shared} -type f -name 'old.log' -delete", ''),
+                (f"find {shared} -maxdepth 1 -type f -name '[^x]*.log' -delete", 'AK-seat-scope'),
+                (f"find {shared} -maxdepth 1 -type f -name 'old.[l]og' -delete", 'AK-seat-scope'),
+                (f"find {shared} ! -name 'missing.log' -delete", 'AK-seat-scope'),
+                (f'find {shared} -delete', 'AK-seat-scope'),
+                (f'cd {shared} && rm old*.log', ''),
+                (f'cd {shared} && rm ./old*.log', '')):
+            with self.subTest(command=command):
+                _, err, code = self.bash(command)
+                self.assertEqual(code, 2 if rule else 0, err)
+                if rule:
+                    self.assertIn(rule, err)
+
+        self.policy(governance_files_extra=[str(shared / 'restricted.log')])
+        for command in (f"find {shared} -mindepth 1 -maxdepth 1 -type f -name 'old.log' -delete",
+                        f"find {shared} -maxdepth 1 -type f -name '[^x]*.log' -delete",
+                        f'cd {shared} && rm restricted*.log',
+                        f'cd {shared} && rm ./restricted*.log'):
+            with self.subTest(command=command):
+                _, err, code = self.bash(command)
+                self.assertEqual(code, 2, err)
+                self.assertIn('AK-governance-files', err)
+
+    def test_filtered_find_keeps_original_internal_and_governance_write_targets(self):
+        from agentkit import seats
+        self.policy(governance_seat='control', scope_temp=[], delete_extra=[str(self.other('shared'))])
+        seats.admit('name:work', scope_=[str(self.project)])
+        self.start(seat_env='work')
+        for pattern in ('missing.log', '[^x]*.md'):
+            with self.subTest(pattern=pattern):
+                _, err, code = self.bash(f"find {self.home()} -maxdepth 1 -type f -name '{pattern}' -delete")
+                self.assertEqual(code, 2, err)
+                self.assertIn('AK-internal-files', err)
+                self.assertIn('AK-governance-files', err)
+
+    def test_delete_extra_preserves_logical_pwd_and_subshell_entry_directories(self):
+        from agentkit import seats
+        shared, outside = self.other('shared'), self.other('outside')
+        sub = shared / 'sub'
+        sub.mkdir()
+        (outside / 'link').symlink_to(sub)
+        self.policy(governance_seat='control', scope_temp=[], delete_extra=[str(shared)])
+        seats.admit('name:work', scope_=[str(self.project)])
+        self.start(seat_env='work')
+        for command, want in (
+                (f'cd {shared} && rm -rf old', 0),
+                (f'cd {outside}/link/.. && rm -rf old', 2),
+                (f'cd {outside}/link && cd .. && rm -rf old', 2),
+                (f'cd {shared} && cd -P {outside} && rm -rf old', 2),
+                (f'cd {shared} && cd - && rm -rf old', 2),
+                (f'cd {shared} && cd - && rm -rf {shared}/old', 0),
+                (f"(rm -f old.log); cd {shared}", 2),
+                (f'(cd {shared} && pwd); rm -rf old', 2),
+                (f'cd {shared} && (rm -f old.log); cd {outside}', 0),
+                (f'(cd {shared} && (rm -f old.log)); cd {outside}', 0),
+                (f"bash -c 'rm -f old.log'; cd {shared}", 2),
+                (f"sh -c 'rm -f old.log'; cd {shared}", 2),
+                (f"cd {shared} && bash -c 'rm -f old.log'; cd {outside}", 0),
+                (f"cd {outside}/link && sh -c 'cd .. && rm -f old.log'", 2),
+                (f"bash -c 'cd {shared} && rm -f old.log'; cd {outside}", 0),
+                (f"cd {shared} && bash -c 'cd - && rm -f old.log'", 2)):
+            with self.subTest(command=command):
+                _, err, code = self.bash(command, cwd=outside)
+                self.assertEqual(code, want, err)
+                if want:
+                    self.assertIn('AK-seat-scope', err)
+
+    def test_readonly_session_shows_path_policies_but_gets_no_delete_exception(self):
+        from agentkit import seats
+        shared = self.other('shared')
+        protected = self.project / 'policy.json'
+        self.policy(governance_seat='control', scope_temp=[], delete_extra=[str(shared)],
+                    governance_files_extra=[str(protected)])
+        seats.admit('name:reader', tags_=['readonly'])
+        seats.admit('name:work', scope_=[str(self.project)])
+        out, err, code = self.start('reader', seat_env='reader')
+        self.assertEqual(code, 0, err)
+        self.assertIn('delete_extra (inactive for this read-only window)', out)
+        self.assertIn(str(shared), out)
+        self.assertIn('governance_files_extra', out)
+        self.assertIn(str(protected), out)
+        _, err, code = self.bash(f'rm -f {shared}/old.log', 'reader')
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-seat-scope', err)
+        out, err, code = self.run_hook('antigravity', {
+            'hookEventName': 'PreToolUse', 'conversationId': 'reader-agy', 'cwd': str(self.project),
+            'toolCall': {'name': 'delete_file', 'args': {'TargetFile': str(shared / 'old.log')}},
+        })
+        self.assertEqual(code, 0, err)
+        self.assertIn('AK-seat-scope', out)
+        out, err, code = self.start('work', seat_env='work')
+        self.assertEqual(code, 0, err)
+        self.assertIn('delete_extra allows deletion', out)
+        self.assertIn('governance_files_extra', out)
+        self.assertEqual(self.bash(f'rm -f {shared}/old.log', 'work')[2], 0)
+
+    def test_extra_path_policy_displays_show_inactive_status_at_tier_zero(self):
+        self.policy(delete_extra=['/mnt/shared'], governance_files_extra=['/mnt/private-policy/rules/*.py'])
+        for args in (('doctor',), ('seat', 'list'), ('seat', 'list', '--tree')):
+            with self.subTest(args=args):
+                code, out, err = self.cli(*args, env={'LANG': 'zh_CN.UTF-8'})
+                self.assertEqual(code, 0, err)
+                for key in ('delete_extra', 'governance_files_extra'):
+                    self.assertIn(f'{key}（已配置、当前档位未启用）', out)
+
+    def test_governance_files_extra_protects_only_listed_paths_through_pre_tool_use(self):
+        from agentkit import seats
+        repo = self.project
+        for directory in ('rules/tests', 'tests', 'managed', 'staging'):
+            (repo / directory).mkdir(parents=True)
+        for name in ('policy.json', 'rules/check.py', 'staging/check.py', 'staging/notes.txt'):
+            (repo / name).touch()
+        (repo / 'policy-link.json').symlink_to('policy.json')
+        self.policy(governance_seat='control', scope_temp=[], delete_extra=[str(repo)],
+                    governance_files_extra=['$AGENT_KIT_TEST_PRIVATE/policy.json', '$AGENT_KIT_TEST_PRIVATE/rules/*.py',
+                                            '$AGENT_KIT_TEST_PRIVATE/managed', 'relative.txt',
+                                            '/mnt/${AGENT_KIT_TEST_UNDEFINED}/settings.json'])
+        seats.admit('name:work', scope_=[str(repo)])
+        seats.admit('name:limited', scope_=[str(self.other('limited'))])
+        with mock.patch.dict(os.environ, {'AGENT_KIT_TEST_PRIVATE': str(repo)}):
+            os.environ.pop('AGENT_KIT_TEST_UNDEFINED', None)
+            self.start('work', seat_env='work')
+            for name, path, want in (
+                    ('Write', 'policy.json', 2), ('Edit', 'rules/check.py', 2),
+                    ('Write', 'rules/new.py', 2), ('Write', 'managed/new.txt', 2),
+                    ('Write', 'policy-link.json', 2), ('Write', 'tests/test_check.py', 0),
+                    ('Edit', 'rules/tests/test_check.py', 0), ('Write', 'relative.txt', 0),
+                    ('Read', 'policy.json', 0), ('Read', 'rules/check.py', 0)):
+                with self.subTest(tool=name, path=path):
+                    _, err, code = self.run_hook('claude', self.claude(
+                        'PreToolUse', 'work', tool_name=name, tool_input={'file_path': str(repo / path)}))
+                    self.assertEqual(code, want, err)
+                    if want:
+                        self.assertIn('AK-governance-files', err)
+                        self.assertIn('agent-kit propose', err)
+                        self.assertNotIn('AK-seat-scope', err)
+
+            for command, want in (
+                    ('printf text > policy.json', 2),
+                    ('touch rules/new.py', 2),
+                    ("sed -i 's/old/new/' rules/check.py", 2),
+                    ('cp staging/notes.txt rules/new.py', 2),
+                    ('cp staging/check.py rules/', 2),
+                    ('cp -R staging/ rules/', 2),
+                    ('cp -R staging rules/', 0),
+                    ('cp --target-directory=rules staging/check.py', 2),
+                    ('mv staging/check.py rules/', 2),
+                    ('mv --target-directory=rules staging/check.py', 2),
+                    ('mv rules/check.py tests/', 2),
+                    ('rm -f rules/*.py', 2),
+                    ('rm -rf rules', 2),
+                    ('find rules -delete', 2),
+                    ('git restore -- rules/check.py', 2),
+                    ('git checkout-index -f -a', 2),
+                    ('git checkout-index -f -- rules/check.py', 2),
+                    ('git reset --hard', 2),
+                    ('cat policy.json', 0),
+                    ('cat policy.json > tests/policy-copy.json', 0),
+                    ('cp policy.json tests/policy-copy.json', 0),
+                    ('cp staging/notes.txt rules/', 0),
+                    ('cp --target-directory=rules staging/notes.txt', 0),
+                    ('mv staging/notes.txt rules/', 0),
+                    ('mv --target-directory=rules staging/notes.txt', 0),
+                    ('git restore -- tests/test_check.py', 0),
+                    ('git checkout-index -- tests/test_check.py', 0),
+                    ('git apply --stat tests/test.patch', 0),
+                    ('git commit -m "test change"', 0),
+                    ('rm -rf rules/tests', 0),
+                    ('printf text > tests/test_check.py', 0)):
+                with self.subTest(command=command):
+                    _, err, code = self.bash(command, 'work')
+                    self.assertEqual(code, want, err)
+                    if want:
+                        self.assertIn('AK-governance-files', err)
+                        self.assertIn('agent-kit propose', err)
+
+            self.start('limited', seat_env='limited')
+            _, err, code = self.bash('rm -f policy.json', 'limited')
+            self.assertEqual(code, 2, err)
+            self.assertIn('AK-governance-files', err)
+            self.assertNotIn('AK-seat-scope', err)
+            self.assertEqual(self.bash('rm -f tests/test_check.py', 'limited')[2], 0)
+            self.start('control', seat_env='control')
+            self.assertEqual(self.write(repo / 'policy.json', 'control', post=False)[2], 0)
+            self.assertEqual(self.bash('printf text > rules/check.py', 'control')[2], 0)
+
+            code, out, err = self.cli('doctor')
+            self.assertEqual(code, 0, err)
+            line = next(line for line in out.splitlines() if 'governance_files_extra' in line)
+            for entry in ('policy.json', 'rules/*.py', 'managed'):
+                self.assertIn(str(repo / entry), line)
+            self.assertNotIn('relative.txt', line)
+            self.assertNotIn('UNDEFINED', line)
 
     def test_a_read_only_window_and_a_registered_one_no_longer_waits(self):
         reg = self.tmp / 'windows.json'

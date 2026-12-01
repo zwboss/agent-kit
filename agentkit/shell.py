@@ -11,6 +11,7 @@ scripts are parsed as well. Anything it cannot read safely is marked `opaque`, a
 import os
 import re
 import shlex
+import stat
 from pathlib import Path
 from typing import NamedTuple
 
@@ -23,6 +24,12 @@ SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 DATA_READERS = {'cat', 'tee'}  # a here-document they are given is text they copy, never something they run
 
 
+class ShellFrame:
+    """A shell's directory and variables are inherited at entry."""
+    def __init__(self, parent=None, caller=None, unknown=False):
+        self.parent, self.caller, self.unknown = parent, caller, unknown
+
+
 class Cmd:
     def __init__(self, argv, redirects, sep, raw, opaque=False, bodies=(), original=None, piped_input=False):
         self.argv, self.redirects, self.sep, self.raw, self.opaque = argv, redirects, sep, raw, opaque
@@ -31,6 +38,9 @@ class Cmd:
         self.piped_input = piped_input
         self.pipe_source = None
         self.remote = ''  # the host, for a command an ssh line runs there
+        self.cwd_known = True
+        self.frame = None
+        self.parsed_script = False
 
     def code_text_without_bodies(self):
         return self.raw.removesuffix(' ' + ' '.join(self.bodies)) if self.bodies else self.raw
@@ -84,9 +94,10 @@ class ShellWord(str):
 
 class ShellPath(str):
     """A literal path and its optional shell expansion pattern."""
-    def __new__(cls, text, pattern):
+    def __new__(cls, text, pattern, entry=None):
         path = super().__new__(cls, text)
         path.pattern = pattern
+        path.entry = entry if entry is not None else text
         return path
 
 
@@ -325,21 +336,29 @@ def _unwrap(argv):
     return argv
 
 
-def shell_script_arg(c):
+def _shell_script_index(c):
     if c.name in SHELLS:
         flag = next((i for i, arg in enumerate(c.argv[1:], 1) if re.fullmatch(r'-\w*c\w*', arg)), None)
         if flag is not None and flag + 1 < len(c.argv):
-            return c.argv[flag + 1]
+            return flag + 1
     return None
 
 
-def commands(cmd, depth=0, *, piped_input=False, descend=True):
+def shell_script_arg(c):
+    index = _shell_script_index(c)
+    return c.argv[index] if index is not None else None
+
+
+def commands(cmd, depth=0, *, piped_input=False, descend=True, frame=None):
     """[Cmd] for a command line; bash -c scripts and eval add the commands they run."""
     text = cmd or ''
     try:
         tokens, substitutions, bodies = _lex(text)
     except ValueError:
-        return [Cmd(text.split(), [], ';', text, opaque=True)]
+        c = Cmd(text.split(), [], ';', text, opaque=True)
+        c.frame = frame
+        return [c]
+    frame = current = frame or ShellFrame()
     out, argv, redirects, extra = [], [], [], []
     previous_word = None
     i = 0
@@ -351,6 +370,7 @@ def commands(cmd, depth=0, *, piped_input=False, descend=True):
             c = Cmd(_unwrap(list(argv)), list(redirects), sep, raw, SUBST in raw, extra, argv,
                     piped_input=bool(source) or (not out and piped_input))
             c.pipe_source = source
+            c.frame = current
             out.append(c)
 
     while i < len(tokens):
@@ -374,27 +394,42 @@ def commands(cmd, depth=0, *, piped_input=False, descend=True):
             previous_word = None
         else:
             flush(';' if tok == '\n' else tok)
+            if tok == '(':
+                current = ShellFrame(parent=current)
+            elif tok == ')' and current is not frame:
+                current = current.parent
             argv, redirects, extra = [], [], []
             previous_word = None
         i += 1
     flush(';')
+    if any(c.name in ('cd', 'pushd', 'popd') for c in out) and (
+            any(t.operator and t.value in ('|', '|&', '&', '||') for t in tokens) or
+            any(c.original and c.original[0] in {'if', 'then', 'else', 'elif', 'while', 'until', 'for', 'case'}
+                for c in out)):
+        for c in out:
+            c.cwd_known = False
     if descend and depth < 3:
         for body in substitutions:
-            out += commands(body, depth + 1)
+            out += commands(body, depth + 1, frame=ShellFrame(unknown=True))
         for c in list(out):
             if c.name in SHELLS:
-                script = shell_script_arg(c)
-                if script is not None:
-                    out += commands(script, depth + 1, piped_input=has_stdin_source(c))
+                index = _shell_script_index(c)
+                if index is not None:
+                    script = c.argv[index]
+                    c.parsed_script = '$' not in script and not c.opaque
+                    alternate_mode = any(re.fullmatch(r'-[a-zA-Z]*[lP][a-zA-Z]*', a) for a in c.argv[1:index])
+                    out += commands(script, depth + 1, piped_input=has_stdin_source(c),
+                                    frame=ShellFrame(caller=c, unknown=alternate_mode))
                 elif len(c.argv) == 1 or c.argv[1:] == ['-s']:
                     for body in c.stdin_scripts():
-                        out += commands(body, depth + 1)
+                        out += commands(body, depth + 1, frame=ShellFrame(caller=c))
             elif c.name == 'eval' and len(c.argv) > 1:
-                out += commands(' '.join(c.argv[1:]), depth + 1, piped_input=has_stdin_source(c))
+                out += commands(' '.join(c.argv[1:]), depth + 1, piped_input=has_stdin_source(c),
+                                frame=ShellFrame(caller=c))
             elif c.name == 'ssh':
                 remote = ssh_command(c.argv)
                 if remote:
-                    there = commands(remote, depth + 1)
+                    there = commands(remote, depth + 1, frame=ShellFrame(unknown=True))
                     for r in there:
                         r.remote = r.remote or ssh_host(c.argv)
                     out += there
@@ -481,6 +516,46 @@ def git_locations(c, cwd=''):
             if target:
                 out.append(absolute(target, repo))
     return [p for p in out if p]
+
+
+def git_worktree_targets(c, cwd):
+    """Pathspecs or the whole working tree for Git commands that may change checked-out files."""
+    _, sub, args = git_parts(c.argv)
+    path_commands = {'restore', 'checkout', 'checkout-index', 'rm', 'mv', 'clean'}
+    if sub == 'worktree' and args[:1] in (['remove'], ['move']):
+        return write_targets(c, cwd)
+    if sub == 'reset' and not {'--hard', '--keep', '--merge'}.intersection(args):
+        return []
+    if sub not in path_commands | {'reset', 'switch', 'pull', 'merge', 'rebase', 'cherry-pick',
+                                   'revert', 'am', 'apply', 'stash'}:
+        return []
+    options = args[:args.index('--')] if '--' in args else args
+    flags = set(options)
+    if (sub == 'stash' and args[:1] and args[0] in ('list', 'show', 'drop', 'clear', 'store', 'create')
+            or sub == 'apply' and {'--check', '--stat', '--numstat', '--summary'}.intersection(flags)
+            and '--apply' not in flags
+            or sub in ('rm', 'clean') and ('--dry-run' in flags or short_flag(options, 'n'))
+            or sub == 'rm' and '--cached' in flags
+            or sub == 'restore' and ('--staged' in flags or short_flag(options, 'S'))
+            and not ('--worktree' in flags or short_flag(options, 'W'))):
+        return []
+    words = args[args.index('--') + 1:] if sub in path_commands and '--' in args else []
+    if sub in ('rm', 'mv', 'clean', 'checkout-index') and '--' not in args:
+        words = [a for a in args if not a.startswith('-')]
+    if sub == 'checkout-index' and ('--all' in flags or short_flag(options, 'a')):
+        words = []
+    if sub == 'restore' and '--' not in args:
+        words = [a for i, a in enumerate(args) if not a.startswith('-') and
+                 (i == 0 or args[i - 1] not in ('-s', '--source', '--conflict'))]
+    locations = git_locations(c, cwd)
+    here = locations[0]
+    if words and not any(word.startswith(':') or wildcards.has_magic(word) for word in words):
+        return [absolute(word, location) for location in locations for word in words]
+    return [repo_of(here) or here, *locations[1:]]
+
+
+def short_flag(args, flag):
+    return any(re.fullmatch(r'-[a-zA-Z]+', a) and flag in a[1:] for a in args)
 
 
 def git_read_only(argv):
@@ -601,8 +676,7 @@ def simple_read_only(c, extra=()):
     if name == 'sed':
         return sed_read_only(w)
     if name == 'find':
-        return not any(a in ('-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls')
-                       for a in w)
+        return not (FIND_EXEC | FIND_OUTPUT | {'-delete'}).intersection(w[1:])
     if name == 'rg':
         return not any(a.startswith('--pre') for a in w)
     if name == 'sort':
@@ -890,7 +964,8 @@ def path_glob(path):
 def glob_paths(path):
     """Existing targets of a shell glob. Literal paths are handled by the caller."""
     pattern = path_glob(path)
-    return [ShellPath(resolve_path(p), None) for p in wildcards.expand(pattern, literal_bad_ranges=False)] if pattern else ()
+    return [ShellPath(resolve_path(p), None, resolve_entry(p))
+            for p in wildcards.expand(pattern, literal_bad_ranges=False)] if pattern else ()
 
 
 def unique_paths(paths):
@@ -961,6 +1036,24 @@ def recursive_reader(c):
         return False
     recursive = 'R' if c.name == 'ls' else '[rR]'
     return any(a == '--recursive' or re.fullmatch(r'-[a-zA-Z]*' + recursive + r'[a-zA-Z]*', a) for a in args)
+
+
+def find_parts(c):
+    roots = []
+    args = iter(c.argv[1:])
+    for word in args:
+        if word == '-f':  # BSD find: an explicit starting point
+            roots.append(next(args, ''))
+        elif not roots and word == '-D':  # GNU find: debugging options
+            next(args, None)
+        elif not roots and (word in ('--', '-H', '-L', '-P', '-E', '-X', '-d', '-s', '-x')
+                            or re.fullmatch(r'-O\d+', word)):
+            continue
+        elif word.startswith('-') or word in ('!', '(', ')', ','):
+            return roots or [ShellWord('.')], [word, *args]
+        else:
+            roots.append(word)
+    return roots or [ShellWord('.')], []
 
 
 def search_roots(c, cwd, named):
@@ -1092,6 +1185,12 @@ def resolve_path(p):
         return os.path.normpath(p)
 
 
+def resolve_entry(p):
+    """Resolve the parent of a directory entry without following a final symlink."""
+    parent, name = os.path.split(p.rstrip('/'))
+    return os.path.join(resolve_path(parent), name) if name not in ('', '.', '..') else resolve_path(p)
+
+
 def absolute(p, cwd=''):
     if isinstance(p, ShellPath):
         return p
@@ -1108,7 +1207,8 @@ def absolute(p, cwd=''):
     if not p or re.search(r'\$\{?\w', p):
         return ''  # a variable nothing here resolves: no path to judge
     base = cwd or os.getcwd()
-    full = resolve_path(p if os.path.isabs(p) else os.path.join(base, p))
+    path = p if os.path.isabs(p) else os.path.join(base, p)
+    full = resolve_path(path)
     if not isinstance(p, ShellWord):
         return full
     magic = p.first_glob()
@@ -1117,18 +1217,73 @@ def absolute(p, cwd=''):
         split = p.rfind('/', 0, magic) + 1
         directory = wildcards.escape(resolve_path(os.path.join(base, p[:split])))
         pattern = os.path.join(directory, encode_glob(p[split:]))
-    return ShellPath(full, pattern)
+    return ShellPath(full, pattern, resolve_entry(path) if os.path.islink(path.rstrip('/')) else full)
 
 
-def walk(cmd, cwd=''):
-    """[(simple command, the directory it runs in)], following `cd` through the command line."""
-    out, here = [], cwd or os.getcwd()
-    last, env = '', {}
+class ShellState(NamedTuple):
+    here: str
+    pwd: str
+    known: bool
+    last: str
+    env: dict
 
-    def put(text):
-        return expand_variables(text, env)
+
+def logical_cd(c, state):
+    """Use the logical PWD for a plain cd, retaining the prior estimate if cd is ambiguous."""
+    if c.name in ('eval', 'source', '.', 'set', 'setopt', 'unsetopt') or 'PWD' in state.env:
+        return state._replace(known=False)
+    if c.name not in ('cd', 'pushd', 'popd'):
+        return state
+    if c.name != 'cd' or c.opaque or c.original[0] != 'cd' or len(c.argv) != 2:
+        return state._replace(known=False)
+    word = c.argv[1]
+    if not word or word.startswith('-') or not literal_operand(word) or word.first_glob() is not None:
+        return state._replace(known=False)
+    target = os.path.expanduser(word) if not word.quoted[0] else word
+    if (not target.startswith(('/', './', '../')) and target not in ('.', '..')
+            and (state.env.get('CDPATH') or os.environ.get('CDPATH'))):
+        return state._replace(known=False)
+    path = os.path.join(state.pwd, target)
+    pwd = os.path.normpath(path)
+    if not os.path.isdir(path) or not os.path.isdir(pwd):
+        return state._replace(known=False)
+    known = state.known and c.sep in (';', '&&', ')')
+    return state._replace(here=resolve_path(pwd), pwd=pwd, known=known)
+
+
+def walk(cmd, cwd='', *, contextual=False):
+    """Return commands with their working directories in the applicable shell."""
+    out = []
+    base = cwd or os.getcwd()
+    state = initial = ShellState(base, base, True, '', {})
+    frames, entered = {}, {}
+
+    def frame_state(frame):
+        if frame not in frames:
+            if frame and frame.parent:
+                parent = frame_state(frame.parent)
+            elif frame and frame.caller:
+                parent = entered[frame.caller]
+                if frame.caller.name in SHELLS:
+                    # Assignments in the calling shell may not be exported to a new shell.
+                    known = (parent.known and not frame.unknown and
+                             frame.caller.original[0] == frame.caller.argv[0] and 'PWD' not in parent.env)
+                    parent = parent._replace(env={}, last='')
+                    parent = parent._replace(known=known)
+            else:
+                parent = initial._replace(known=not frame or not frame.unknown)
+            frames[frame] = parent._replace(env=parent.env.copy())
+        return frames[frame]
 
     for c in commands(cmd):
+        if contextual:
+            state = frame_state(c.frame)
+            state = state._replace(known=state.known and c.cwd_known)
+        here, _, _, last, env = state
+
+        def put(text):
+            return expand_variables(text, env)
+
         c.argv, c.raw = [put(a) for a in c.argv], put(c.raw)  # OUT=/somewhere; tool --to $OUT/x writes there
         c.redirects = [(op, put(target)) for op, target in c.redirects]
         c.bodies = [put(body) for body in c.bodies]
@@ -1141,15 +1296,281 @@ def walk(cmd, cwd=''):
             else:
                 env[name] = value
         out.append((c, here))
-        if c.name in ('cd', 'pushd') and c.sep in (';', '&&', '\n') and len(c.argv) > 1 and not c.argv[1].startswith('-'):
-            here = absolute(last if c.argv[1] == '$_' and last else c.argv[1], here) or here  # $_: the last word before
-        last = c.argv[-1] if c.argv else last
+        if contextual:
+            c.cwd_known = state.known
+            entered[c] = state._replace(env=env.copy())
+            state = logical_cd(c, state)
+        elif c.name in ('cd', 'pushd') and c.sep in (';', '&&', '\n') and len(c.argv) > 1 and not c.argv[1].startswith('-'):
+            here = absolute(last if c.argv[1] == '$_' and last else c.argv[1], here) or here
+            state = state._replace(here=here)
+        state = state._replace(last=c.argv[-1] if c.argv else last)
+        if contextual:
+            frames[c.frame] = state
     return out
 
 
 WRITERS_LAST = {'cp', 'mv', 'install', 'ln', 'rsync', 'scp'}
 WRITERS_ALL = {'touch', 'mkdir', 'rm', 'rmdir', 'truncate', 'chmod', 'chown', 'tee', 'unlink', 'shred'}
 KNOWN_ARGS = WRITERS_LAST | WRITERS_ALL | {'dd'}  # commands whose written paths their arguments tell
+FIND_EXEC = {'-exec', '-execdir', '-ok', '-okdir'}
+FIND_OUTPUT = {'-fprint', '-fprint0', '-fprintf', '-fls'}
+
+
+FIND_FILTERS = {'-name', '-path', '-type', '-mindepth', '-maxdepth'}
+
+
+def find_effects(c, cwd):
+    """Check file outputs separately from traversal and the commands run by find."""
+    roots, expr = find_parts(c)
+    traversal = [absolute(word, cwd) for word in roots]
+    writes, mutating_exec, at_cwd = [], False, False
+    args = iter(expr)
+    for word in args:
+        if word in FIND_FILTERS:
+            next(args, None)
+        elif word in FIND_OUTPUT:
+            writes.append(absolute(next(args, ''), cwd))
+            if word == '-fprintf':
+                next(args, None)
+        elif word in FIND_EXEC:
+            argv = []
+            for arg in args:
+                if arg in (';', '+'):
+                    break
+                argv.append(arg)
+            nested = Cmd(_unwrap(argv), [], ';', ' '.join(argv))
+            if not argv or not simple_read_only(nested):
+                mutating_exec = True
+                at_cwd |= word in ('-exec', '-ok')
+    named = mentioned_paths(c, cwd)
+    if mutating_exec:
+        writes += traversal + named + ([absolute('.', cwd)] if at_cwd else [])
+        named = []
+    return writes, named
+
+
+FIND_TYPES = dict(f=stat.S_IFREG, d=stat.S_IFDIR, l=stat.S_IFLNK, b=stat.S_IFBLK,
+                  c=stat.S_IFCHR, p=stat.S_IFIFO, s=stat.S_IFSOCK)
+
+
+def find_delete_candidates(c, cwd):
+    """Existing entries removed by a conjunction of supported predicates, or None if unclear."""
+    roots, expr = find_parts(c)
+    if c.opaque or any(a in ('-H', '-L', '-x', '-follow') for a in c.argv[1:]):
+        return None
+    filters, depths, deletes = [], {}, False
+    args = iter(expr)
+    for flag in args:
+        if flag == '-delete' and not deletes:
+            deletes = True
+        elif flag in FIND_OUTPUT:
+            next(args, None)
+            if flag == '-fprintf':
+                next(args, None)
+        elif flag in FIND_FILTERS and not deletes:
+            value = next(args, None)
+            if (not isinstance(value, ShellWord) or value.first_glob() is not None or '$' in value or
+                    any(ch in '{}' and not q for ch, q in zip(value, value.quoted))):
+                return None
+            if flag in ('-name', '-path') and any(token in value for token in ('\\', '[', ']')):
+                return None  # libc find variants disagree on bracket expressions and escapes
+            if flag in ('-mindepth', '-maxdepth'):
+                if flag in depths or not re.fullmatch(r'[0-9]{1,9}', value):
+                    return None
+                depths[flag] = int(value)
+            elif flag == '-type' and value not in FIND_TYPES:
+                return None
+            else:
+                filters.append((flag, value))
+        else:
+            return None
+    if not deletes or not (filters or depths):
+        return None
+    for word in roots:
+        if (not literal_operand(word) or word.first_glob() is not None
+                or (not c.cwd_known and not os.path.isabs(word)) or any(part == '..' for part in word.split('/'))):
+            return None
+    deleted = []
+    budget = 20_000
+    minimum, maximum = depths.get('-mindepth', 0), depths.get('-maxdepth', float('inf'))
+
+    def visit(display, depth):
+        nonlocal budget
+        budget -= 1
+        if budget < 0:
+            raise OverflowError
+        path = os.path.join(cwd, display)
+        mode = stat.S_IFMT(os.lstat(path).st_mode)
+        empty = True
+        if mode == stat.S_IFDIR:
+            with os.scandir(path) as children:
+                for child in children:
+                    if depth >= maximum:
+                        empty = False
+                        break
+                    empty = visit(os.path.join(display, child.name), depth + 1) and empty
+        name = os.path.basename(display.rstrip('/'))
+        matched = minimum <= depth <= maximum and all(
+            mode == FIND_TYPES[value] if flag == '-type' else
+            wildcards.matches(name if flag == '-name' else display, value, case_sensitive=True)
+            for flag, value in filters)
+        if matched and empty:
+            deleted.append(ShellPath(resolve_path(path), None, resolve_entry(path)))
+            return True
+        return False
+
+    try:
+        for word in roots:
+            display = os.path.expanduser(str(word)) if word and not word.quoted[0] else str(word)
+            if not absolute(word, cwd):
+                return None
+            visit(display, 0)
+    except (OSError, OverflowError, RecursionError):
+        return None
+    return deleted
+
+
+DELETE_FLAGS = {
+    'rm': ('dfiIRrvx', {'--dir', '--force', '--interactive', '--interactive=always', '--interactive=once',
+                        '--interactive=never', '--one-file-system', '--preserve-root', '--no-preserve-root',
+                        '--recursive', '--verbose'}),
+    'rmdir': ('v', {'--verbose', '--ignore-fail-on-non-empty'}),
+    'unlink': ('', set()),
+    'mv': ('fhinTv', {'--force', '--interactive', '--no-clobber', '--no-target-directory', '--verbose'}),
+}
+
+
+def removal_targets(c, cwd):
+    """(deletions, writes) for command forms whose deletion effects are known."""
+    if c.opaque or not c.argv or not c.original or c.original[0] != c.argv[0]:
+        return None  # wrappers can change argv, the environment or the working directory
+    if c.argv[0] not in (c.name, f'/bin/{c.name}', f'/usr/bin/{c.name}'):
+        return None
+    args = c.argv[1:]
+    if c.name == 'find':
+        if '-delete' not in args or FIND_EXEC.intersection(args) or any(
+                '$' in a or a in ('-H', '-L', '-follow', '-files0-from') or a.startswith('-files0-from=') for a in args):
+            return None
+        operands, _ = find_parts(c)
+        writes, _ = find_effects(c, cwd)
+    elif c.name in DELETE_FLAGS:
+        short, long = DELETE_FLAGS[c.name]
+        operands, options = [], True
+        for arg in args:
+            if options and arg == '--':
+                options = False
+            elif options and arg.startswith('-') and arg != '-':
+                if arg not in long and (arg.startswith('--') or any(flag not in short for flag in arg[1:])):
+                    return None
+            else:
+                operands.append(arg)
+        writes = []
+        if c.name == 'mv':
+            if len(operands) < 2:
+                return None
+            target = operands.pop()
+            if not c.cwd_known and not os.path.isabs(target):
+                return None
+            writes = [absolute(target, cwd)]
+            if not writes[0] or not literal_operand(target):
+                return None
+    else:
+        return None
+    if not c.cwd_known and any(not os.path.isabs(word) for word in operands):
+        return None
+    deletes = [absolute(word, cwd) for word in operands]
+    if not deletes or not all(deletes) or not all(map(literal_operand, operands)):
+        return None
+    for word, path in zip(operands, deletes):
+        if '/' not in word and any(os.path.basename(p.entry).startswith('-') for p in glob_paths(path)):
+            return None  # a bare glob can contribute options as well as path operands
+    if c.name == 'find':
+        candidates = find_delete_candidates(c, cwd)
+        if candidates is not None:
+            deletes = candidates
+    writes += redirect_targets(c, cwd)
+    return (deletes, writes) if all(writes) else None
+
+
+def literal_operand(word):
+    """Shell syntax whose expansion the path checker can account for."""
+    if not isinstance(word, ShellWord):
+        return False
+    glob = word.first_glob()
+    if glob is not None and '/' in word[glob:]:
+        return False
+    for i, (ch, quoted) in enumerate(zip(word, word.quoted)):
+        if ch == '$' or (not quoted and (ch in '{}' or ch.isspace() or (ch == '~' and i != 0))):
+            return False
+    return True
+
+
+def path_operands(args):
+    if '--' not in args:
+        return [a for a in args if not a.startswith('-')]
+    end = args.index('--')
+    return [a for a in args[:end] if not a.startswith('-')] + args[end + 1:]
+
+
+def target_directory_option(option):
+    """Value attached to a cp/mv target-directory flag, or an empty string for the next argument."""
+    flag = option.split('=', 1)[0]
+    if flag.startswith('--ta') and '--target-directory'.startswith(flag):
+        return option[len(flag) + 1:] if '=' in option else ''
+    if short := re.match(r'^-[finRrvp]*t', option):
+        return option[short.end():]
+    return None
+
+
+def transfer_targets(c, cwd):
+    """Local cp/mv changes, including the per-source destination inside an existing directory."""
+    if c.name not in ('cp', 'mv') or c.opaque:
+        return None
+    operands, directory, exact, recursive = [], None, False, False
+    args = iter(c.argv[1:])
+    for option in args:
+        if option == '--':
+            operands.extend(args)
+            break
+        if option == '--parents':
+            return None  # cp preserves source path components under the destination
+        recursive |= option in ('--recursive', '--archive') or any(
+            short_flag([option], flag) for flag in 'Rra')
+        value = target_directory_option(option)
+        if value is not None:
+            directory = value or next(args, '')
+        elif option in ('-S', '--suffix'):
+            next(args, None)
+        elif option == '--no-target-directory' or re.fullmatch(r'-[a-zA-Z]*T[a-zA-Z]*', option):
+            exact = True
+        elif not option.startswith('-'):
+            operands.append(option)
+    if len(operands) < (1 if directory else 2):
+        return None
+    target = absolute(directory or operands.pop(), cwd)
+    if not target:
+        return None
+    sources = []
+    names = set()
+    for word in operands:
+        source = absolute(word, cwd)
+        if not source:
+            return None
+        resolved = glob_paths(source) or [source]
+        sources.extend(resolved)
+        # BSD cp -R src/ copies the contents of src into the destination.
+        if word.rstrip('/').split('/')[-1] == '.' or c.name == 'cp' and recursive and word.endswith('/'):
+            names.add('.')
+        else:
+            names.update(os.path.basename(getattr(p, 'entry', p)) for p in resolved)
+    writes = []
+    for path in (glob_paths(target) or [target]):
+        if not exact and (directory or os.path.isdir(path)):
+            writes += [absolute(ShellWord(os.path.join(getattr(path, 'entry', path), name)), cwd)
+                       for name in sorted(names)]
+        else:
+            writes.append(path)
+    return writes + (sources if c.name == 'mv' else [])
 
 
 def touched_paths(c, cwd=''):
@@ -1159,7 +1580,7 @@ def touched_paths(c, cwd=''):
     return sure + named
 
 
-def touched(c, cwd=''):
+def touched(c, cwd='', *, extended=False):
     """(the paths a simple command certainly writes, the paths it names and may write). The first: redirections,
     the targets of commands whose arguments are known, what python code opens for writing, a repository git
     changes, where an inline script runs. The second: every path named by a program whose arguments are not
@@ -1170,8 +1591,15 @@ def touched(c, cwd=''):
         return redirected, []  # reading code, a variable assignment: nothing written but by redirection
     if c.name == 'git':
         return write_targets(c, cwd) + redirected, []  # its repository; a commit message is text
-    if c.name == 'find' and '-delete' in c.argv[1:]:
-        return search_roots(c, cwd, []) + redirected, []  # any entry under the search roots may be removed
+    if c.name == 'find':
+        if not extended and '-delete' in c.argv[1:]:
+            return search_roots(c, cwd, []) + redirected, []
+        if extended:
+            writes, named = find_effects(c, cwd)
+            if '-delete' in c.argv[1:]:
+                roots, _ = find_parts(c)
+                return [absolute(word, cwd) for word in roots] + writes + redirected, []
+            return writes + redirected, named
     named = python_targets(c, cwd)
     if named is not None:
         return named + redirected, []
@@ -1199,9 +1627,10 @@ def touched(c, cwd=''):
         if not re.search(r'(?:^|[;{\s])w\s+\S|print[f]?\b[^;}]*>\s*\S|system\s*\(|\|\s*"', program):
             return redirected, []  # a filter: no w command, no print > file, no system()
     if c.name in WRITERS_LAST | WRITERS_ALL | {'dd', 'sed', 'perl'}:
-        out = write_targets(c, cwd)
+        out = write_targets(c, cwd, extended=extended)
         if c.name == 'mv':
-            out += [absolute(a, cwd) for a in c.argv[1:] if not a.startswith('-')]
+            operands = path_operands(c.argv[1:]) if extended else [a for a in c.argv[1:] if not a.startswith('-')]
+            out += [absolute(a, cwd) for a in operands]
         if c.name in ('sed', 'perl') and not out:
             return redirected, mentioned_paths(c, cwd)
         return out + redirected, []
@@ -1424,13 +1853,26 @@ PY_WRITES = re.compile(r"open\([^)]*,\s*(?:mode\s*=\s*)?['\"][rbt]*[wax+]|\.writ
                        r'__import__|importlib|to_(?:csv|parquet|pickle|json|excel|feather|hdf|sql)\(|savefig|savez?\(|\.save\(', re.I)
 
 
-def write_targets(c, cwd=''):
+def write_targets(c, cwd='', *, extended=False):
     """Paths a simple command writes, as far as its words tell (redirections are listed separately)."""
     args = [a for a in c.argv[1:] if not a.startswith('-')]
     name = c.name
+    if extended and name in ('cp', 'mv', 'rm', 'rmdir', 'unlink'):
+        args = path_operands(c.argv[1:])
+    explicit = []
+    if extended and name in ('cp', 'mv'):
+        options = iter(c.argv[1:])
+        for option in options:
+            if option == '--':
+                break
+            target = target_directory_option(option)
+            if target is not None:
+                explicit.append(absolute(target or next(options, ''), cwd))
     if name in WRITERS_LAST and args:
         last = args[-1]
-        return [] if ':' in last.split('/')[0] else [absolute(last, cwd)]
+        return explicit if ':' in last.split('/')[0] else explicit + [absolute(last, cwd)]
+    if explicit:
+        return explicit
     if name in WRITERS_ALL:
         return [absolute(a, cwd) for a in args if not (name in ('chmod', 'chown') and a is args[0])]
     if name == 'sed':

@@ -884,16 +884,21 @@ def _intersect(left, right):
                               if _inside(a, b) or _inside(b, a)))
 
 
+def scope_readonly(seat, reg=None):
+    reg = registry() if reg is None else reg
+    entry = reg['seats'].get(seat, {})
+    parent = entry.get('parent_domain')
+    lead = reg['seats'].get(lead_of(parent, reg), {}) if parent else {}
+    return 'readonly' in entry.get('tags', []) or 'readonly' in lead.get('tags', [])
+
+
 def effective_scope(seat, reg=None):
     """Writable roots (None means unchecked), read roots and whether paths use worktree mapping."""
     reg = registry() if reg is None else reg
     child = reg['seats'].get(seat, {})
     writes, reads = child.get('scope', []), child.get('read_scope', [])
-    readonly = 'readonly' in child.get('tags', [])
     lead = reg['seats'].get(lead_of(child['parent_domain'], reg), {}) if child.get('parent_domain') else {}
     ceiling = lead.get('scope', [])
-    if 'readonly' in lead.get('tags', []):
-        readonly = True
     if ceiling:
         writes = _intersect(writes or ceiling, ceiling)
     if ceiling or 'readonly' in lead.get('tags', []):
@@ -904,7 +909,7 @@ def effective_scope(seat, reg=None):
         reads = [p for p in reads if _business_path(scope_path(p))]
     else:
         writes = writes or None
-    return ([] if readonly else writes), reads, bool(lead)
+    return ([] if scope_readonly(seat, reg) else writes), reads, bool(lead)
 
 
 def _parent(ref, reg):

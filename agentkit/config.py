@@ -275,7 +275,10 @@ def policy_path(value):
 def policy_paths(*keys):
     pol = policy()
     for key in keys:
-        for entry in pol.get(key) or []:
+        entries = pol.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
             path = policy_path(entry)
             if path:
                 yield path

@@ -34,7 +34,10 @@ def to_tool(call):
                 text += ''.join('\n' + str(c[x]) for x in ('ReplacementContent', 'Replacement', 'new_string', 'NewContent')
                                 if isinstance(c.get(x), str))
     if re.search(r'write|replace|edit|create|delete|move|rename', name):
-        return tool(name, 'write', paths=paths, text=text)
+        tl = tool(name, 'write', paths=paths, text=text)
+        if name == 'delete_file':
+            tl['delete_only'] = True
+        return tl
     if re.search(r'view|read|list|grep|find|search', name):
         return tool(name, 'read', paths=paths)
     return tool(name, 'other', paths=paths, text=json.dumps(args, ensure_ascii=False)[:2000])

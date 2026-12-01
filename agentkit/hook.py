@@ -33,7 +33,7 @@ import traceback
 from pathlib import Path
 
 from . import activity, adapters, builtin, ci, config, govern, journal, memory, norms, onboarding, rules, seats, session, store, todo
-from .i18n import t
+from .i18n import scope_policy_lines, t
 
 NO_COMPACT_EVENT = ('antigravity',)
 
@@ -222,8 +222,12 @@ def seat_line(ctx, status):
     elif seats.lead_domain(me, ctx.get('session', ''), ctx.get('registry')):
         role = 'lead'
     reads = seats.read_scope(me)
-    return t('seat.line', seat=seats.label(me, entries), role=t(f'seat.role-{role}'), duty=seats.duty(me) or t('seat.no-duty'),
-             others=others or '-', gov=gov_label) + (t('seat.read-scope', dirs=', '.join(reads)) if reads else '')
+    line = t('seat.line', seat=seats.label(me, entries), role=t(f'seat.role-{role}'), duty=seats.duty(me) or t('seat.no-duty'),
+             others=others or '-', gov=gov_label)
+    if reads:
+        line += t('seat.read-scope', dirs=', '.join(reads))
+    readonly = seats.scope_readonly(me, ctx.get('registry'))
+    return '\n'.join([line, *scope_policy_lines(ctx['tier'], readonly=readonly)])
 
 
 def memory_index(ctx, harness, room, domain_only=False):

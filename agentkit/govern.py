@@ -28,7 +28,8 @@ LEAVES = {
     'confirm': ['done'],
 }
 PROTECTED_KEYS = ('strict', 'strict_scope', 'governance_seat', 'permissions', 'inherit_dir_sessions', 'confirm_new_rules',
-                  'features', 'ephemeral_env', 'ephemeral_paths', 'read_commands_extra', 'scope_extra')
+                  'features', 'ephemeral_env', 'ephemeral_paths', 'read_commands_extra', 'scope_extra', 'delete_extra',
+                  'governance_files_extra')
 
 
 # ------------------------------------------------------------ inbox

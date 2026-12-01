@@ -10,7 +10,8 @@ Unified event (a dict):
   prompt      user_turn: the user's message
   tool        before_tool / after_tool / tool_failure: {'name', 'kind': 'shell'|'write'|'read'|'other', 'command', 'paths', 'text',
               'response' (after_tool, when the harness gives it), 'run_in_background' (Claude Bash),
-              'execution_unconfirmed' (Antigravity error without evidence that the tool ran)};
+              'execution_unconfirmed' (Antigravity error without evidence that the tool ran),
+              'delete_only' (dedicated deletion tool)};
               paths are absolute after normalize()
   reply       turn_stop: the assistant's final text ('' when the harness does not give it)
   stop_active turn_stop: a stop check already sent the agent back once this turn
@@ -126,15 +127,15 @@ def normalize(e):
     tl = e.get('tool')
     if not tl or not tl.get('paths'):
         return e
+    from .. import shell
     base = e.get('cwd') or os.getcwd()
     out = []
     for p in tl['paths']:
         q = os.path.expanduser(str(p))
         q = q if os.path.isabs(q) else os.path.join(base, q)
-        try:
-            q = os.path.realpath(q)
-        except OSError:
-            q = os.path.normpath(q)
-        out.append(q)
+        resolved = shell.resolve_path(q)
+        if tl.get('delete_only') or (tl.get('kind') == 'write' and os.path.islink(q.rstrip('/'))):
+            resolved = shell.ShellPath(resolved, None, shell.resolve_entry(q))
+        out.append(resolved)
     tl['paths'] = out
     return e

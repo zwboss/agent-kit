@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from . import __version__, config, govern, memory, norms, rules, seats, store, todo
-from .i18n import t
+from .i18n import scope_policy_lines, t
 
 
 def resolve_seat(text):
@@ -305,8 +305,11 @@ def cmd_seat(a, bootstrap=False, *, reg=None):
     if a.action in (None, 'list'):
         reg = seats.registry() if reg is None else reg
         gov = seats.governance_of(reg)
+        tier = 2 if seats.strict() else int(bool(gov))
         print(t('seat.list-head', gov=seats.label(gov, reg['seats']) if gov else '-',
-                tier=2 if seats.strict() else int(bool(gov))))
+                tier=tier))
+        for line in scope_policy_lines(tier):
+            print(line)
         if a.tree:
             seat_tree(reg, gov)
             return 0

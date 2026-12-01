@@ -28,6 +28,15 @@ def cmd_of(e):
     return tl.get('command', '') if tl.get('kind') == 'shell' else ''
 
 
+def extra_path_policies():
+    return any(config.policy_paths('delete_extra', 'governance_files_extra'))
+
+
+def shell_cwd(e):
+    workdir = (e.get('tool') or {}).get('workdir')
+    return workdir if workdir and extra_path_policies() else e.get('cwd', '')
+
+
 def extra_reads():
     return tuple(config.policy().get('read_commands_extra') or [])
 
@@ -91,7 +100,7 @@ SHOWS = {'cat', 'less', 'more', 'head', 'tail', 'cp', 'scp', 'rsync', 'base64', 
 def private_key(e, ctx):
     tl = e.get('tool') or {}
     if tl.get('kind') == 'shell':
-        for c, here in shell.walk(tl.get('command', ''), e.get('cwd', '')):
+        for c, here in shell.walk(tl.get('command', ''), shell_cwd(e), contextual=extra_path_policies()):
             if c.name in SHOWS and KEY.search(' '.join(c.argv[1:] + [x for _, x in c.redirects])):
                 return t('rule.private-key')
             if ctx.get('registry_unavailable') and any(
@@ -234,15 +243,67 @@ def under(path, guarded, *, ancestors=False):
     return hits
 
 
-def shell_touches(cmd, guarded, cwd, skip=None, also=None):
+def governance_extra_paths():
+    """Resolve literal entries and the fixed prefix of each policy glob."""
+    paths, patterns = set(), set()
+    for entry in config.policy_paths('governance_files_extra'):
+        parts = Path(entry).parts
+        split = next((i for i, part in enumerate(parts) if wildcards.has_magic(part)), len(parts))
+        prefix = Path(shell.resolve_path(Path(*parts[:split])))
+        if split == len(parts):
+            paths.update((prefix, Path(shell.resolve_entry(entry))))
+        else:
+            patterns.add(str(prefix.joinpath(*parts[split:])))
+            glob = os.path.join(wildcards.escape(str(prefix)), *parts[split:])
+            # Existing wildcard matches may be symlinks to files or directories elsewhere.
+            paths.update(Path(shell.resolve_path(p)) for p in wildcards.expand(glob))
+    return (paths, patterns) if paths or patterns else ()
+
+
+def governance_extra_hit(path, extra, *, descendants=False):
+    """Check the written entry and, for subtree operations, paths below it."""
+    if not path:
+        return ''
+    paths, patterns = extra
+    targets = dict.fromkeys((Path(shell.absolute(path)), Path(getattr(path, 'entry', path))))
+    for target in targets:
+        if any(parent in paths or any(parent.match(pattern) for pattern in patterns)
+               for parent in (target, *target.parents)):
+            return str(target)
+        if descendants and (any(p.is_relative_to(target) for p in paths) or any(
+                target.match(str(parent)) for pattern in patterns for parent in Path(pattern).parents)):
+            return str(target)
+    return ''
+
+
+def governance_shell_hits(c, here, extra, sure, named):
+    redirects = shell.redirect_targets(c, here)
+    if c.name == 'git':
+        exact = [*sure, *redirects]
+        subtrees = shell.git_worktree_targets(c, here)
+    elif c.name in ('mkdir', 'touch'):
+        exact, subtrees = sure, []
+    else:
+        writes = shell.transfer_targets(c, here)
+        exact = redirects
+        subtrees = writes if writes is not None else sure
+    if c.name == 'find':
+        named = []  # find_effects keeps traversal and read-only exec arguments as inputs
+    return [hit for paths, descendants in (([*exact, *named], False), (subtrees, True))
+            for path in paths for target in (path, *shell.glob_paths(path))
+            if (hit := governance_extra_hit(target, extra, descendants=descendants))]
+
+
+def shell_touches(cmd, guarded, cwd, skip=None, also=None, extra=()):
     """Guarded paths named by a simple command that is not read-only. `skip(c)` exempts a command's words (an
     agent-kit command writes through its own checks), never its redirections or substitutions. `also(path)`
     adds a guard that is not a list of paths (another window's folder, created or not)."""
     hits = []
-    for c, here in shell.walk(cmd, cwd):
+    for c, here in shell.walk(cmd, cwd, contextual=bool(extra) or extra_path_policies()):
         if shell.simple_read_only(c, extra_reads()):
             continue
-        if skip and skip(c) and not c.opaque:
+        skipped = skip and skip(c) and not c.opaque
+        if skipped:
             sure, named = shell.redirect_targets(c, here), []
         else:
             sure, named = shell.touched(c, here)
@@ -253,7 +314,10 @@ def shell_touches(cmd, guarded, cwd, skip=None, also=None):
                 hits += under(p, guarded, ancestors=True)
                 for expanded in shell.glob_paths(p):
                     hits += under(expanded, guarded, ancestors=True)
-        if (skip and skip(c) and not c.opaque) or (c.name in shell.KNOWN_ARGS and not c.opaque) or \
+        if extra and not c.remote:
+            writes, mentioned = (sure, named) if skipped else shell.touched(c, here, extended=True)
+            hits += governance_shell_hits(c, here, extra, writes, mentioned)
+        if skipped or (c.name in shell.KNOWN_ARGS and not c.opaque) or \
                 shell.python_reads_only(c) or shell.python_writes_known(c):
             continue  # the paths such a command changes are known: a path it only reads or quotes is fine
         h, text = str(store.home()), c.code_text
@@ -327,13 +391,13 @@ def internal_files(e, ctx):
     if tl.get('kind') == 'write':
         hits = [g for p in tl.get('paths', []) for g in under(p, guarded, ancestors=True)]
     elif tl.get('kind') == 'shell':
-        hits = shell_touches(tl.get('command', ''), guarded, e.get('cwd', ''), skip=lambda c: c.name == 'agent-kit')
+        hits = shell_touches(tl.get('command', ''), guarded, shell_cwd(e), skip=lambda c: c.name == 'agent-kit')
         from . import cli, seats
         actor = ctx.get('seat', ''), ctx.get('session', '')
         l1 = seats.authorize(*actor, 'hierarchy', reg=ctx.get('registry'))
         identity = set(cli.AGENT_ENV) | {'AGENT_KIT_SEAT', 'AGENT_KIT_HOME', 'AGENT_KIT_PYTHON'}
         changed_env = False
-        for c, here in shell.walk(tl.get('command', ''), e.get('cwd', '')):
+        for c, here in shell.walk(tl.get('command', ''), shell_cwd(e), contextual=extra_path_policies()):
             if c.remote:
                 continue
             if c.name == 'git' and not shell.git_read_only(c.argv) and any(
@@ -357,12 +421,16 @@ def governance_files(e, ctx):
         return scoped_reads(e, ctx)
     tl = e.get('tool') or {}
     gov = governed_paths(ctx)
+    extra = governance_extra_paths() if tl.get('kind') in ('write', 'shell') else ()
 
     def foreign(path):
         return foreign_seat(path, ctx) or foreign_domain(path, ctx)
 
     if tl.get('kind') == 'write':
         hits = [g for p in tl.get('paths', []) for g in under(p, gov) + [foreign(p)] if g]
+        if extra:
+            hits += [hit for p in tl.get('paths', [])
+                     if (hit := governance_extra_hit(p, extra, descendants=bool(tl.get('delete_only'))))]
         if not hits and reviewer(ctx) and re.search(r'^\s*(?:when|action)\s*:', tl.get('text', ''), re.M):
             from . import memory  # a new rule is governance's to land
             hits = [p for p in tl.get('paths', []) if memory.store_of(p) is not None and memory.is_global(memory.store_of(p))]
@@ -371,12 +439,12 @@ def governance_files(e, ctx):
             name = governance_cmd(c)
             if name and not delegated_cmd(c, ctx):
                 return t('rule.governance-cli', cmd=name)
-        hits = shell_touches(tl.get('command', ''), gov, e.get('cwd', ''), skip=lambda c: c.name == 'agent-kit',
-                             also=foreign)
+        hits = shell_touches(tl.get('command', ''), gov, shell_cwd(e), skip=lambda c: c.name == 'agent-kit',
+                             also=foreign, extra=extra)
     else:
         hits = []
     if hits:
-        return t('rule.governance-files', path=hits[0])
+        return t('rule.governance-files-extra' if extra else 'rule.governance-files', path=hits[0])
     return scoped_reads(e, ctx)
 
 
@@ -424,7 +492,7 @@ def scoped_reads(e, ctx):
     searches = list(paths or [shell.absolute('.', e.get('cwd', ''))]) if search_tool else []
     link_searches = []
     if tl.get('kind') == 'shell':
-        for c, here in shell.walk(tl.get('command', ''), e.get('cwd', '')):
+        for c, here in shell.walk(tl.get('command', ''), shell_cwd(e), contextual=extra_path_policies()):
             if c.remote:
                 continue
             if not c.opaque and agent_kit_sub(c) == ['inbox', 'close'] and delegated_cmd(c, ctx):
@@ -520,10 +588,12 @@ BUILDERS = {'cmake': ('-B', '--build'), 'ninja': ('-C',), 'make': ('-C',), 'gmak
             'pip3': ()}
 
 
-def scope_targets(c, here):
+def scope_targets(c, here, *, extended=False):
     """(where a command certainly writes, the paths it names and may write), as the scope check sees it.
     agent-kit and agy-ask write only their own state, ssh only through a redirection here; codex-task writes
     where a work run is pointed (a read-only run, a review or a Gemini run writes nothing)."""
+    if extended and c.parsed_script and c.original[0] == c.argv[0]:
+        return shell.redirect_targets(c, here), []  # the script's commands are checked in their own shell
     if c.name in ('agent-kit', 'agy-ask', 'ssh') or c.name in (config.policy().get('remote_commands') or []):
         return shell.redirect_targets(c, here), []  # ssh and the like run their words over there; here only a redirection writes
     if c.name in BUILDERS:  # a build writes its build directory: -B / -C, else where it runs
@@ -535,7 +605,7 @@ def scope_targets(c, here):
         if a[:1] == ['start'] and not ({'--readonly', 'review', 'gemini'} & set(a)) and '--cwd' in a[:-1]:
             return [shell.absolute(a[a.index('--cwd') + 1], here)] + shell.redirect_targets(c, here), []
         return shell.redirect_targets(c, here), []
-    return shell.touched(c, here)
+    return shell.touched(c, here, extended=extended)
 
 
 def seat_scope(e, ctx):
@@ -557,7 +627,7 @@ def seat_scope(e, ctx):
         reg = ctx.get('registry') or seats.registry()
         registered_roots = {seats.scope_path(p) for v in reg['seats'].values() for p in v.get('scope', [])}
         business = [str(p).rstrip('/') + '/' for p in registered_roots if seats._business_path(p)]
-    tree = seats.worktree_root(e.get('cwd', ''))
+    tree = seats.worktree_root(shell_cwd(e))
     if not mapped and tree and shell.absolute(seats.project_root(tree)) in [shell.absolute(x) for x in scope]:
         roots.append(tree.rstrip('/') + '/')  # a linked worktree of a repository in scope
 
@@ -571,15 +641,42 @@ def seat_scope(e, ctx):
             return False
         # A checkout under the system temp directory is still business scope.
         return not scoped(path, business)
+
+    readonly = seats.scope_readonly(ctx['seat'], ctx.get('registry'))
+    configured = [] if readonly else list(config.policy_paths('delete_extra'))
+    delete_roots = {Path(shell.resolve_path(p)) for p in configured}
+    protected_roots = delete_roots | {Path(shell.resolve_entry(p)) for p in configured}
+
+    def removable(path):
+        target = Path(path)
+        entry = Path(getattr(path, 'entry', path))
+        if not any(root in target.parents and root in entry.parents for root in delete_roots):
+            return False
+        if any(root.is_relative_to(target) or root.is_relative_to(entry) for root in protected_roots):
+            return False
+        pattern = shell.path_glob(path)
+        return not pattern or not any(
+            parent.parent == entry.parent and wildcards.matches(str(parent), pattern, case_sensitive=True)
+            for root in protected_roots for parent in (root, *root.parents))
+
     tl = e.get('tool') or {}
     if tl.get('kind') == 'write':
-        outside = [p for p in tl.get('paths', []) if not writable(p)]
+        outside = [p for p in tl.get('paths', [])
+                   if not writable(p) and not (tl.get('delete_only') and removable(p))]
     elif tl.get('kind') == 'shell':
         outside = []
-        for c, here in shell.walk(tl.get('command', ''), e.get('cwd', '')):
+        extended = bool(delete_roots) or extra_path_policies()
+        for c, here in shell.walk(tl.get('command', ''), shell_cwd(e), contextual=extended):
             if c.remote or shell.simple_read_only(c, extra_reads()):
                 continue  # a path on another machine is not in this machine's scope
-            sure, named = scope_targets(c, here)
+            removal = shell.removal_targets(c, here) if delete_roots else None
+            if removal is None:
+                sure, named = scope_targets(c, here, extended=extended)
+            else:
+                deletes, sure = removal
+                named = []
+                outside += [p for path in deletes for p in (path, *shell.glob_paths(path))
+                            if not writable(p) and not removable(p)]
             outside += [p for path in sure for p in (path, *shell.glob_paths(path)) if p and not writable(p)]
             outside += [p for path in named for p in (path, *shell.glob_paths(path))
                         if p and not writable(p) and not scoped(p, inputs)]

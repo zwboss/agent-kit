@@ -7,7 +7,7 @@ import sys
 import time
 
 from . import config, govern, memory, norms, onboarding, rules, seats, store, todo, transcripts
-from .i18n import t
+from .i18n import scope_policy_lines, t
 
 
 def missing_claude_work_hooks():
@@ -128,6 +128,11 @@ def lines(cwd=None, registry=None, issues=None, *, actor=None):
         from collections import Counter
         c = Counter(r['force'] for r in cov)
         out.append(t('doctor.norm-force', counts=', '.join(f'{k}={v}' for k, v in sorted(c.items()))))
+    gov = seats.governance_of(registry)
+    tier = 2 if seats.strict() else int(bool(gov))
+    path_policies = list(scope_policy_lines(tier))
+    if path_policies:
+        out.extend(['', *path_policies])
     reg = registry['seats']
     if reg:
         heard = {}
@@ -163,8 +168,7 @@ def lines(cwd=None, registry=None, issues=None, *, actor=None):
     items = [item for item in govern.open_items() if govern.allowed(actor, item, reg=registry)]
     out.append('')
     out.append(t('doctor.inbox', n=len(items), b=sum(1 for x in items if x.get('blocking'))))
-    gov = seats.governance_of(registry)
-    out.append(t('doctor.tier', tier=2 if seats.strict() else int(bool(gov)), gov=seats.label(gov, reg) if gov else '-'))
+    out.append(t('doctor.tier', tier=tier, gov=seats.label(gov, reg) if gov else '-'))
     return out
 
 

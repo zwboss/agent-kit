@@ -14,6 +14,8 @@ M = {
                             '{path} is being executed by a running process; editing it in place makes it read shifted bytes. Write {path}.new and mv it over.'),
     'rule.governance-files': ('{path} 属于规范、全局记忆、策略、登记表或别的窗口，只由总控窗口落地。请用 `agent-kit propose "<要改什么、为什么>"` 交给总控窗口。',
                               '{path} belongs to the norms, global memory, the policy, the registry or another window; only the governance window changes it. Hand it over with `agent-kit propose "<what and why>"`.'),
+    'rule.governance-files-extra': ('{path} 属于治理保护范围。请用 `agent-kit propose "<要改什么、为什么>"` 交给总控窗口。',
+                                    '{path} is protected by governance. Hand the change over with `agent-kit propose "<what and why>"`.'),
     'rule.governance-cli': ('`{cmd}` 是总控窗口的命令。请用 `agent-kit propose "<要做什么、为什么>"` 交给总控窗口。',
                             '`{cmd}` is a governance command. Use `agent-kit propose "<what and why>"` to hand it to the governance session.'),
     'rule.strict-readonly': ('本会话还没有被总控窗口纳入，纳入前只能读（提问、发消息、搜索不受影响）。已通知总控窗口；也可以请用户直接在总控窗口里说一声。',
@@ -351,8 +353,15 @@ M = {
     'doctor.scope': ("范围：{dirs}", "scope: {dirs}"),
     'doctor.no-scope': ("范围：不限", "scope: any"),
     'doctor.read-scope': ("；输入目录（只读）：{dirs}", "; inputs read from: {dirs}"),
+    'doctor.governance-files-extra': ('governance_files_extra 仅总控窗口可改：{paths}',
+                                      'governance_files_extra is writable by governance only: {paths}'),
+    'seat.path-policy-inactive': ('{key}（已配置、当前档位未启用）：{paths}',
+                                  '{key} (configured, inactive at this tier): {paths}'),
     'seat.read-scope': (' 本窗口可以把这些范围外的目录当输入用（让程序去读，不能往里写）：{dirs}。',
                         ' This window may take inputs from these directories outside its scope (a program reads them; nothing is written there): {dirs}.'),
+    'seat.delete-extra': ('delete_extra 允许删除这些目录下的内容：{dirs}', 'delete_extra allows deletion of entries inside {dirs}'),
+    'seat.delete-extra-readonly': ('delete_extra（此只读窗口不适用）：{paths}',
+                                   'delete_extra (inactive for this read-only window): {paths}'),
     'init.uninstalled': ('已卸载插件和定时任务；数据还在 {home}（要删就自己删）。', 'Plugin and schedule removed; your data stays in {home} (delete it yourself if you want).'),
     # cli
     'cli.description': ('agent-kit：规则从纠错里长出来，记忆保持干净，待办每天核对。', 'agent-kit: rules that grow from corrections, clean memory, to-dos checked daily.'),
@@ -562,3 +571,17 @@ def t(_key, **kw):
         return text.format(**kw)
     except (KeyError, IndexError, ValueError):
         return text
+
+
+def scope_policy_lines(tier, *, readonly=False):
+    from .config import policy_paths
+    for key in ('delete_extra', 'governance_files_extra'):
+        paths = ', '.join(policy_paths(key))
+        if not paths:
+            continue
+        if tier == 0:
+            yield t('seat.path-policy-inactive', key=key, paths=paths)
+        elif key == 'delete_extra':
+            yield t('seat.delete-extra-readonly', paths=paths) if readonly else t('seat.delete-extra', dirs=paths)
+        else:
+            yield t('doctor.governance-files-extra', paths=paths)

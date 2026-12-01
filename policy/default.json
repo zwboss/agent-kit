@@ -82,6 +82,8 @@
  ],
  "ephemeral_paths": [],
  "scope_extra": [],
+ "delete_extra": [],
+ "governance_files_extra": [],
  "confirm_new_rules": false,
  "scope_temp": [
   "/tmp/",
