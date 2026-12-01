@@ -35,12 +35,29 @@ class Adapters(Home):
         from agentkit.adapters import codex
         e = codex.parse(load('codex/pre_tool_shell.json'))
         self.assertEqual((e['tool']['kind'], e['tool']['command']), ('shell', 'git push -f'))
+        payload = load('codex/pre_tool_shell.json')
+        payload['tool_input']['workdir'] = 'checkout'
+        self.assertEqual(codex.parse(payload)['tool']['workdir'], '/tmp/checkout')
         e = codex.parse(load('codex/pre_tool_patch.json'))
         self.assertEqual(e['tool']['kind'], 'write')
         self.assertEqual(e['tool']['paths'], ['src/a.py', 'docs/b.md'])
         e = codex.parse(dict(load('codex/stop.json'), agent_id='worker', agent_transcript_path='worker.jsonl'))
         self.assertEqual(e['reply'], '跑完后我会再核对结果。')
         self.assertEqual((e['turn_id'], e['agent_id'], e['transcript']), ('t-1', 'worker', 'worker.jsonl'))
+
+    def test_shell_exit_status_comes_from_the_tool_result(self):
+        from agentkit.adapters import antigravity, claude, codex
+        payload = dict(hook_event_name='PostToolUse', tool_name='Bash', tool_input={'command': 'git push'})
+        response = {'stdout': '', 'stderr': ''}
+        self.assertEqual(claude.parse(dict(payload, tool_response=response))['tool']['exit_code'], 0)
+        self.assertIsNone(claude.parse(dict(payload, tool_response='Exit code 1'))['tool']['exit_code'])
+        self.assertIsNone(codex.parse(dict(payload, tool_response=response))['tool']['exit_code'])
+        for code in (0, 1):
+            output = f'Chunk ID: example\nWall time: 0.1 seconds\nProcess exited with code {code}\nOutput:\n'
+            self.assertEqual(codex.parse(dict(payload, tool_response=output))['tool']['exit_code'], code)
+        data = dict(hookEventName='PostToolUse', toolCall={'name': 'run_command', 'args': {'command': 'git push'}},
+                    toolResult={'exitCode': 1})
+        self.assertEqual(antigravity.parse(data)['tool']['exit_code'], 1)
 
     def test_antigravity_parse(self):
         from agentkit.adapters import antigravity

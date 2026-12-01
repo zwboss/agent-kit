@@ -6,6 +6,7 @@ shipped with the plugin (policy/packs/*.json) that a user switches on by name.
 """
 import json
 import os
+import re
 from pathlib import Path
 
 from . import store
@@ -95,8 +96,11 @@ def extra_match(path, key):
         return False
     p = os.path.realpath(expand(path))
     for g in policy().get(key) or []:
-        pat = os.path.realpath(expand(g.rstrip('/'))) if not any(c in g for c in '*?[') else str(expand(g))
-        if (g.endswith('/') and (p + '/').startswith(pat + '/')) or fnmatch.fnmatch(p, pat) or p == pat:
+        pattern = expanded_path(g)
+        if not pattern:
+            continue
+        pat = str(Path(pattern)) if any(c in g for c in '*?[') else os.path.realpath(pattern)
+        if (g.endswith('/') and (p + '/').startswith(pat.rstrip('/') + '/')) or fnmatch.fnmatch(p, pat) or p == pat:
             return True
     return False
 
@@ -111,3 +115,26 @@ def user_rules_dir():
 
 def expand(p):
     return Path(os.path.expandvars(os.path.expanduser(p)))
+
+
+def expanded_path(value):
+    """Expand home and environment variables. An unresolved variable names no path."""
+    if not isinstance(value, str) or not value:
+        return ''
+    path = os.path.expandvars(os.path.expanduser(value))
+    return '' if re.search(r'\$(?:\w|\{)', path) else path
+
+
+def policy_path(value):
+    """An absolute configured path or glob, with no dependence on the hook's cwd."""
+    path = expanded_path(value)
+    return path if os.path.isabs(path) else ''
+
+
+def policy_paths(*keys):
+    pol = policy()
+    for key in keys:
+        for entry in pol.get(key) or []:
+            path = policy_path(entry)
+            if path:
+                yield path

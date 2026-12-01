@@ -1,8 +1,9 @@
 """Codex: the same snake_case events as Claude Code; replies are strict JSON on stdout (unknown keys are
 rejected), so every reply uses only the keys of Codex's hook output schema."""
 import json
+import os
 
-from . import claude, patch_paths, shell_text, tool
+from . import claude, patch_paths, shell_exit_code, shell_text, tool
 
 
 def patch_lines(patch):
@@ -24,7 +25,11 @@ def to_tool(name, inp, cwd=''):
     inp = inp or {}
     if name in SHELL or (name not in claude.WRITE and ('command' in inp or 'cmd' in inp)
                          and 'Begin Patch' not in shell_text(inp.get('command', ''))):
-        return tool(name, 'shell', command=shell_text(inp.get('command', inp.get('cmd', ''))))
+        tl = tool(name, 'shell', command=shell_text(inp.get('command', inp.get('cmd', ''))))
+        workdir = inp.get('workdir')
+        if isinstance(workdir, str) and workdir:
+            tl['workdir'] = os.path.abspath(os.path.join(cwd, os.path.expanduser(workdir)))
+        return tl
     patch = inp.get('input') or inp.get('patch') or (shell_text(inp.get('command')) if 'command' in inp else '')
     if name == 'apply_patch' or '*** Begin Patch' in str(patch):
         added, removed = patch_lines(str(patch))
@@ -41,6 +46,8 @@ def parse(data):
         e['tool'] = to_tool(data.get('tool_name', ''), data.get('tool_input'), e['cwd'])
         if e['event'] == 'after_tool':
             e['tool']['response'] = data.get('tool_response')
+            if e['tool']['kind'] == 'shell':
+                e['tool']['exit_code'] = shell_exit_code(e['tool']['response'])
     if e['event'] in ('turn_stop', 'subagent_stop'):
         e['reply'] = data.get('last_assistant_message') or ''
     if e['event'] == 'session_start' and e.get('reason') == 'fork':

@@ -67,7 +67,8 @@ def fixed(p):
     import fnmatch
     import os
     names = {str(Path(p).expanduser()), os.path.realpath(Path(p).expanduser())}  # whichever way the path is written
-    globs = [str(config.expand(g)) for g in config.policy().get('norms_fixed') or []]
+    globs = [str(Path(pattern)) for g in config.policy().get('norms_fixed') or []
+             if (pattern := config.expanded_path(g))]
     return any(fnmatch.fnmatch(n, g) or fnmatch.fnmatch(n, os.path.realpath(g)) for n in names for g in globs)
 
 

@@ -29,7 +29,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import activity, adapters, builtin, config, govern, journal, memory, norms, onboarding, rules, seats, session, store, todo
+from . import activity, adapters, builtin, ci, config, govern, journal, memory, norms, onboarding, rules, seats, session, store, todo
 from .i18n import t
 
 NO_COMPACT_EVENT = ('antigravity',)
@@ -654,6 +654,11 @@ def prompt_flags(s, ctx, said):
     return flags
 
 
+def push_tool_key(e):
+    tool = e['tool']
+    return e.get('tool_use_id') or hashlib.sha256((e['cwd'] + '\0' + tool['command']).encode()).hexdigest()
+
+
 def on_before_tool(e, s, ctx):
     s['tool_started'] = time.time()
     tl = e.get('tool') or {}
@@ -661,6 +666,10 @@ def on_before_tool(e, s, ctx):
     if pol.exists() and (any(store.rel(p) == 'policy.json' for p in tl.get('paths', [])) or 'policy.json' in tl.get('command', '')):
         s['policy_before'] = pol.read_text(errors='replace')
     blocks, reminders, trials = rules.run(e, ctx)
+    if not blocks and tl.get('kind') == 'shell':
+        from . import shell
+        if shell.pushes(tl.get('command', '')):
+            s['push_started'][push_tool_key(e)] = s['tool_started']
     for rule, msg in blocks:
         rules.log_block(e, ctx, rule, 'block', msg)
     for rule, msg in reminders:
@@ -788,6 +797,12 @@ def on_after_tool(e, s, ctx):
         jot(journal.wrote, s, ctx, p)
     if tl.get('kind') == 'shell':
         ctx['response'] = tl.get('response')
+        ctx['shell_cwd'] = tl.get('workdir') or ctx['cwd']
+        pushes, output = ci.successful_pushes(tl.get('command', ''), ctx['shell_cwd'], tl.get('exit_code'), ctx['response'])
+        ctx['pushed_repos'] = [root for _, root, _, _ in pushes]
+        started = s['push_started'].pop(push_tool_key(e), time.time())
+        if ci.record_pushes(s, pushes, output, started) and s.get('j'):
+            s['j']['ci'] = ''
         shell_effects(tl.get('command', ''), s, ctx, rejected_paths)
         if not rules.read_only(tl.get('command', '')):
             jot(journal.ran, s, ctx, tl.get('command', ''), tl.get('response'))
@@ -870,19 +885,11 @@ def after_write(p, s, ctx, me, tl):
 def shell_effects(cmd, s, ctx, rejected_paths):
     from . import shell
     pats = config.policy().get('patterns', {})
-    if any(shell.has_ci(r) for r in shell.pushed_repos(cmd, ctx.get('cwd', ''))):
-        s['pushed'], s['ci_checked'] = True, False  # a repository with no CI configuration has nothing to check
-    if re.search(r'\bgh run (?:watch|view|list)\b|\bgh pr checks\b|\bci-status\b', cmd):
-        said = json.dumps(ctx.get('response'), ensure_ascii=False) if ctx.get('response') is not None else ''
-        # a CI tool's verdict, not a word anywhere in the output (a commit message printed with it may say "failed")
-        bad = r':\s*(?:failure|failed|cancelled|timed[_ ]out|action_required)\b|✗|\bX\s+\S+.*\bfailed\b|^\s*fail\b'
-        failed = bool(said) and bool(re.search(bad, said, re.I | re.M))
-        if not said or (re.search(r'\bsuccess|\bpass(?:ed)?\b|✓', said, re.I) and not failed):
-            s['ci_checked'] = True  # without the command's answer (Antigravity) a check counts as done
-            jot(journal.ci, s, ctx, True)
-        elif failed:
-            jot(journal.ci, s, ctx, False)
-    for c, here in shell.walk(cmd, ctx.get('cwd', '')):
+    cwd = ctx.get('shell_cwd') or ctx.get('cwd', '')
+    verdict = ci.record_check(s, cmd, cwd, ctx.get('response'))
+    if verdict is not None:
+        jot(journal.ci, s, ctx, verdict)
+    for c, here in shell.walk(cmd, cwd):
         sub = [a for a in c.argv[1:] if not a.startswith('-')][:2] if c.name == 'agent-kit' else []
         if sub and shell.simple_read_only(c):
             continue  # listing or checking writes nothing
@@ -916,11 +923,20 @@ def on_turn_stop(e, s, ctx):
             session.once(s, f"retract:{s.get('turn_start')}"):
         govern.record_error('retraction', ctx['seat'], ctx['project'], said=s.get('prompt', '')[:200], context=reply[:400],
                             session=ctx['session'])
-    blocks, reminders, trials = rules.run(e, ctx)
+    domain = ctx.get('domain')
+    catalog = rules.all_rules(domains=(domain,) if domain else ())
+    if s.get('pushed') and any(r.id == 'AK-push-ci' and r.source == 'builtin' and r.action != 'off' and r.applies(ctx)
+                               for r in catalog):
+        ci.refresh(s)
+        if s['ci_status'] in ('success', 'failed'):
+            jot(journal.ci, s, ctx, s['ci_checked'])
+        elif s.get('j'):
+            s['j']['ci'] = ''
+    blocks, reminders, trials = rules.run(e, ctx, rules=catalog)
     out = []
     for rule, msg in blocks:
         again = rule == 'AK-reply-language' and s['stop_blocked'].count(rule) == 1  # a rewrite still not in the user's language
-        if rule in s['stop_blocked'] and not again:  # each stop rule sends the agent back at most once per turn
+        if rule in s['stop_blocked'] and not again:
             continue
         s['stop_blocked'].append(rule)
         if ctx['tier'] == 0 and rule in builtin.SOFT_AT_TIER0:  # no governance yet: remind, do not send back

@@ -11,7 +11,7 @@ import json
 import os
 import re
 
-from . import tail_lines, text_of, tool
+from . import shell_exit_code, tail_lines, text_of, tool
 
 PATH_KEYS = ('TargetFile', 'AbsolutePath', 'FilePath', 'Path', 'File', 'file_path', 'path', 'target_file')
 TEXT_KEYS = ('CodeContent', 'ReplacementContent', 'Replacement', 'Content', 'content', 'new_string')
@@ -87,8 +87,11 @@ def parse(data):
         e.update(event='step')
     elif name in ('PreToolUse', 'PostToolUse'):
         e.update(event='before_tool' if name == 'PreToolUse' else 'after_tool', tool=to_tool(data.get('toolCall')))
+        e['tool_use_id'] = data.get('toolUseId') or (data.get('toolCall') or {}).get('id')
         if name == 'PostToolUse':
             e['tool']['response'] = data.get('toolResponse') or data.get('toolResult') or data.get('result')
+            if e['tool']['kind'] == 'shell':
+                e['tool']['exit_code'] = shell_exit_code(e['tool']['response'])
     elif name == 'Stop':
         e.update(event='turn_stop', reply=last_reply(e['transcript']),
                  stop_active=bool(data.get('continuationActive')),

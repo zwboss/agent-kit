@@ -43,6 +43,28 @@ def shell_text(command):
     return str(command or '')
 
 
+def shell_exit_code(response, *, claude_bash=False):
+    """Read the harness's completion status, outside the command's stdout and stderr."""
+    if isinstance(response, dict):
+        if any(response.get(key) for key in ('interrupted', 'is_error', 'isError', 'error', 'backgroundTaskId',
+                                             'background_task_id')):
+            return None
+        for key in ('exit_code', 'exitCode', 'returncode', 'exit_status', 'exitStatus'):
+            if key in response:
+                code = response[key]
+                return int(code) if type(code) is int or isinstance(code, str) and re.fullmatch(r'-?\d{1,5}', code) else None
+        if claude_bash and isinstance(response.get('stdout'), str) and isinstance(response.get('stderr'), str):
+            return 0  # Claude's successful Bash result is structured; tool errors are reported separately.
+        response = response.get('content') or response.get('text')
+    if isinstance(response, list):
+        response = text_of(response)
+    if isinstance(response, str):
+        match = re.match(r'Chunk ID: [^\n]+\nWall time: [^\n]+\nProcess exited with code (-?\d{1,5})\b', response)
+        if match:
+            return int(match[1])
+    return None
+
+
 def tool(name, kind, command='', paths=None, text=''):
     return {'name': name or '', 'kind': kind, 'command': command, 'paths': [p for p in (paths or []) if p], 'text': text or ''}
 

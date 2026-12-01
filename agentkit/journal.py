@@ -73,11 +73,7 @@ def temporary(p, project=''):
     """Scratch space (scope_temp), unless it is the window's own project (a project may live under /tmp)."""
     if project and (str(p) + '/').startswith(project.rstrip('/') + '/'):
         return False
-    for x in config.policy().get('scope_temp') or []:
-        x = str(config.expand(x))
-        if x and '$' not in x and (str(p) + '/').startswith(x.rstrip('/') + '/'):
-            return True
-    return False
+    return any((str(p) + '/').startswith(x.rstrip('/') + '/') for x in config.policy_paths('scope_temp'))
 
 
 def wrote(s, ctx, p):
@@ -106,7 +102,8 @@ def ran(s, ctx, cmd, response):
     j = current(s, ctx)
     said = response if isinstance(response, str) else json.dumps(response, ensure_ascii=False) if response else ''
     kind, testing = '', False
-    for c, here in shell.walk(cmd, ctx.get('cwd', '')):
+    cwd = ctx.get('shell_cwd') or ctx.get('cwd', '')
+    for c, here in shell.walk(cmd, cwd):
         testing = testing or runs_tests(c.name, c.argv)
         if c.name == 'git' and shell.git_parts(c.argv)[1] == 'commit':
             j['commits'] += 1
@@ -115,7 +112,7 @@ def ran(s, ctx, cmd, response):
             for p in shell.touched_paths(c, here):
                 if not os.path.isdir(p):
                     wrote(s, ctx, p)
-    repos = shell.pushed_repos(cmd, ctx.get('cwd', ''))
+    repos = ctx.get('pushed_repos') or []
     if repos:
         kind, j['pushed'] = 'push', True
         j['needs_ci'] = j.get('needs_ci', False) or any(shell.has_ci(r) for r in repos)

@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from helpers import Home
-from agentkit import govern, journal, memory, norms, seats, session, store, todo
+from agentkit import adopt, builtin, config, govern, journal, memory, norms, seats, session, store, todo
 
 
 class SetupDepth(Home):
@@ -134,6 +134,52 @@ class LevelSwitches(Home):
         self.seat('governance', '--quote', words)
         self.assertEqual(seats.governance(), 'name:control')
         self.assertEqual(seats.tier(), 1)
+
+    def test_scope_exemptions_ignore_unset_and_relative_paths(self):
+        scratch, extra = self.tmp / 'scratch', self.tmp / 'extra'
+        self.policy(scope_temp=['$TMPDIR', str(self.project / '${TMPDIR}'), 'relative', str(scratch)],
+                    scope_extra=['relative-extra', str(extra)])
+        cwd = os.getcwd()
+        with mock.patch.dict(os.environ):
+            os.environ.pop('TMPDIR', None)
+            os.chdir(self.project)
+            try:
+                self.assertEqual(seats._scope_conflicts({'scope': [str(self.project)]},
+                                                       {'scope': [str(self.project)]}), [])
+                allowed = builtin.scope_allowed({'seat': 'name:work'})
+                for directory in (scratch, extra):
+                    self.assertIn(str(directory) + '/', allowed)
+                    self.assertNotEqual(seats._scope_conflicts({'scope': [str(directory)]}, {}), [])
+                self.assertTrue(journal.temporary(scratch / 'file'))
+                self.assertFalse(journal.temporary(extra / 'file'))
+                self.assertFalse(journal.temporary(self.project / '${TMPDIR}' / 'file'))
+                self.assertFalse(journal.temporary('relative/file'))
+                self.assertFalse(builtin.under(self.project / 'relative' / 'file', allowed))
+                self.assertFalse(builtin.under(self.project / 'relative-extra' / 'file', allowed))
+            finally:
+                os.chdir(cwd)
+
+    def test_other_policy_paths_keep_their_relative_bases(self):
+        self.policy(seat_registry_import='$AGENT_KIT_TEST_REGISTRY/seats.json', norms_fixed=['*/AGENTS.md'],
+                    todo_files_extra=['tasks.md'], durable_paths_extra=['notes/'], seat_session_files='sessions/*.id',
+                    ephemeral_paths=['*/proj'], adopt={'todos': ['tasks.md']})
+        cwd = os.getcwd()
+        with mock.patch.dict(os.environ, {'AGENT_KIT_TEST_REGISTRY': 'imports'}):
+            os.chdir(self.project)
+            try:
+                (self.project / 'sessions').mkdir()
+                (self.project / 'sessions' / 'work.id').write_text('session')
+                self.assertEqual(seats.import_source(), (self.home() / 'imports' / 'seats.json').resolve())
+                self.assertTrue(norms.fixed(self.project / 'AGENTS.md'))
+                self.assertTrue(config.extra_match(self.project / 'tasks.md', 'todo_files_extra'))
+                self.assertTrue(config.extra_match(self.project / 'notes' / 'entry.md', 'durable_paths_extra'))
+                self.assertEqual(seats.seat_name('session'), 'work')
+                self.assertTrue(seats.ephemeral({'cwd': str(self.project)}))
+                self.assertEqual([p.resolve() for p in adopt.todo_files()], [(self.project / 'tasks.md').resolve()])
+                os.environ.pop('AGENT_KIT_TEST_REGISTRY')
+                self.assertIsNone(seats.import_source())
+            finally:
+                os.chdir(cwd)
 
     def test_all_transitions_keep_data_and_allow_reupgrade(self):
         names = ('control', 'work-a', 'work-b', 'lead-b', 'review')

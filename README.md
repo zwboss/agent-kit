@@ -173,8 +173,17 @@ Python scripts in `~/.agent-kit/rules/`; the daily run self-tests every example.
 through one shell parser (pipes, `&&`, `bash -c`, `ssh host '…'`, `env`/`sudo`/`timeout` wrappers, heredocs).
 One broken rule never switches off the others. With `"confirm_new_rules": true` a new or changed rule runs
 as a trial until you confirm that version. Optional packs add ready-made rules: `"packs": ["coding"]` (no
-staged secrets, no `curl | sh`, a push is done only when CI passes), `"research"` (raw data is read-only,
+staged secrets, no `curl | sh`, confirm CI after pushing), `"research"` (raw data is read-only,
 claims name their result files), `"ops"` (production commands only from the window holding the ops permission).
+
+The coding pack's `AK-push-ci` records the destination branch and head SHA after a successful push.
+At the end of the turn it queries the destination repository's GitHub Actions for that branch and SHA,
+using runs created after the push began. It confirms CI when at least one run matches and every matching
+run has completed successfully. An empty result prompts a later `gh run list --commit <sha>` check.
+Running checks prompt `gh run watch <id> --exit-status`, and failures must be reported. If the lookup is
+unavailable, tool output must tie the verdict to the same SHA. Repositories without CI configuration are
+exempt. Confirm CI manually for bulk, tag, or fork pushes and for CI outside the destination repository's
+GitHub Actions.
 
 **What a window is given, and when.** Windows are expected to stay open for a long time. At start: the full
 picture (duty, memory index, to-dos, messages; norms only where the harness does not load them itself).

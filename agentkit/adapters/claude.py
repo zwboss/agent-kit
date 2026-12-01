@@ -3,7 +3,7 @@ model is plain stdout (SessionStart, UserPromptSubmit) or hookSpecificOutput.add
 import json
 import os
 
-from . import QUESTION_TOOLS, tail_lines, text_of, tool
+from . import QUESTION_TOOLS, shell_exit_code, tail_lines, text_of, tool
 
 EVENTS = {'SessionStart': 'session_start', 'UserPromptSubmit': 'user_turn', 'PreToolUse': 'before_tool',
           'PostToolUse': 'after_tool', 'Stop': 'turn_stop', 'SubagentStart': 'subagent_start', 'SubagentStop': 'subagent_stop'}
@@ -69,8 +69,11 @@ def parse(data):
         e['prompt'] = data.get('prompt', '')
     elif ev in ('before_tool', 'after_tool'):
         e['tool'] = to_tool(data.get('tool_name', ''), data.get('tool_input'), e['cwd'])
+        e['tool_use_id'] = data.get('tool_use_id')
         if ev == 'after_tool':
             e['tool']['response'] = data.get('tool_response')
+            if e['tool']['kind'] == 'shell':
+                e['tool']['exit_code'] = shell_exit_code(e['tool']['response'], claude_bash=True)
     elif ev in ('turn_stop', 'subagent_stop'):
         e['reply'] = data.get('last_assistant_message') or last_assistant_text(e['transcript'])
         e['stop_active'] = bool(data.get('stop_hook_active'))

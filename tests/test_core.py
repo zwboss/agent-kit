@@ -5,7 +5,9 @@ import os
 import subprocess
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from helpers import REPO, Home
 
@@ -1101,26 +1103,208 @@ class Core(Home):
         self.assertEqual(log.count('AK-force-push'), 2)
 
     def test_push_detection(self):
+        self.policy(packs=['coding'])
         self.start()
-        from agentkit import session
+        from agentkit import ci, session
         self.bash('git stash push -m wip', post=True)
         self.bash("git commit -m 'push the fix'", post=True)
         self.assertFalse(session.load('s1')['pushed'])
-        self.bash(f'git -C {self.project} push origin main', post=True)
+        self.post_ci_command(f'git -C {self.project} push origin main', '')
         self.assertFalse(session.load('s1')['pushed'])                 # no CI configured there: nothing to check
+        with mock.patch.object(ci, '_run') as query:
+            self.assertEqual(self.stop('Pushed.')[2], 0)
+        query.assert_not_called()
         (self.project / '.github' / 'workflows').mkdir(parents=True)
         (self.project / '.github' / 'workflows' / 'test.yml').write_text('on: push\n')
-        self.bash('git -C repo push --dry-run origin main', post=True)
+        self.post_ci_command('git -C repo push --dry-run origin main', '')
         self.assertFalse(session.load('s1')['pushed'])
-        self.bash(f'cd {self.project}/.github && git push origin main', post=True)
+        self.post_ci_command(f'cd {self.project}/.github && git push origin main', '')
         self.assertTrue(session.load('s1')['pushed'])                  # a repository with CI: its verdict is needed
-        # a CI check in the same command as a push whose message says "failed": the verdict counts, not the word
-        cmd = "git commit -qm 'a failed check shows its lines' && git push -q origin main && ci-status --wait 600 HEAD"
-        for out, checked in (("abc1234 a failed check shows its lines\nabc1234 test: success  https://ci/1", True),
-                             ("abc1234 a failed check shows its lines\nabc1234 test: failure  https://ci/1", False)):
-            self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash', tool_input={'command': cmd},
-                                                tool_response={'stdout': out, 'stderr': ''}))
-            self.assertEqual(session.load('s1')['ci_checked'], checked, out)
+
+    def ci_repo(self):
+        # Push to a local bare repository, then configure the test's GitHub URL for lookup.
+        def git(*args):
+            return subprocess.check_output(['git', '-C', str(self.project), *args], text=True).strip()
+
+        self.policy(packs=['coding'])
+        self.start()
+        root = self.project / '.github' / 'workflows'
+        root.mkdir(parents=True)
+        (root / 'test.yml').write_text('on: push\n')
+        git('checkout', '-qb', 'work')
+        git('add', '.')
+        git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Add CI')
+        old = git('rev-parse', 'HEAD')
+        git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'Update')
+        git('init', '--bare', '-q', str(self.tmp / 'remote.git'))
+        git('remote', 'add', 'origin', str(self.tmp / 'remote.git'))
+        git('push', '-q', 'origin', 'HEAD:main')
+        git('remote', 'set-url', 'origin', 'https://github.com/example/project.git')
+        return git, git('rev-parse', 'HEAD'), old
+
+    def post_ci_command(self, command, output, *, stderr='', exit_code=0):
+        return self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash', tool_input={'command': command},
+                                                  tool_response={'stdout': output, 'stderr': stderr, 'exit_code': exit_code}))
+
+    def ci_run(self, sha, **fields):
+        run = dict(headSha=sha, headBranch='main', status='completed', conclusion='success', databaseId=123,
+                   createdAt=datetime.fromtimestamp(time.time() + 300, timezone.utc).isoformat())
+        return dict(run, **fields)
+
+    def test_push_ci_uses_the_pushed_sha_and_all_its_runs(self):
+        from agentkit import ci, session
+        git, sha, old = self.ci_repo()
+        pushed = f'git -C {self.project} -C .github push origin HEAD:main'
+        run = self.ci_run(sha, status='in_progress', conclusion='')
+        old_run = self.ci_run(old, databaseId=100)
+        other_branch = self.ci_run(sha, headBranch='other')
+        before_push = self.ci_run(sha, createdAt=datetime.fromtimestamp(time.time() - 300, timezone.utc).isoformat())
+        for runs, checked, message in (
+                ([run, old_run], False, 'gh run watch 123 --exit-status'),
+                ([dict(run, status='completed', conclusion='success'), dict(run, databaseId=124)], False,
+                 'gh run watch 124 --exit-status'),
+                ([dict(run, status='completed', conclusion='success'), old_run,
+                  dict(other_branch, conclusion='failure'), dict(before_push, conclusion='failure')], True, ''),
+                ([dict(run, status='completed', conclusion='failure'), old_run], False, 'CI failed'),
+                ([old_run, other_branch, before_push], False, 'CI runs for this push have not appeared yet'),
+                ([], False, f'gh run list --commit {sha}')):
+            with self.subTest(runs=runs):
+                self.prompt('Push the changes')
+                self.bash(pushed)
+                started = session.load('s1')['tool_started']
+                self.post_ci_command(pushed, '')
+                state = session.load('s1')
+                target, = state['ci_pushes'].values()
+                self.assertEqual(target['sha'], git('rev-parse', 'refs/remotes/origin/main'))
+                self.assertEqual(target['ref'], 'refs/heads/main')
+                self.assertEqual(target['started'], started)
+                self.post_ci_command('gh run list --limit 3', 'in_progress\t123\ncompleted\tsuccess\t100')
+                self.assertFalse(session.load('s1')['ci_checked'])
+                with mock.patch.object(ci, '_run', return_value=json.dumps(runs)) as query:
+                    _, err, code = self.stop('Pushed.')
+                self.assertEqual(code, 0 if checked else 2, err)
+                self.assertIn(message, err)
+                self.assertEqual(session.load('s1')['ci_checked'], checked)
+                query.assert_called_once()
+                argv, root, timeout, _ = query.call_args.args
+                self.assertIn(sha, argv)
+                self.assertIn('github.com/example/project', argv)
+                self.assertEqual(argv[argv.index('--branch') + 1], 'main')
+                self.assertIn('--created', argv)
+                self.assertEqual(root, str(self.project.resolve()))
+                self.assertLessEqual(timeout, 2)
+
+    def test_push_ci_fallback_requires_the_same_sha(self):
+        from agentkit import ci, session
+        _, sha, old = self.ci_repo()
+        pushed = f'cd {self.project}/.github && git push -q origin HEAD:main'
+        for output, query_result, checked, message in (
+                ('', None, False, 'CI is still unconfirmed'),
+                (f'{old} test: success  https://ci/1', None, False, 'CI is still unconfirmed'),
+                (f'{sha} a failed check shows its lines: success  https://ci/1', None, True, ''),
+                (f'{sha} test: success  https://ci/1', '[]', False, 'CI runs for this push have not appeared yet'),
+                (f'{sha} test: success\n{sha} other: in progress', None, False, 'CI is still running'),
+                (f'{sha} test: success\n{sha} other: queued', None, False, 'CI is still running'),
+                (f'{sha} test: success\n{sha} other: failure', None, False, 'CI failed'),
+                (f'{sha} test: success\n{sha} other status unknown', None, False, 'CI is still unconfirmed'),
+                (f'{sha} test: failure  https://ci/1', None, False, 'CI failed')):
+            with self.subTest(output=output, query_result=query_result):
+                self.prompt('Push the changes')
+                self.post_ci_command(pushed + ' && ci-status --wait 600 HEAD', output)
+                with mock.patch.object(ci, '_run', return_value=query_result):
+                    _, err, code = self.stop('Pushed.')
+                self.assertEqual(code, 0 if checked else 2, err)
+                self.assertIn(message, err)
+                self.assertEqual(session.load('s1')['ci_checked'], checked)
+
+    def test_push_ci_fallback_requires_all_runs_from_the_push_repository(self):
+        from agentkit import ci, session
+        _, sha, _ = self.ci_repo()
+        success = self.ci_run(sha)
+        output = json.dumps([success])
+        fields = '--json headSha,headBranch,createdAt,status,conclusion,databaseId'
+        for command, checked in (
+                (f'gh run list -R example/project --commit {sha} {fields}', True),
+                (f'gh run list -R example/other --commit {sha} {fields}', False),
+                (f'gh run list -R example/project --commit {sha} --status success {fields}', False),
+                (f'gh run list -R example/project --commit {sha} --limit 1 {fields}', False),
+                (f'gh run view 123 -R example/project {fields}', False)):
+            with self.subTest(command=command):
+                self.prompt('Push the changes')
+                self.post_ci_command('git push origin HEAD:main', '')
+                self.post_ci_command(command, output)
+                with mock.patch.object(ci, '_run', return_value=None):
+                    _, err, code = self.stop('Pushed.')
+                self.assertEqual(code, 0 if checked else 2, err)
+                self.assertEqual(session.load('s1')['ci_checked'], checked)
+        self.prompt('Push the changes')
+        self.post_ci_command('git push origin HEAD:main', '')
+        other = self.ci_run(sha, headBranch='other', status='queued', conclusion='')
+        self.post_ci_command(f'gh run list -R example/project --commit {sha} {fields}', json.dumps([success, other]))
+        with mock.patch.object(ci, '_run', return_value=None):
+            self.assertEqual(self.stop('Pushed.')[2], 2)
+        self.assertFalse(session.load('s1')['ci_checked'])
+
+    def test_push_ci_sends_back_once_per_turn(self):
+        from agentkit import ci, session
+        git, sha, _ = self.ci_repo()
+        git('config', 'push.default', 'upstream')
+        git('config', 'branch.work.remote', 'origin')
+        git('config', 'branch.work.merge', 'refs/heads/main')
+        self.post_ci_command('git push', '')
+        self.assertEqual([p['sha'] for p in session.load('s1')['ci_pushes'].values()], [sha])
+        run = self.ci_run(sha, status='in_progress', conclusion='')
+        with mock.patch.object(ci, '_run', return_value=json.dumps([run])):
+            self.assertIn('gh run watch 123 --exit-status', self.stop('Pushed.')[1])
+        run.update(status='completed', conclusion='failure')
+        with mock.patch.object(ci, '_run', return_value=json.dumps([run])):
+            self.assertEqual(self.stop('Pushed.', active=True)[2], 0)
+        self.assertEqual(session.load('s1')['ci_status'], 'failed')
+
+    def test_push_ci_only_records_success_and_prefers_git_output(self):
+        from agentkit import journal, session, store
+        git, sha, old = self.ci_repo()
+        remote = str(self.tmp / 'remote.git')
+        git('remote', 'set-url', 'origin', remote)
+        failed = subprocess.run(['git', 'push', 'origin', f'{old}:main'], cwd=self.project, capture_output=True, text=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.post_ci_command(f'git push origin {old}:main', failed.stdout, stderr=failed.stderr,
+                             exit_code=failed.returncode)
+        self.post_ci_command(f'git push origin {old}:main || true', failed.stdout, stderr=failed.stderr)
+        self.bash('git push origin HEAD:main', post=True)  # no completion status
+        self.assertFalse(session.load('s1')['pushed'])
+        self.assertEqual(session.load('s1')['ci_pushes'], {})
+        self.assertFalse(journal.turns(store.today())[0]['pushed'])
+        for flags in (['--porcelain'], []):
+            git('remote', 'set-url', 'origin', remote)
+            git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'Update CI')
+            pushed = git('rev-parse', 'HEAD')
+            args = ['git', 'push', *flags, 'origin', 'HEAD:main']
+            result = subprocess.run(args, cwd=self.project, capture_output=True, text=True, check=True)
+            git('update-ref', 'refs/remotes/origin/main', sha)
+            git('remote', 'set-url', 'origin', 'https://github.com/example/project.git')
+            self.post_ci_command(' '.join(args), result.stdout, stderr=result.stderr)
+            self.assertEqual([p['sha'] for p in session.load('s1')['ci_pushes'].values()], [pushed])
+
+    def test_push_ci_queries_only_when_applicable_and_stops_after_lookup_failure(self):
+        from agentkit import ci, session
+        self.ci_repo()
+        excluded = {'AK-push-ci': {'except_seats': [self.project.name]}}
+        for policy in (dict(packs=[]), dict(packs=['coding'], rule_overrides=excluded)):
+            self.policy(**policy)
+            self.prompt('Push the changes')
+            self.post_ci_command('git push origin HEAD:main', '')
+            with mock.patch.object(ci, '_run') as query:
+                self.assertEqual(self.stop('Pushed.')[2], 0)
+            query.assert_not_called()
+        self.policy(packs=['coding'], rule_overrides={})
+        self.prompt('Push the changes')
+        self.post_ci_command('git push origin HEAD:main', '')
+        with mock.patch.object(ci, '_run', return_value=None) as query:
+            self.assertEqual(self.stop('Pushed.')[2], 2)
+            self.assertEqual(self.stop('Pushed.', active=True)[2], 0)
+            query.assert_called_once()
+        self.assertTrue(session.load('s1')['ci_query_failed'])
 
     def test_escalation_after_landing(self):
         self.start()

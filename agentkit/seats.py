@@ -100,8 +100,8 @@ def _load(path):
 
 
 def import_source():
-    src = config.policy().get('seat_registry_import') or ''
-    return (store.home() / config.expand(src)).resolve() if src else None
+    src = config.expanded_path(config.policy().get('seat_registry_import'))
+    return (store.home() / src).resolve() if src else None
 
 
 def _with_imports(raw):
@@ -316,9 +316,9 @@ def seat_name(session_id):
     """A launcher names a session either by writing its session id to <name>.id (policy
     "seat_session_files", a glob) or by exporting a variable (policy "seat_name_env")."""
     pol = config.policy()
-    pattern = pol.get('seat_session_files') or ''
+    pattern = config.expanded_path(pol.get('seat_session_files'))
     if pattern and session_id:
-        for f in glob.glob(str(config.expand(pattern))):
+        for f in glob.glob(str(Path(pattern))):
             try:
                 if Path(f).read_text().strip() == session_id:
                     return Path(f).stem
@@ -336,7 +336,8 @@ def ephemeral(e):
     if any(os.environ.get(v) for v in pol.get('ephemeral_env') or ['AGENT_KIT_EPHEMERAL']):
         return True
     cwd = str(Path(e.get('cwd') or os.getcwd()).expanduser())
-    return any(fnmatch.fnmatch(cwd, str(config.expand(g))) for g in pol.get('ephemeral_paths') or [])
+    return any(fnmatch.fnmatch(cwd, str(Path(pattern))) for g in pol.get('ephemeral_paths') or []
+               if (pattern := config.expanded_path(g)))
 
 
 def bound_seat(reg, sid):
@@ -618,8 +619,7 @@ def _business_path(p):
     if _inside(p, home) or _inside(home, p) or _inside(p, Path('/dev')):
         return False
     temps = {Path(x).resolve() for x in (tempfile.gettempdir(), '/tmp', '/var/tmp')}
-    scratch = {config.expand(x).resolve() for x in (config.policy().get('scope_temp') or []) +
-               (config.policy().get('scope_extra') or []) if x}
+    scratch = {Path(x).resolve() for x in config.policy_paths('scope_temp', 'scope_extra')}
     return not any(_inside(x, p) or (x not in temps and _inside(p, x)) for x in temps | scratch)
 
 

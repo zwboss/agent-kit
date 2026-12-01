@@ -28,7 +28,7 @@ def spec():
 
 
 def todo_files():
-    return [config.expand(f) for f in spec().get('todos') or []]
+    return [Path(path) for f in spec().get('todos') or [] if (path := config.expanded_path(f))]
 
 
 # ------------------------------------------------------------------ to-dos

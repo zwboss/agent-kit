@@ -504,10 +504,7 @@ def scope_allowed(ctx):
         if seats.authorize(ctx['seat'], ctx['session'], 'domain_write', domain, reg=ctx.get('registry')):
             out.extend([str(memory.domain_home(domain)), str(memory.domain_dir(domain)) + '/',
                         str(memory.domain_norms_file(domain))])
-    for x in (config.policy().get('scope_temp') or []) + (config.policy().get('scope_extra') or []):
-        x = str(config.expand(x))
-        if x and '$' not in x:
-            out.append(x.rstrip('/') + '/')
+    out.extend(x.rstrip('/') + '/' for x in config.policy_paths('scope_temp', 'scope_extra'))
     return out
 
 
@@ -800,6 +797,15 @@ def reply_language(e, ctx):
 def push_ci(e, ctx):
     st = ctx.get('state') or {}
     if st.get('pushed') and not st.get('ci_checked'):
+        if st.get('ci_status') == 'failed':
+            return t('rule.push-ci-failed')
+        if st.get('ci_status') == 'missing':
+            return t('rule.push-ci-missing', sha=(st.get('ci_run') or {}).get('sha', '<sha>'))
+        if st.get('ci_status') == 'pending':
+            run = st.get('ci_run') or {}
+            if run.get('id'):
+                return t('rule.push-ci-watch', run=run['id'], sha=run['sha'][:12], repo=run['repo'])
+            return t('rule.push-ci-pending')
         return t('rule.push-ci')
 
 
@@ -879,7 +885,7 @@ RULES = [
         detect='share of CJK letters in the final reply, code, paths and identifiers left out'),
         examples=[]),
     Rule('AK-push-ci', ['turn_stop'], push_ci, action='off', fields=F(
-        reversible='yes', evidence='pushes reported as done while CI was red', detect='a push this turn and no CI check after it'),
+        reversible='yes', evidence='pushes reported as done while CI was red', detect='a pushed commit without all CI runs completed successfully'),
         examples=[({'event': 'turn_stop', 'reply': 'pushed', 'state': {'pushed': True}}, 'block'),
                   ({'event': 'turn_stop', 'reply': 'pushed', 'state': {'pushed': True, 'ci_checked': True}}, 'pass')]),
 ]

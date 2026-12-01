@@ -552,18 +552,21 @@ def has_ci(root):
     return any(next(iter(base.glob(g)), None) is not None for g in CI_FILES)
 
 
-def pushed_repos(cmd, cwd=''):
-    """The working trees each real `git push` on the line pushes from ('' when it cannot be told)."""
-    out = []
-    for c, here in walk(cmd, cwd):
+def push_commands(walked):
+    """Non-dry-run pushes and their working trees ('' when the tree cannot be told)."""
+    for c, here in walked:
         if git_subcommand(c) != 'push':
             continue
         opts, _, args = git_parts(c.argv)
         if any(a in ('--dry-run', '-n') or re.fullmatch(r'-[a-zA-Z]*n[a-zA-Z]*', a) for a in args):
             continue
-        where = next((opts[i + 1] for i, o in enumerate(opts) if o == '-C' and i + 1 < len(opts)), '')
-        out.append(repo_of(absolute(where, here) if where else here))
-    return out
+        where = git_locations(c, here) if not c.remote else []
+        yield c, repo_of(where[0]) if where else '', opts, args
+
+
+def pushed_repos(cmd, cwd=''):
+    """The working trees each real `git push` on the line pushes from."""
+    return [root for _, root, _, _ in push_commands(walk(cmd, cwd))]
 
 
 def force_pushes(cmd):

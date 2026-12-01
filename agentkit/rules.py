@@ -6,6 +6,7 @@ that must block or must pass. The examples are run by the daily self-test, so a 
 working is found the next morning.
 """
 import contextlib
+import copy
 import hashlib
 import importlib.util
 import io
@@ -13,6 +14,7 @@ import json
 import re
 import signal
 import threading
+from pathlib import Path
 
 from . import config, redact, shell, store
 
@@ -67,7 +69,10 @@ def read_only(cmd, extra=()):
 
 def builtin():
     from . import builtin as b
-    return list(b.RULES)
+    rules = [copy.copy(rule) for rule in b.RULES]
+    for rule in rules:
+        rule.scope = dict(rule.scope)
+    return rules
 
 
 OPERATORS = {
@@ -185,8 +190,10 @@ def example_event(on, ex):
 def path_matches(p, pattern):
     import fnmatch
     p = str(config.expand(p))
-    pat = str(config.expand(pattern))
-    return fnmatch.fnmatch(p, pat) or (pattern.startswith('re:') and re.search(pattern[3:], p) is not None)
+    if pattern.startswith('re:'):
+        return re.search(pattern[3:], p) is not None
+    pat = config.expanded_path(pattern)
+    return bool(pat) and fnmatch.fnmatch(p, str(Path(pat)))
 
 
 def shell_path_matches(path, pattern):
@@ -199,7 +206,8 @@ def shell_path_matches(path, pattern):
 
 def fixed_part(pattern):
     """The longest literal piece of a path pattern (`**/raw/**` -> `/raw/`), for finding it in a command."""
-    pieces = [x for x in re.split(r'[*?\[\]]+', str(config.expand(pattern))) if x]
+    path = pattern if pattern.startswith('re:') else config.expanded_path(pattern)
+    pieces = [x for x in re.split(r'[*?\[\]]+', path) if x]
     return max(pieces, key=len) if pieces else ''
 
 
