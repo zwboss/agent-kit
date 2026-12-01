@@ -9,10 +9,13 @@ import os
 import re
 from pathlib import Path
 
-from . import store
+from . import store, wildcards
 
 DEFAULT_POLICY = store.REPO / 'policy' / 'default.json'
 PACKS = store.REPO / 'policy' / 'packs'
+RULE_ACTIONS = ('block', 'remind', 'trial', 'off')
+SCOPE_LISTS = ('seats', 'except_seats', 'tags', 'except_tags')
+RULE_SCOPE = SCOPE_LISTS + ('permission', 'min_tier')
 
 
 PREVIEW = {}  # init --plan --profile DIR: read DIR's policy.json and config.json without copying them in
@@ -38,13 +41,13 @@ def language():
     return lang
 
 
-def _merge(base, extra):
+def _merge(base, extra, *, top_level=True):
     out = dict(base)
     for k, v in extra.items():
-        if k == 'rules':
+        if top_level and k == 'rules':
             out['rules'] = list(out.get('rules', [])) + list(v)
         elif isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = _merge(out[k], v)
+            out[k] = _merge(out[k], v, top_level=False)
         else:
             out[k] = v
     return out
@@ -53,33 +56,172 @@ def _merge(base, extra):
 _cache = {}
 
 
+def test_tool_regex(pattern):
+    return re.compile(r'(?:^|[\s/])(?:' + (pattern or r'pytest|unittest') + r')\b')
+
+
+def string_list(value):
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def rule_field_problems(fields):
+    """Field names and expected types for rule actions and scopes."""
+    if 'action' in fields and fields['action'] not in RULE_ACTIONS:
+        yield 'action', 'one of ' + ', '.join(RULE_ACTIONS)
+    for key in SCOPE_LISTS:
+        if key in fields and not string_list(fields[key]):
+            yield key, 'list[str]'
+    if 'permission' in fields and not isinstance(fields['permission'], str):
+        yield 'permission', 'str'
+    if 'min_tier' in fields:
+        value = fields['min_tier']
+        if type(value) is not int or value < 0:
+            yield 'min_tier', 'non-negative int'
+
+
+def rule_overrides(value):
+    """A malformed override is skipped as a unit so none of its fields change the rule."""
+    if not isinstance(value, dict):
+        return {}, [('rule_overrides', '', 'mapping of rule IDs to overrides')]
+    valid, bad = {}, []
+    for rule, override in value.items():
+        key = f'rule_overrides.{rule}'
+        if not isinstance(override, dict):
+            bad.append((key, '', 'mapping of override fields'))
+            continue
+        fields = list(rule_field_problems(override))
+        fields.extend((field, 'one of action, ' + ', '.join(RULE_SCOPE))
+                      for field in override if field not in (*RULE_SCOPE, 'action'))
+        if fields:
+            bad.extend((key, field, expected) for field, expected in fields)
+        else:
+            valid[rule] = override
+    return valid, bad
+
+
+def regex_error(value, compile_pattern):
+    if not isinstance(value, str):
+        return 'expected a string'
+    try:
+        compile_pattern(value)
+    except (re.error, OverflowError, RecursionError) as exc:
+        return str(exc)
+    return ''
+
+
+def validated_patterns(pol, defaults):
+    """Validate settings consumed as regexes before hooks use them."""
+    from .i18n import t
+
+    def bad_pattern(key, err):
+        return t('policy.bad-regex', key=key, err=err[:200])
+
+    pol = dict(pol)
+    warnings = []
+    err = regex_error(pol.get('test_tools', defaults['test_tools']), test_tool_regex)
+    if err:
+        warnings.append(bad_pattern('test_tools', err))
+        pol['test_tools'] = defaults['test_tools']
+    patterns = pol.get('patterns', {})
+    if not isinstance(patterns, dict):
+        warnings.append(bad_pattern('patterns', 'expected a mapping'))
+        patterns = defaults['patterns']
+    patterns = pol['patterns'] = dict(patterns)
+    for key, default in defaults['patterns'].items():
+        if key not in patterns:
+            continue
+        value = patterns[key]
+        field = f'patterns.{key}'
+        flags = 0 if key == 'revert' else re.I
+        compile_pattern = lambda p: re.compile(p, flags)
+        if isinstance(default, list) and isinstance(value, list):
+            valid = []
+            for i, pattern in enumerate(value):
+                err = regex_error(pattern, compile_pattern)
+                if err:
+                    warnings.append(bad_pattern(f'{field}[{i}]', err))
+                else:
+                    valid.append(pattern)
+            if len(valid) < len(value):
+                patterns[key] = list(dict.fromkeys(valid + default))
+        else:
+            err = 'expected a list' if isinstance(default, list) else regex_error(value, compile_pattern)
+            if err:
+                warnings.append(bad_pattern(field, err))
+                patterns[key] = default
+    return pol, warnings
+
+
+def validated_overrides(pol, warnings, ids):
+    if 'rule_overrides' not in pol:
+        return pol
+    from .i18n import t
+    if isinstance(pol['rule_overrides'], dict):
+        ids.update(pol['rule_overrides'])
+    valid, bad = rule_overrides(pol['rule_overrides'])
+    warnings.extend(t('policy.bad-override', key=key, field=field or key, expected=expected)
+                    for key, field, expected in bad)
+    return dict(pol, rule_overrides=valid)
+
+
 def policy():
     """Default policy, then each enabled pack, then the user's policy.json; later wins, rule lists add up."""
     user_file = Path(PREVIEW['dir']) / 'policy.json' if PREVIEW.get('dir') else store.path('policy.json')
-    key = (str(user_file), user_file.stat().st_mtime if user_file.exists() else 0)
+    try:
+        mtime = user_file.stat().st_mtime_ns
+    except OSError:
+        mtime = None
+    key = (str(user_file), mtime)
     if _cache.get('key') == key:
         return _cache['value']
-    merged = json.loads(DEFAULT_POLICY.read_text())
-    user = user_policy(user_file)
+    defaults = json.loads(DEFAULT_POLICY.read_text())
+    merged = defaults
+    warnings = []
+    override_ids = set()
+    user = user_policy(user_file, warnings)
     for name in user.get('packs', merged.get('packs', [])):
         settings = PACKS / name / 'settings.json'
         if settings.exists():
-            merged = _merge(merged, json.loads(settings.read_text()))
-    merged = _merge(merged, user)
-    _cache.update(key=key, value=merged)
+            merged = _merge(merged, validated_overrides(json.loads(settings.read_text()), warnings, override_ids))
+    merged, regex_warnings = validated_patterns(_merge(merged, validated_overrides(user, warnings, override_ids)), defaults)
+    _cache.update(key=key, value=merged, warnings=warnings + regex_warnings, override_ids=frozenset(override_ids))
     return merged
 
 
-def user_policy(f):
+def policy_warnings():
+    policy()
+    return _cache['warnings']
+
+
+def policy_override_ids():
+    policy()
+    return _cache['override_ids']
+
+
+def decode_policy(text):
+    value = json.loads(text)
+    if not isinstance(value, dict):
+        raise ValueError('expected a JSON object')
+    return value
+
+
+def user_policy(f, warnings):
     """policy.json; while it does not parse (a write in progress, a typo), the last committed version, so
     strict mode or the governance seat never switch off by accident."""
     try:
-        return json.loads(f.read_text()) if f.exists() else {}
-    except ValueError:
-        pass
+        return decode_policy(f.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        from .i18n import t
+        warnings.append(t('policy.load-fallback', err=str(exc)[:200]))
+    return committed_policy()
+
+
+def committed_policy():
     try:
-        return json.loads(store.git('show', 'HEAD:policy.json').stdout or '{}')
-    except ValueError:
+        return decode_policy(store.git('show', 'HEAD:policy.json').stdout or '{}')
+    except (OSError, ValueError):
         return {}
 
 
@@ -91,7 +233,6 @@ def feature(name):
 
 def extra_match(path, key):
     """Is `path` one of the policy's extra paths (globs; a trailing / means everything below)?"""
-    import fnmatch
     if not path:
         return False
     p = os.path.realpath(expand(path))
@@ -99,8 +240,8 @@ def extra_match(path, key):
         pattern = expanded_path(g)
         if not pattern:
             continue
-        pat = str(Path(pattern)) if any(c in g for c in '*?[') else os.path.realpath(pattern)
-        if (g.endswith('/') and (p + '/').startswith(pat.rstrip('/') + '/')) or fnmatch.fnmatch(p, pat) or p == pat:
+        pat = str(Path(pattern)) if wildcards.has_magic(g) else os.path.realpath(pattern)
+        if (g.endswith('/') and (p + '/').startswith(pat.rstrip('/') + '/')) or wildcards.matches(p, pat) or p == pat:
             return True
     return False
 

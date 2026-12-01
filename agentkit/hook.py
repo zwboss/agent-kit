@@ -15,8 +15,10 @@ What a session is given, and when (windows are expected to stay open for a long 
 Before each user message the core checks that the base picture was given since the last start or
 compaction, and gives it then if not (a hook that failed, a harness without that event).
 
-The core fails open: any internal error lets the agent continue and is written to state/hook-errors.log,
-so a bug in agent-kit never stops someone's work. `agent-kit off` pauses everything except logging.
+A rule that fails to load produces a reminder. A block rule that fails during before_tool denies the tool
+call. Other rule failures and after_tool hits produce reminders. Audit writes are best-effort. The CLI
+entry point logs unhandled exceptions to state/hook-errors.log when possible and returns success.
+Project pauses keep audit logging. Session pauses also keep the built-in boundary rules enforced.
 """
 import contextlib
 import hashlib
@@ -554,6 +556,7 @@ def on_session_start(e, s, ctx):
         membership = (ctx['domain'], ctx['domain_epoch']) if seats.has_domains(ctx['registry']) else None
         delivery.add(jot(journal.recap, ctx['seat'], membership=membership))
     seat_messages(ctx, delivery)
+    deliver_pending(s, delivery)
     return {'inject': delivery.parts}
 
 
@@ -645,7 +648,7 @@ def prompt_flags(s, ctx, said):
         for m in re.finditer(pats['correction'], said, re.I):
             if not builtin.is_question(builtin.sentence_at(said, m.start(), m.end())):
                 flags.append('correction')
-                govern.record_error('correction', ctx['seat'], ctx['project'], said=said, session=ctx['session'])
+                store.audit(govern.record_error, 'correction', ctx['seat'], ctx['project'], said=said, session=ctx['session'])
                 break
     if builtin.standing_instruction(said):
         flags.append('standing')
@@ -682,20 +685,20 @@ def on_before_tool(e, s, ctx):
         n = s['blocks'].get(rule, 0) + 1
         s['blocks'][rule] = n
         if n == 2 and ctx['seat']:  # the same rule twice in one turn: the agent is trying another way round it
-            govern.record_error('repeated-block', ctx['seat'], ctx['project'], context=f'{rule}: {msg[:200]}', key=rule,
-                                session=ctx['session'])
+            store.audit(govern.record_error, 'repeated-block', ctx['seat'], ctx['project'],
+                        context=f'{rule}: {msg[:200]}', key=rule, session=ctx['session'])
     if not blocks and tl.get('name') in adapters.QUESTION_TOOLS[e['harness']]:
         s['asked_user'] = True
     if not blocks and ctx['seat']:
         for st, f, name, desc in memory.recall(e.get('tool'), ctx['seat'], ctx['domain']):
             if session.once(s, f'recall:{st}/{f}'):
                 session.queue(s, t('memory.recall', name=name, desc=desc, path=Path(st) / f))
-                memory.mark_used(Path(st) / f)
+                store.audit(memory.mark_used, Path(st) / f)
     tl = e.get('tool') or {}
     if tl.get('kind') == 'read':
         for p in tl.get('paths', []):
             if memory.store_of(p):
-                memory.mark_used(p)
+                store.audit(memory.mark_used, p)
     return {'block': blocks}
 
 
@@ -806,6 +809,12 @@ def on_after_tool(e, s, ctx):
         shell_effects(tl.get('command', ''), s, ctx, rejected_paths)
         if not rules.read_only(tl.get('command', '')):
             jot(journal.ran, s, ctx, tl.get('command', ''), tl.get('response'))
+    blocks, reminders, trials = rules.run(e, ctx)
+    for rule, msg in blocks + reminders:
+        rules.log_block(e, ctx, rule, 'remind', msg)
+        session.queue(s, f'[{rule}] {msg}')
+    for rule, msg in trials:
+        rules.log_block(e, ctx, rule, 'trial', msg)
     told = s.pop('notes', [])  # warnings: said, without stopping the agent
     if e['harness'] == 'antigravity':  # PostToolUse cannot reach the model: hold for the next step
         for f in feedback + told:
@@ -877,8 +886,8 @@ def after_write(p, s, ctx, me, tl):
     if tl.get('kind') == 'write':
         s['edits'][p] = s['edits'].get(p, 0) + 1
         if s['edits'][p] == 4 and ctx['seat']:
-            govern.record_error('rework', ctx['seat'], ctx['project'], context=t('error.rework', f=p),
-                                key=f'rework:{Path(p).name}', session=ctx['session'])
+            store.audit(govern.record_error, 'rework', ctx['seat'], ctx['project'], context=t('error.rework', f=p),
+                        key=f'rework:{Path(p).name}', session=ctx['session'])
     return out
 
 
@@ -912,7 +921,7 @@ def shell_effects(cmd, s, ctx, rejected_paths):
                 continue  # quoted text, a commit message, another tool's arguments are not a revert
             _, sub_, rest = shell.git_parts(c.argv)
             if re.match(pats['revert'], ' '.join(['git', sub_ or ''] + list(rest))):  # from the subcommand on
-                govern.record_error('revert', ctx['seat'], ctx['project'], context=cmd[:300], session=ctx['session'])
+                store.audit(govern.record_error, 'revert', ctx['seat'], ctx['project'], context=cmd[:300], session=ctx['session'])
                 break
 
 
@@ -929,8 +938,8 @@ def on_turn_stop(e, s, ctx):
     reply = e.get('reply', '')
     if reply and pats.get('retraction') and re.search(pats['retraction'], reply, re.I) and \
             session.once(s, f"retract:{s.get('turn_start')}"):
-        govern.record_error('retraction', ctx['seat'], ctx['project'], said=s.get('prompt', '')[:200], context=reply[:400],
-                            session=ctx['session'])
+        store.audit(govern.record_error, 'retraction', ctx['seat'], ctx['project'], said=s.get('prompt', '')[:200],
+                    context=reply[:400], session=ctx['session'])
     domain = ctx.get('domain')
     catalog = rules.all_rules(domains=(domain,) if domain else ())
     if s.get('pushed') and any(r.id == 'AK-push-ci' and r.source == 'builtin' and r.action != 'off' and r.applies(ctx)
@@ -1069,6 +1078,9 @@ def run_event(harness, ad, e, started):
             s['transcript'] = e['transcript']  # where governance reads what this window said
         adapters.normalize(e)
         ctx = context(e, s, reg=reg)
+        for warning in config.policy_warnings():
+            if session.once(s, 'policy:' + warning):
+                session.queue(s, warning)
         if not ctx['ephemeral']:
             epoch = ctx['domain_epoch']
             turn = s.get('j')
@@ -1110,7 +1122,7 @@ def run_event(harness, ad, e, started):
         if ctx['commit']:
             msgs = list(dict.fromkeys(m for _, m in ctx['commit']))
             store.commit('; '.join(msgs)[:200], who(ctx), [p for p, _ in ctx['commit']])
-    heartbeat(harness, e['event'], (time.time() - started) * 1000)
+    store.audit(heartbeat, harness, e['event'], (time.time() - started) * 1000)
     return rendered
 
 

@@ -171,7 +171,14 @@ at Tier 0 and sends the reply back once per turn at Tier 1 or higher. Override i
 `patterns.dangling_question` in `policy.json`. Complex checks are
 Python scripts in `~/.agent-kit/rules/`; the daily run self-tests every example. Every command check goes
 through one shell parser (pipes, `&&`, `bash -c`, `ssh host '…'`, `env`/`sudo`/`timeout` wrappers, heredocs).
-One broken rule never switches off the others. With `"confirm_new_rules": true` a new or changed rule runs
+Rules that fail to load are skipped with a reminder, and the other rules still run.
+If a `block` rule fails during a `before_tool` check, agent-kit blocks the tool call and reports the rule ID
+and error. Failures at other events or in rules with other actions produce a reminder. Rule hits after a tool
+call are delivered as reminders, with trial hits recorded as usual. Invalid policy regexes trigger a warning
+and fall back to the built-in defaults. Invalid `rule_overrides` entries are skipped individually.
+To pause the project temporarily, open its directory in a terminal outside the agent session, run
+`agent-kit off`, and confirm. Run `agent-kit on` there after the fix. To disable just one rule, set its `action` to `off` in the policy's
+`rule_overrides`. With `"confirm_new_rules": true` a new or changed rule runs
 as a trial until you confirm that version. Optional packs add ready-made rules: `"packs": ["coding"]` (no
 staged secrets, no `curl | sh`, confirm CI after pushing), `"research"` (raw data is read-only,
 claims name their result files), `"ops"` (production commands only from the window holding the ops permission).

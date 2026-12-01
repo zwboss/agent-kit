@@ -8,15 +8,14 @@ its raw text (heredoc bodies included, so a path mentioned only inside a heredoc
 scripts are parsed as well. Anything it cannot read safely is marked `opaque`, and checks treat opaque as
 "may do anything".
 """
-import glob
 import os
 import re
-from pathlib import Path
 import shlex
+from pathlib import Path
+from typing import NamedTuple
 
-OPS = set('();<>|&')
-SEPARATORS = {';', '&&', '||', '|', '&', '|&', '(', ')'}
-HEREDOC = re.compile(r'<<-?\s*([\'"]?)([A-Za-z_][\w.-]*)\1')
+from . import wildcards
+
 WRAPPERS = {'nohup', 'time', 'nice', 'exec', 'builtin', 'stdbuf', 'caffeinate', 'chronic', 'unbuffer'}
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 
@@ -25,27 +24,33 @@ DATA_READERS = {'cat', 'tee'}  # a here-document they are given is text they cop
 
 
 class Cmd:
-    def __init__(self, argv, redirects, sep, raw, opaque=False, bodies=(), original=None):
+    def __init__(self, argv, redirects, sep, raw, opaque=False, bodies=(), original=None, piped_input=False):
         self.argv, self.redirects, self.sep, self.raw, self.opaque = argv, redirects, sep, raw, opaque
         self.original = argv if original is None else original
         self.bodies = list(bodies)  # its here-documents
+        self.piped_input = piped_input
+        self.pipe_source = None
         self.remote = ''  # the host, for a command an ssh line runs there
 
     def code_text_without_bodies(self):
-        text = self.raw
-        for b in self.bodies:
-            text = text.replace(b, ' ')
-        return text
+        return self.raw.removesuffix(' ' + ' '.join(self.bodies)) if self.bodies else self.raw
+
+    def stdin_scripts(self):
+        """Literal scripts supplied on stdin by here-documents or here-strings."""
+        bodies = iter(self.bodies)
+        for op, target in self.redirects:
+            fd, operator = redirection_parts(op)
+            if operator in HEREDOC_OPS:
+                body = next(bodies, '')
+                if fd == 0:
+                    yield body
+            elif operator == '<<<' and fd == 0:
+                yield target
 
     @property
     def code_text(self):
         """The text a command may act on: its words, and its here-documents unless it only copies them."""
-        if self.name not in DATA_READERS:
-            return self.raw
-        text = self.raw
-        for b in self.bodies:
-            text = text.replace(b, ' ')
-        return text
+        return self.code_text_without_bodies() if self.name in DATA_READERS else self.raw
 
     @property
     def name(self):
@@ -55,122 +60,216 @@ class Cmd:
         return f'Cmd({self.argv!r}, {self.redirects!r}, sep={self.sep!r}{", opaque" if self.opaque else ""})'
 
 
-def _heredocs(cmd):
-    """Take heredoc bodies out of the command line: (text without bodies, [bodies in order])."""
-    lines = cmd.split('\n')
-    out, bodies, i = [], [], 0
-    while i < len(lines):
-        line = lines[i]
-        out.append(line)
-        i += 1
-        for m in HEREDOC.finditer(_strip_comments(line)):
-            body = []
-            while i < len(lines) and lines[i].strip() != m.group(2):
-                body.append(lines[i])
-                i += 1
-            i += 1
-            bodies.append('\n'.join(body))
-    return '\n'.join(out), bodies
-
-
-def _strip_comments(text):
-    """Drop `# ...` comments (a # that starts a word, outside quotes)."""
-    out, quote, i = [], '', 0
-    while i < len(text):
-        ch = text[i]
-        if quote:
-            out.append(ch)
-            if ch == '\\' and quote == '"' and i + 1 < len(text):
-                out.append(text[i + 1])
-                i += 1
-            elif ch == quote:
-                quote = ''
-        elif ch in '\'"':
-            quote = ch
-            out.append(ch)
-        elif ch == '\\' and i + 1 < len(text):
-            out.append(ch + text[i + 1])
-            i += 1
-        elif ch == '#' and (i == 0 or text[i - 1] in ' \t\n;|&('):
-            while i < len(text) and text[i] != '\n':
-                i += 1
-            continue
-        else:
-            out.append(ch)
-        i += 1
-    return ''.join(out)
-
-
-def substitutes(text):
-    """Command or process substitution outside single quotes (inside double quotes it still runs)."""
-    quote, i = '', 0
-    while i < len(text):
-        ch = text[i]
-        if quote == "'":
-            if ch == "'":
-                quote = ''
-        elif ch == '\\':
-            i += 2
-            continue
-        elif ch == "'" and not quote:
-            quote = "'"
-        elif ch == '"':
-            quote = '' if quote == '"' else '"'
-        elif ch == '`' or (ch in '$<>' and text[i + 1:i + 2] == '('):
-            return True
-        i += 1
-    return False
-
-
-def substitution_bodies(text):
-    """The command lines inside $(...), <(...), >(...) and backticks, outside single quotes."""
-    return [body for _, _, body in substitution_spans(text)]
-
-
 SUBST = '__agent_kit_substitution__'
+REDIRECTS = {'<', '>', '>>', '>&', '&>', '&>>', '<<', '<<-', '<<<', '>|', '<>', '<&'}
+OPERATOR = re.compile(r'&>>|<<<|<<-|&&|\|\||\|&|>>|>&|&>|<<|>\||<>|<&|[();<>|&\n]')
+HEREDOC_OPS = {'<<', '<<-'}
 
 
-def masked(text):
-    """The line with each substitution replaced by a placeholder: the commands around one are read as they
-    are, and only a command that takes a substitution's output is opaque."""
-    for a, b, _ in reversed(substitution_spans(text)):
-        text = text[:a] + SUBST + text[b:]
-    return text
+class ShellWord(str):
+    """A decoded shell word with a mask for quoted or escaped characters."""
+    def __new__(cls, text, quoted=None, *, process=False):
+        word = super().__new__(cls, text)
+        word.quoted = quoted if quoted is not None else (True,) * len(text)
+        word.process = process
+        return word
+
+    def __getitem__(self, index):
+        value = super().__getitem__(index)
+        return ShellWord(value, self.quoted[index]) if isinstance(index, slice) else value
+
+    def first_glob(self):
+        return next((i for i, ch in enumerate(self) if ch in '*?[' and not self.quoted[i]), None)
 
 
-def substitution_spans(text):
-    """(start, end, body) of each substitution outside single quotes."""
-    out, quote, i = [], '', 0
+class ShellPath(str):
+    """A literal path and its optional shell expansion pattern."""
+    def __new__(cls, text, pattern):
+        path = super().__new__(cls, text)
+        path.pattern = pattern
+        return path
+
+
+class Token(NamedTuple):
+    value: str
+    start: int
+    end: int
+    operator: bool = False
+
+
+def _parenthesized(text, start):
+    depth, end, quote = 1, start + 1, ''
+    while end < len(text):
+        ch = text[end]
+        if ch == '\\' and quote != "'":
+            end += 2
+            continue
+        if quote == ch:
+            quote = ''
+        elif not quote and ch in "'\"":
+            quote = ch
+        elif not quote and ch in '()':
+            depth += 1 if ch == '(' else -1
+            if not depth:
+                return end + 1, text[start + 1:end]
+        end += 1
+    return None
+
+
+def _substitution(text, i, quote):
+    """End and body of a command or process substitution starting at i."""
+    ch = text[i]
+    if ch == '`':
+        end = i + 1
+        while end < len(text) and text[end] != '`':
+            end += 2 if text[end] == '\\' else 1
+        if end < len(text):
+            return end + 1, text[i + 1:end]
+    elif (ch == '$' or (not quote and ch in '<>')) and text[i + 1:i + 2] == '(':
+        return _parenthesized(text, i + 1)
+    return None
+
+
+def _word(text, i, substitutions, *, delimiter=False):
+    value, quoted, start, quote, process = [], [], i, '', False
+
+    def add(part, protected):
+        value.append(part)
+        quoted.extend([protected] * len(part))
+
     while i < len(text):
         ch = text[i]
-        if quote == "'":
-            quote = '' if ch == "'" else quote
-        elif ch == '\\':
+        if ch == quote:
+            quote = ''
+        elif quote == "'":
+            add(ch, True)
+        elif ch in "'\"" and not quote:
+            quote = ch
+        elif ch == '\\' and (not quote or text[i + 1:i + 2] in ('$', '`', '"', '\\', '\n')):
+            i += 1
+            if i == len(text):
+                raise ValueError('incomplete escape')
+            if text[i] != '\n':
+                add(text[i], True)
+        else:
+            sub = _substitution(text, i, quote) if not delimiter else None
+            if sub:
+                end, body = sub
+                if i == start and ch in '<>':
+                    process = True
+                add(SUBST, bool(quote))
+                if text.startswith('$((', i):
+                    _arithmetic_substitutions(body, substitutions)
+                else:
+                    substitutions.append(body)
+                i = end
+                continue
+            if not quote and ch in ' \t\r\n();<>|&':
+                break
+            add(ch, bool(quote))
+        i += 1
+    if quote or i == start:
+        raise ValueError('unclosed quote')
+    decoded = ''.join(value)
+    return Token(ShellWord(decoded, tuple(quoted), process=process and decoded == SUBST), start, i)
+
+
+def _arithmetic_substitutions(text, substitutions):
+    """Arithmetic operators are data, but shell substitutions in the expression still run."""
+    i = 0
+    while i < len(text):
+        sub = _substitution(text, i, '') if text[i] in '$`' else None
+        if not sub:
+            i += 2 if text[i] == '\\' else 1
+            continue
+        end, body = sub
+        if text.startswith('$((', i):
+            _arithmetic_substitutions(body, substitutions)
+        else:
+            substitutions.append(body)
+        i = end
+
+
+def _expression(text, i, substitutions):
+    """A conditional or arithmetic command at the start of a simple command."""
+    if text.startswith('((', i):
+        group = _parenthesized(text, i)
+        if group and group[1].startswith('(') and group[1].endswith(')'):
+            end, body = group
+            _arithmetic_substitutions(body, substitutions)
+            return Token('((', i, end)
+    elif text.startswith('[[', i) and text[i + 2:i + 3] in (' ', '\t', '\n', '\r'):
+        pos = i + 2
+        while pos < len(text):
+            if text[pos] == '#':
+                end = text.find('\n', pos)
+                pos = len(text) if end < 0 else end
+                continue
+            if text[pos] in ' \t\n\r' or (text[pos] in '();<>|&' and text[pos:pos + 2] not in ('<(', '>(')):
+                pos += 1
+                continue
+            part = _word(text, pos, substitutions)
+            if text[pos:part.end] == ']]':
+                return Token('[[', i, part.end)
+            pos = part.end
+        raise ValueError('unclosed conditional')
+    return None
+
+
+def _lex(text):
+    """Keep operators distinct from words, and take heredoc bodies out before reading more shell syntax."""
+    tokens, substitutions, bodies, pending = [], [], {}, []
+    i, command_start, redirect_operand = 0, True, False
+    while i < len(text):
+        if text[i] in ' \t\r':
+            i += 1
+            continue
+        if text.startswith('\\\n', i):
             i += 2
             continue
-        elif ch == "'" and quote != '"':
-            quote = "'"
-        elif ch == '"':
-            quote = '' if quote == '"' else '"'
-        elif ch == '`':
-            j = text.find('`', i + 1)
-            if j > i:
-                out.append((i, j + 1, text[i + 1:j]))
-                i = j + 1
-                continue
-        elif ch in '$<>' and text[i + 1:i + 2] == '(' and text[i + 2:i + 3] != '(':
-            depth, j = 1, i + 2
-            while j < len(text) and depth:
-                depth += {'(': 1, ')': -1}.get(text[j], 0)
-                j += 1
-            out.append((i, j, text[i + 2:j - 1]))
-            i = j
+        if text[i] == '#':
+            end = text.find('\n', i)
+            i = len(text) if end < 0 else end
             continue
-        i += 1
-    return out
+        op = OPERATOR.match(text, i)
+        previous = tokens[-1] if tokens else None
+        delimiter = previous and previous.operator and previous.value in HEREDOC_OPS
+        token = _expression(text, i, substitutions) if command_start and not redirect_operand else None
+        if token is None:
+            if op and (delimiter or text[i:i + 2] not in ('<(', '>(')):
+                token = Token(op[0], i, op.end(), True)
+            else:
+                token = _word(text, i, substitutions, delimiter=delimiter)
+        if token.operator:
+            redirect_operand = token.value in REDIRECTS
+            if not redirect_operand:
+                command_start = True
+        elif redirect_operand:
+            redirect_operand = False
+        elif text[token.start:token.end] not in EXPRESSION_PREFIXES:
+            command_start = False
+        i = token.end
+        tokens.append(token)
+        if delimiter and not token.operator:
+            pending.append((previous, token.value))
+        if token.operator and token.value == '\n' and pending:
+            for redirect, marker in pending:
+                start = i
+                while i < len(text):
+                    end = text.find('\n', i)
+                    end = len(text) if end < 0 else end
+                    line = text[i:end]
+                    if (line.lstrip('\t') if redirect.value == '<<-' else line) == marker:
+                        break
+                    i = min(end + 1, len(text))
+                bodies[redirect.start] = text[start:i].removesuffix('\n')
+                i = min(end + 1, len(text)) if i < len(text) else len(text)
+            pending.clear()
+    return tokens, substitutions, bodies
 
 
 KEYWORDS = {'if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{', '}', 'fi', 'done', 'esac'}
+EXPRESSION_PREFIXES = KEYWORDS | {'for'}
 
 
 def _unwrap(argv):
@@ -226,68 +325,64 @@ def _unwrap(argv):
     return argv
 
 
-REDIRECTS = {'<', '>', '>>', '>&', '&>', '&>>', '<<', '<<<', '>|', '<>', '<&'}
-
-
-def commands(cmd, depth=0):
-    """[Cmd] for a command line; `bash -c '<script>'` and `eval` add the commands they run."""
-    text, bodies = _heredocs(cmd or '')
-    text = _strip_comments(text)
-    opaque = substitutes(text)
-    lex = shlex.shlex(masked(text) if opaque else text, posix=True, punctuation_chars=''.join(OPS) + '\n')
-    lex.whitespace = ' \t\r'
-    lex.whitespace_split = True
-    lex.commenters = ''
+def commands(cmd, depth=0, *, piped_input=False):
+    """[Cmd] for a command line; bash -c scripts and eval add the commands they run."""
+    text = cmd or ''
     try:
-        tokens = list(lex)
+        tokens, substitutions, bodies = _lex(text)
     except ValueError:
-        return [Cmd(text.split(), [], ';', cmd or '', opaque=True)]
+        return [Cmd(text.split(), [], ';', text, opaque=True)]
     out, argv, redirects, extra = [], [], [], []
+    previous_word = None
     i = 0
 
     def flush(sep):
         if argv or redirects:
             raw = ' '.join(argv + [t for _, t in redirects] + extra)
-            out.append(Cmd(_unwrap(list(argv)), list(redirects), sep, raw, SUBST in raw, extra, argv))
+            source = out[-1] if out and out[-1].sep in ('|', '|&') else None
+            c = Cmd(_unwrap(list(argv)), list(redirects), sep, raw, SUBST in raw, extra, argv,
+                    piped_input=bool(source) or (not out and piped_input))
+            c.pipe_source = source
+            out.append(c)
 
     while i < len(tokens):
-        tok = tokens[i]
-        if tok in ('(', ')'):
-            unwrapped = _unwrap(argv)
-            if unwrapped and os.path.basename(unwrapped[0]) == 'find':
-                argv.append(tok)  # quoted or escaped grouping in a find expression
+        token = tokens[i]
+        tok = token.value
+        if not token.operator:
+            argv.append(tok)
+            previous_word = token
+        elif tok in REDIRECTS:
+            fd = ''
+            if (previous_word and tok not in ('&>', '&>>') and previous_word.end == token.start
+                    and argv[-1] == text[previous_word.start:previous_word.end]
+                    and argv[-1].isascii() and argv[-1].isdigit()):
+                fd = argv.pop()
+            target = tokens[i + 1] if i + 1 < len(tokens) else None
+            if target and not target.operator:
                 i += 1
-                continue
-        if tok and set(tok) <= OPS | {'\n'}:
-            op = tok.replace('\n', '')
-            if op in REDIRECTS:
-                fd = argv.pop() if argv and argv[-1].isdigit() else ''
-                target = tokens[i + 1] if i + 1 < len(tokens) else ''
-                redirects.append((fd + op, target))
-                if op == '<<' and bodies:
-                    extra.append(bodies.pop(0))
-                i += 2
-                continue
-            flush(op or ';')
+            redirects.append((fd + tok, target.value if target and not target.operator else ''))
+            if token.start in bodies:
+                extra.append(bodies[token.start])
+            previous_word = None
+        else:
+            flush(';' if tok == '\n' else tok)
             argv, redirects, extra = [], [], []
-            i += 1
-            continue
-        argv.append(tok)
+            previous_word = None
         i += 1
     flush(';')
     if depth < 3:
-        for body in substitution_bodies(text) if opaque else []:
-            out += commands(body, depth + 1)  # what a substitution runs is checked as a command of its own
+        for body in substitutions:
+            out += commands(body, depth + 1)
         for c in list(out):
             if c.name in SHELLS:
                 j = next((k for k, a in enumerate(c.argv) if k and re.fullmatch(r'-\w*c\w*', a)), None)
                 if j is not None and j + 1 < len(c.argv):
-                    out += commands(c.argv[j + 1], depth + 1)
+                    out += commands(c.argv[j + 1], depth + 1, piped_input=has_stdin_source(c))
                 elif len(c.argv) == 1 or c.argv[1:] == ['-s']:
-                    for body in c.bodies:
+                    for body in c.stdin_scripts():
                         out += commands(body, depth + 1)
             elif c.name == 'eval' and len(c.argv) > 1:
-                out += commands(' '.join(c.argv[1:]), depth + 1)
+                out += commands(' '.join(c.argv[1:]), depth + 1, piped_input=has_stdin_source(c))
             elif c.name == 'ssh':
                 remote = ssh_command(c.argv)
                 if remote:
@@ -320,6 +415,7 @@ def ssh_command(argv):
 # ------------------------------------------------------------------ read-only
 
 READ_COMMANDS = set('''ls cat head tail grep egrep fgrep rg wc sort uniq cut tr pwd echo printf date which file stat du df
+[[ ((
 jq tree basename dirname true false test [ cd diff cmp column nl less more tac realpath readlink ps uname whoami id
 hostname type fold paste comm expand unexpand rev seq sleep wait
 shasum sha1sum sha224sum sha256sum sha384sum sha512sum md5 md5sum cksum sum b2sum b3sum xxhsum crc32
@@ -452,12 +548,31 @@ def sed_read_only(argv):
     return all(SED_SCRIPT.match(part) for s in scripts for part in re.split(r';|\n', s) if part.strip())
 
 
+def redirection_parts(op):
+    operator = op.lstrip('0123456789')
+    fd = op[:-len(operator)]
+    return int(fd) if fd else int('>' in operator and operator != '<>'), operator
+
+
+def has_stdin_source(c):
+    return c.piped_input or any(redirection_parts(op)[0] == 0 for op, _ in c.redirects)
+
+
+def redirects_to_file(op, target):
+    return ('>' in op and bool(target) and target not in ('/dev/null', '/dev/stderr', '/dev/stdout')
+            and not getattr(target, 'process', False)
+            and not (op.endswith('>&') and re.fullmatch(r'(?:[0-9]+-?|-)', target)))
+
+
+def redirect_targets(c, cwd=''):
+    return [absolute(target, cwd) for op, target in c.redirects if redirects_to_file(op, target)]
+
+
 def simple_read_only(c, extra=()):
     if c.opaque:
         return False
-    for op, target in c.redirects:
-        if '>' in op and target not in ('/dev/null', '/dev/stderr', '/dev/stdout') and not (op.endswith('&') and target.isdigit()):
-            return False
+    if any(redirects_to_file(op, target) for op, target in c.redirects):
+        return False
     w = c.argv
     if not w:
         return True
@@ -492,6 +607,8 @@ def simple_read_only(c, extra=()):
     if name == 'defaults':  # macOS settings: read, read-type, domains, find; `-currentHost` / `-host h` come first
         args = [a for i, a in enumerate(w[1:], 1) if not a.startswith('-') and w[i - 1] != '-host']
         return bool(args) and args[0] in ('read', 'read-type', 'domains', 'find', 'help')
+    if name == 'sqlite3':
+        return sqlite_read_only(c)
     if name == 'case':
         return False
     if name == 'agent-kit':
@@ -505,6 +622,132 @@ def simple_read_only(c, extra=()):
                            ['memory', 'list'], ['memory', 'lint'], ['todo'], ['todo', 'list'], ['todo', 'lint'], ['norms'],
                            ['norms', 'list'], ['norms', 'check'], ['error'], ['error', 'list']))
     return name in READ_COMMANDS or name in extra
+
+
+def sqlite_args(c):
+    """Connection flags, initial commands (-cmd), and commands after the database operand."""
+    options = {'ascii', 'bail', 'batch', 'box', 'column', 'csv', 'echo', 'header', 'html', 'ifexists',
+               'json', 'line', 'list', 'markdown', 'noheader', 'nofollow', 'noinit', 'quote',
+               'readonly', 'safe', 'table', 'tabs'}
+    args = iter(c.argv[1:])
+    readonly, standard, database, parse_options = False, True, False, True
+    initial, statements = [], []
+    for arg in args:
+        if parse_options and arg == '--':
+            parse_options = False
+        elif parse_options and arg.startswith('-') and arg != '-':
+            flag = arg.removeprefix('-').removeprefix('-')
+            if flag == 'cmd':
+                initial.append(next(args, ''))
+            elif flag in ('newline', 'nullvalue', 'separator'):
+                next(args, None)
+            elif flag not in options:
+                standard = False
+                if flag in ('alg', 'escape', 'hexkey', 'init', 'key', 'maxsize', 'nonce',
+                            'screenwidth', 'textkey', 'vfs'):
+                    next(args, None)
+                elif flag in ('lookaside', 'pagecache'):
+                    next(args, None)
+                    next(args, None)
+            readonly |= flag == 'readonly'
+        elif not database:
+            database = True
+        else:
+            statements.append(arg)
+    return readonly and standard, initial, statements
+
+
+SQLITE_QUERY = re.compile(r'\s*(?:(?:explain(?:\s+query\s+plan)?)\s+)?(?:select|with|values)\b', re.I)
+SQLITE_WRITE = re.compile(r'\b(?:attach|vacuum|insert|update|delete|replace|create|drop|alter)\b', re.I)
+SQLITE_GAP = r'(?:\s|--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)*'
+SQLITE_LITERAL = r'''(?:'(?:''|[^'])*'|"(?:""|[^"])*")'''
+SQLITE_SQL_TEXT = re.compile(r'--[^\n]*|/\*[\s\S]*?\*/|' + SQLITE_LITERAL + r'|\x60[^\x60]*\x60|\[[^\]]*\]')
+SQLITE_FUNCTION = re.compile(r'(?P<function>(?<![\w$])(?:writefile|"writefile"|\x60writefile\x60|\[writefile\])'
+                             + SQLITE_GAP + r'\()|' + SQLITE_SQL_TEXT.pattern, re.I)
+SQLITE_FILE_ARG = re.compile(SQLITE_GAP + '(' + SQLITE_LITERAL + ')' + SQLITE_GAP + r'(?=[,)])')
+
+
+def sqlite_writefile_calls(sql):
+    return (m for m in SQLITE_FUNCTION.finditer(sql) if m['function'])
+
+
+def sqlite_file_targets(commands):
+    for sql in commands:
+        for call in sqlite_writefile_calls(sql):
+            match = SQLITE_FILE_ARG.match(sql, call.end())
+            if match:
+                literal = match[1]
+                yield ShellWord(literal[1:-1].replace(literal[0] * 2, literal[0]))
+
+
+def sqlite_query(sql):
+    if next(sqlite_writefile_calls(sql), None) or re.search(r'\b(?:load_extension|edit)\b', sql, re.I):
+        return False
+    text = SQLITE_SQL_TEXT.sub(' ', sql)
+    parts = [p for p in text.split(';') if p.strip()]
+    return bool(parts) and all(SQLITE_QUERY.match(p) and not SQLITE_WRITE.search(p) for p in parts)
+
+
+def sqlite_read_only(c, parsed=None):
+    """Only explicit queries with a read-only connection and no input stream qualify."""
+    readonly, initial, statements = sqlite_args(c) if parsed is None else parsed
+    return readonly and not has_stdin_source(c) and bool(statements) and all(
+        sqlite_query(sql) for sql in initial + statements)
+
+
+SQLITE_DOT_OUTPUTS = (('backup', 3), ('save', 3), ('clone', 2), ('output', 1), ('once', 2),
+                      ('log', 3), ('trace', 2), ('session', 3))
+
+
+def sqlite_outputs(commands):
+    """Read file destinations in the CLI's dot commands. A .dump uses .output, .once or a shell redirect."""
+    for command in commands:
+        for line in command.splitlines():
+            if not line.lstrip().startswith('.'):
+                continue
+            args = words(line)
+            prefix = args[0][1:]
+            name = next((cmd for cmd, minimum in SQLITE_DOT_OUTPUTS
+                         if len(prefix) >= minimum and cmd.startswith(prefix)), '')
+            if not name:
+                continue
+            args = iter(args[1:])
+            operands = []
+            for arg in args:
+                if arg in ('--error-prefix', '-error-prefix') and name in ('output', 'once'):
+                    next(args, None)
+                elif not arg.startswith('-'):
+                    operands.append(arg)
+            if not operands:
+                continue
+            if name in ('backup', 'save', 'clone'):
+                yield operands[-1]
+            elif name in ('output', 'once', 'log', 'trace'):
+                special = {'stdout', 'stderr', 'off'}
+                if name == 'log':
+                    special.add('on')
+                if name in ('output', 'once'):
+                    special.add('memory')
+                for target in operands if name == 'trace' else operands[:1]:
+                    if target not in special and not target.startswith('|'):
+                        yield target
+            elif name == 'session' and len(operands) > 1 and operands[-2] in ('changeset', 'patchset'):
+                yield operands[-1]
+
+
+def literal_pipe_input(c):
+    """Input from a pipe when the producer plainly emits literal text."""
+    source = c.pipe_source
+    if not source or source.opaque or any(redirection_parts(op)[0] == 1 for op, _ in source.redirects):
+        return ''
+    args = source.argv[1:]
+    if source.name == 'cat' and args in ([], ['-']):
+        return '\n'.join(source.stdin_scripts())
+    if source.name == 'echo' and args and not any(a.startswith('-') or '\\' in a or '$' in a for a in args):
+        return ' '.join(args)
+    if source.name == 'printf' and args and args[0] in ('%s', r'%s\n', '%s\n'):
+        return ('' if args[0] == '%s' else '\n').join(args[1:])
+    return ''
 
 
 def read_only(cmd, extra=()):
@@ -612,36 +855,64 @@ def changes_environment(c, names):
         re.search(r'\benv\b.*(?:\s-i\b|\s--ignore-environment\b|\s-\s)', text) is not None)
 
 
+def path_glob(path):
+    if isinstance(path, ShellPath):
+        return path.pattern
+    if isinstance(path, ShellWord):
+        return encode_glob(path) if path.first_glob() is not None else None
+    return path if wildcards.has_magic(path) else None
+
+
 def glob_paths(path):
     """Existing targets of a shell glob. Literal paths are handled by the caller."""
-    return glob.iglob(path) if glob.has_magic(path) else ()
+    pattern = path_glob(path)
+    return [ShellPath(resolve_path(p), None) for p in wildcards.expand(pattern, literal_bad_ranges=False)] if pattern else ()
+
+
+def unique_paths(paths):
+    return list({(str(p), path_glob(p)): p for p in paths if p}.values())
 
 
 FILE_READERS = {'cat', 'head', 'tail', 'less', 'more', 'ls', 'find', 'rg', 'ag', 'ack', 'grep', 'egrep',
                 'fgrep', 'tree', 'du', 'stat', 'file'}
 DEFAULT_READ_CWD = {'ls', 'find', 'rg', 'ag', 'ack', 'tree', 'du'}
+EMBEDDED_PATH = re.compile(r"""(['"])([~\w.@+ -]*/[^'"\n]+)\1|([~\w./-]*/[\w.@+-]+(?:/[\w.@+-]*)*)""")
 
 
-def mentioned_paths(c, cwd=''):
+def mentioned_paths(c, cwd='', *, args=None):
     """Paths a simple command names (arguments with a slash, dot-name or glob, and redirection targets; not the
     program itself), made absolute against `cwd`. Heredoc text counts too: a script fed to python or a shell may
     write anything it names."""
+    args = c.argv[1:] if args is None else args
+    executable_input = runs_input(c)
+    tokens, code = [], list(c.stdin_scripts()) if executable_input else []
+    for i, word in enumerate(args):
+        if executable_input and i and args[i - 1] in ('-c', '-e', '-cmd'):
+            code.append(word)
+        elif not word.startswith(('/', './', '../', '~/')) and re.search(r"""\s/|["{}`]""", word):
+            code.append(word)
+        else:
+            tokens.append(word)
+    tokens.extend(target for op, target in c.redirects if redirection_parts(op)[1] != '<<<')
+    for text in code:
+        raw = re.sub(r'\w+://\S+', ' ', os.path.expandvars(text))
+        raw = re.sub(r'\S*\$\{?\w\S*', ' ', raw)
+        tokens.extend(ShellWord(m[2] or m[3]) for m in EMBEDDED_PATH.finditer(raw))
     found = []
-    text = c.raw if runs_input(c) else c.code_text_without_bodies()
-    text = re.sub(r'(?:^|(?<=\s))[A-Za-z_]\w*=\S*', ' ', text)  # VAR=value before the program: its environment
-    raw = re.sub(r'\w+://\S+', ' ', text.replace(c.argv[0], ' ', 1) if c.argv else text)  # not the program, not a URL
-    raw = re.sub(r'\$\([^)]*\)|`[^`]*`|[<>]\([^)]*\)', ' ', raw)  # a substitution is checked as a command of its own
-    raw = re.sub(r'\S*\$\{?\w\S*', ' ', os.path.expandvars(raw))  # a word with a variable nothing resolves names no path
-    # shlex keeps a quoted prefix and adjoining glob in one argument, even when the prefix contains spaces.
-    tokens = [a for a in c.argv[1:] if '://' not in a and '$(' not in a and '`' not in a and '<(' not in a
-              and (glob.has_magic(a) or not re.search(r'\s', a))] + \
-        [t for _, t in c.redirects] + \
-        re.findall(r'[~\w./-]*/[\w.@+-]+(?:/[\w.@+-]*)*', raw)
-    for w in tokens:
-        for part in re.split(r'[=:,]', w) if not w.startswith('/') else [w]:
-            if '/' in part or glob.has_magic(part) or re.fullmatch(r'\.?[\w-]+\.(?:md|jsonl?|py|toml|ya?ml|txt|sh)', part):
+    for word in tokens:
+        if '://' in word or SUBST in word:
+            continue
+        parts = [word]
+        if not word.startswith(('/', './', '../', '~/')):
+            starts, positions = 0, []
+            for split in re.finditer('[=:,]', word):
+                positions.append(word[starts:split.start()])
+                starts = split.end()
+            parts = positions + [word[starts:]]
+        for part in parts:
+            if '/' in part or wildcards.has_magic(part) or re.fullmatch(r'\.?[\w-]+\.(?:md|jsonl?|py|toml|ya?ml|txt|sh)', part):
                 found.append(absolute(part, cwd))
-    return [p for p in dict.fromkeys(found) if p]
+    return unique_paths(found)
 
 
 def read_paths(c, cwd):
@@ -651,11 +922,11 @@ def read_paths(c, cwd):
             if not word.startswith('-') and '://' not in word:
                 p = absolute(word, cwd)
                 if p and (word in ('.', '..', '~', 'domains', 'seats')
-                          or '/' in word or glob.has_magic(word) or os.path.exists(p)):
+                          or '/' in word or wildcards.has_magic(word) or os.path.exists(p)):
                     paths.append(p)
     if not paths and c.name in DEFAULT_READ_CWD:
         paths.append(absolute('.', cwd))
-    return list(dict.fromkeys(paths))
+    return unique_paths(paths)
 
 
 def recursive_reader(c):
@@ -723,16 +994,106 @@ def recursive_follows_links(c):
     return any(a == long_flag or re.fullmatch(r'-[a-zA-Z]*' + flag + r'[a-zA-Z]*', a) for a in args)
 
 
-def absolute(p, cwd=''):
-    p = os.path.expandvars(os.path.expanduser(str(p).strip('\'"')))
-    if not p or re.search(r'\$\{?\w', p):
-        return ''  # a variable nothing here resolves: no path to judge
-    if not os.path.isabs(p):
-        p = os.path.join(cwd or os.getcwd(), p)
+VARIABLE = re.compile(r'\$\{([^}]+)\}|\$(\w+)', re.ASCII)
+
+
+def expand_variables(word, env):
+    if not isinstance(word, ShellWord):
+        return VARIABLE.sub(lambda m: env.get(m[1] or m[2], m[0]), word)
+    if '$' not in word:
+        return word
+    parts, quoted, start = [], [], 0
+    for m in VARIABLE.finditer(word):
+        value = env.get(m[1] or m[2])
+        if value is None:
+            continue
+        parts.extend((word[start:m.start()], value))
+        quoted.extend(word.quoted[start:m.start()] + (word.quoted[m.start()],) * len(value))
+        start = m.end()
+    parts.append(word[start:])
+    quoted.extend(word.quoted[start:])
+    return ShellWord(''.join(parts), tuple(quoted), process=word.process)
+
+
+def encode_glob(word):
+    """Encode quoted metacharacters for Python's glob syntax."""
+    parts, i = [], 0
+    while i < len(word):
+        ch = word[i]
+        if word.quoted[i]:
+            parts.append(wildcards.escape(ch))
+        elif ch == '[':
+            end, bracket = glob_bracket(word, i)
+            if bracket is not None:
+                parts.append(bracket)
+                i = end
+            else:
+                parts.append('[[]')
+        else:
+            parts.append(ch)
+        i += 1
+    return ''.join(parts)
+
+
+def glob_bracket(word, start):
+    first = start + 1
+    negate = first < len(word) and word[first] in '!^' and not word.quoted[first]
+    first += negate
+    end = first + (word[first:first + 1] == ']')
+    while end < len(word) and (word[end] != ']' or word.quoted[end]):
+        end += 1
+    if end == len(word):
+        return start, None
+    chars = [(word[i], word.quoted[i]) for i in range(first, end)]
+    if not any(quoted for _, quoted in chars):
+        return end, '[' + ('!' if negate else '') + str(word[first:end]) + ']'
+    front = ']' if any(ch == ']' for ch, _ in chars) else ''
+    tail = '-' if ('-', True) in chars else ''
+    inside = ''.join(ch for ch, quoted in chars if ch != ']' and (ch != '-' or not quoted))
+    if not negate and not front and inside.startswith('!'):
+        rest = inside.lstrip('!')
+        if not rest and not tail:
+            return end, '!'
+        if rest:
+            inside = rest + '!'
+        else:
+            inside, tail = '-!', ''
+    return end, '[' + ('!' if negate else '') + front + inside + tail + ']'
+
+
+def resolve_path(p):
     try:
         return os.path.realpath(p)
     except OSError:
         return os.path.normpath(p)
+
+
+def absolute(p, cwd=''):
+    if isinstance(p, ShellPath):
+        return p
+    if isinstance(p, ShellWord):
+        word = expand_variables(p, os.environ)
+        expanded = os.path.expanduser(word) if word and not word.quoted[0] else word
+        if expanded != word:
+            suffix = len(word) - word.find('/') if '/' in word else 0
+            leading = len(expanded) - suffix
+            word = ShellWord(expanded, (True,) * leading + word.quoted[len(word) - suffix:])
+        p = word
+    else:
+        p = os.path.expandvars(os.path.expanduser(str(p).strip('\'"')))
+    if not p or re.search(r'\$\{?\w', p):
+        return ''  # a variable nothing here resolves: no path to judge
+    base = cwd or os.getcwd()
+    full = resolve_path(p if os.path.isabs(p) else os.path.join(base, p))
+    if not isinstance(p, ShellWord):
+        return full
+    magic = p.first_glob()
+    pattern = None
+    if magic is not None:
+        split = p.rfind('/', 0, magic) + 1
+        directory = wildcards.escape(resolve_path(os.path.join(base, p[:split])))
+        pattern = os.path.join(directory, encode_glob(p[split:]))
+    return ShellPath(full, pattern)
 
 
 def walk(cmd, cwd=''):
@@ -741,11 +1102,12 @@ def walk(cmd, cwd=''):
     last, env = '', {}
 
     def put(text):
-        return re.sub(r'\$\{(\w+)\}|\$(\w+)', lambda m: env.get(m.group(1) or m.group(2), m.group(0)), text)
+        return expand_variables(text, env)
 
     for c in commands(cmd):
         c.argv, c.raw = [put(a) for a in c.argv], put(c.raw)  # OUT=/somewhere; tool --to $OUT/x writes there
         c.redirects = [(op, put(target)) for op, target in c.redirects]
+        c.bodies = [put(body) for body in c.bodies]
         sets = c.raw.split() if not c.argv and re.fullmatch(r'(?:\w+=\S*\s*)+', c.raw.strip()) else \
             [a for a in c.argv[1:] if '=' in a] if c.name == 'export' else []
         for w in sets:
@@ -778,8 +1140,7 @@ def touched(c, cwd=''):
     the targets of commands whose arguments are known, what python code opens for writing, a repository git
     changes, where an inline script runs. The second: every path named by a program whose arguments are not
     known, which may just as well be its input."""
-    redirected = [absolute(t, cwd) for op, t in c.redirects if '>' in op and t not in ('/dev/null', '/dev/stderr', '/dev/stdout')
-                  and not (op.endswith('&') and t.isdigit())]
+    redirected = redirect_targets(c, cwd)
     if python_reads_only(c) or all(re.fullmatch(r'\w+=.*', a) for a in c.argv) or c.name in ('export', 'local', 'declare',
                                                                                             'readonly', 'unset'):
         return redirected, []  # reading code, a variable assignment: nothing written but by redirection
@@ -794,6 +1155,17 @@ def touched(c, cwd=''):
         return [absolute('.', cwd)] + redirected, []  # where it runs: the paths in its text are not told apart
     if c.name in READ_COMMANDS and c.name != 'sort':
         return redirected, []  # cat, echo, grep... write only where redirected; heredoc text is data, a substitution is its own command
+    if c.name == 'sqlite3':
+        parsed = sqlite_args(c)
+        if not c.opaque and sqlite_read_only(c, parsed):
+            return redirected, []
+        sqlite_input = parsed[1] + parsed[2] + list(c.stdin_scripts()) + [literal_pipe_input(c)]
+        sure = [absolute(target, cwd) for target in sqlite_file_targets(sqlite_input)]
+        sure.extend(absolute(ShellWord(target), cwd) for target in sqlite_outputs(sqlite_input))
+        return redirected + sure, mentioned_paths(c, cwd)
+    if c.name == 'security':
+        sure, args = security_targets(c, cwd)
+        return redirected + sure, mentioned_paths(c, cwd, args=args)
     if c.opaque:
         return redirected, mentioned_paths(c, cwd)
     if c.name == 'sort':
@@ -817,6 +1189,52 @@ def touched(c, cwd=''):
     return redirected, mentioned_paths(c, cwd)
 
 
+SECURITY_OPTIONS = {
+    'import': (1, 'ktfPaT', 'Awx', 'k'),
+    'export': (1, 'ktfPo', 'wp', 'o'),
+    'add-generic-password': (1, 'acCDGjlspwXT', 'hAU', ''),
+    'add-internet-password': (5, 'acdDjlprstPwXT', 'hAU', ''),
+    'create-keypair': (11, 'asftdkT', 'hA', 'k'),
+}
+
+
+def security_targets(c, cwd):
+    """Known destinations and remaining path arguments of security's keychain subcommands."""
+    args = iter(c.argv[1:])
+    for subcommand in args:
+        if subcommand == '-p':
+            next(args, None)
+        elif subcommand not in ('-h', '-i', '-l', '-q', '-v', '--'):
+            break
+    else:
+        return [], []
+    # The CLI accepts abbreviated subcommands. Shorter create-key prefixes select create-keychain.
+    name = next((n for n, (minimum, _, _, _) in SECURITY_OPTIONS.items()
+                 if len(subcommand) >= minimum and n.startswith(subcommand)), '')
+    if not name:
+        return [], list(args)
+    _, values, switches, written = SECURITY_OPTIONS[name]
+    sure, named = [], []
+    for arg in args:
+        if arg == '--':
+            named.extend(args)
+            break
+        flags = arg[1:] if arg.startswith('-') else ''
+        option = next((i for i, flag in enumerate(flags) if flag not in switches), len(flags))
+        if option == len(flags) or flags[option] not in values:
+            named.append(arg)
+            continue
+        flag = flags[option]
+        value = flags[option + 1:] or next(args, '')
+        if flag == written and value:
+            sure.append(absolute(value, cwd))
+        elif flag != 'T':  # trusted application on the subcommands that accept -T
+            named.append(value)
+        if name == 'import' and flag == 'a':
+            named.append(next(args, ''))  # the attribute value follows the name
+    return sure, named
+
+
 def not_written(c):
     """A program the policy says writes none of the paths in its arguments (policy "arguments_not_written": names
     of programs or scripts, e.g. a registry tool taking --scope <dir>). Its redirections still count."""
@@ -835,12 +1253,12 @@ def archive_targets(c, cwd):
     if c.name in ('tar', 'bsdtar', 'gtar'):
         flags = ''.join(x.lstrip('-') for i, x in enumerate(a) if not x.startswith('--') and (x.startswith('-') or i == 0))
         dirs = [a[i + 1] for i, x in enumerate(a[:-1]) if x in ('-C', '--directory')] + \
-            [x.split('=', 1)[1] for x in a if x.startswith('--directory=')]
+            [x[len('--directory='):] for x in a if x.startswith('--directory=')]
         if 'x' in flags or '--extract' in a or '--get' in a:
             return [absolute(d, cwd) for d in dirs or ['.']]
         if 'c' in flags or 'r' in flags or 'u' in flags or '--create' in a:
             files = [a[i + 1] for i, x in enumerate(a[:-1]) if x == '--file' or (not x.startswith('--') and
-                     (x.startswith('-') or i == 0) and x.endswith('f'))] + [x.split('=', 1)[1] for x in a if x.startswith('--file=')]
+                     (x.startswith('-') or i == 0) and x.endswith('f'))] + [x[len('--file='):] for x in a if x.startswith('--file=')]
             return [absolute(f, cwd) for f in files if f != '-']
         return []
     if c.name == 'unzip':
@@ -851,7 +1269,7 @@ def archive_targets(c, cwd):
     return None
 
 
-SHELL_BUILTINS = {'cd', 'test', '[', '[[', 'true', 'false', 'echo', 'printf', 'command', 'type', 'exit', 'export',
+SHELL_BUILTINS = {'cd', 'test', '[', '[[', '((', 'true', 'false', 'echo', 'printf', 'command', 'type', 'exit', 'export',
                   'set', 'read', 'source', '.', 'eval', 'exec', 'if', 'then', 'else', 'fi', 'for', 'while', 'do', 'done',
                   'case', 'esac', '!', '{', '}', '(', ')', 'pwd', 'shift', 'unset', 'trap', 'wait', 'times'}
 
@@ -885,8 +1303,9 @@ def python_code(c):
     if '-c' in c.argv:
         return ' '.join(c.argv[c.argv.index('-c') + 1:])
     rest = [a for a in c.argv[1:] if a != '-']
-    if any(op.startswith('<<') for op, _ in c.redirects) and all(a.startswith('-') and a not in ('-m',) for a in rest):
-        return c.raw  # a heredoc fed to the interpreter: its body is in the raw text
+    inputs = list(c.stdin_scripts())
+    if inputs and all(a.startswith('-') and a != '-m' for a in rest):
+        return '\n'.join(inputs)
     return None
 
 
@@ -938,7 +1357,7 @@ def python_targets(c, cwd):
                 re.search(r'(?:\b' + re.escape(var) + r'|Path\(\s*' + re.escape(var) + r'\s*\))' + PATH_WRITE, code):
             found.append(value)
     found = [m for m in found if '/' in m or re.search(r'\.\w{1,6}$', m)]
-    return [absolute(m, cwd) for m in dict.fromkeys(found)] or [absolute('.', cwd)]
+    return [ShellPath(absolute(m, cwd), None) for m in dict.fromkeys(found)] or [absolute('.', cwd)]
 
 
 PY_WITH = re.compile(r'open\(\s*' + LIT + WMODE + r"""[^)]*\)\s+as\s+(\w+)""")
@@ -972,7 +1391,7 @@ def inline_script(c):
     """Another interpreter running code given on its command line (-e, or a heredoc): what it writes is not
     told by the words in it."""
     return (bool(INTERPRETERS.fullmatch(c.name)) and not c.name.startswith('python')
-            and ('-e' in c.argv or any(op.startswith('<<') for op, _ in c.redirects)))
+            and ('-e' in c.argv or any(True for _ in c.stdin_scripts())))
 
 
 PY_WRITES = re.compile(r"open\([^)]*,\s*(?:mode\s*=\s*)?['\"][rbt]*[wax+]|\.write\(|write_(?:text|bytes)|\bunlink\(|os\.remove|"

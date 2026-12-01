@@ -601,7 +601,8 @@ def confirm_needed(path):
 
 def protected_part(pol):
     out = {k: pol.get(k) for k in PROTECTED_KEYS}
-    out['builtin_overrides'] = {k: v for k, v in (pol.get('rule_overrides') or {}).items() if k.startswith('AK-')}
+    overrides = pol.get('rule_overrides')
+    out['builtin_overrides'] = {k: v for k, v in overrides.items() if k.startswith('AK-')} if isinstance(overrides, dict) else {}
     return out
 
 
@@ -613,14 +614,13 @@ def guard_policy_write(path, before=None):
     if p.resolve() != store.path('policy.json').resolve():
         return []
     try:
-        new = json.loads(p.read_text())
-    except ValueError as exc:
+        new = config.decode_policy(p.read_text())
+    except (OSError, ValueError) as exc:
         return [t('policy.bad-json', err=str(exc))]
-    old_text = before if before is not None else store.git('show', 'HEAD:policy.json').stdout
     try:
-        old = json.loads(old_text) if old_text.strip() else {}
+        old = config.decode_policy(before) if before is not None else config.committed_policy()
     except ValueError:
-        old = {}
+        old = config.committed_policy()
     if protected_part(new) == protected_part(old) or granted():
         return policy_problems(new)
     for k in PROTECTED_KEYS:
@@ -628,7 +628,8 @@ def guard_policy_write(path, before=None):
             new[k] = old[k]
         else:
             new.pop(k, None)
-    ov = {k: v for k, v in (new.get('rule_overrides') or {}).items() if not k.startswith('AK-')}
+    overrides = new.get('rule_overrides')
+    ov = {k: v for k, v in overrides.items() if not k.startswith('AK-')} if isinstance(overrides, dict) else {}
     ov.update(protected_part(old)['builtin_overrides'])
     if ov:
         new['rule_overrides'] = ov

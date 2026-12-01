@@ -14,7 +14,7 @@ import os
 import re
 from pathlib import Path
 
-from . import config, store
+from . import config, store, wildcards
 from .i18n import t
 
 BEGIN = '<!-- agent-kit:begin — generated from ~/.agent-kit/norms.md; edit that file, not this block -->'
@@ -64,12 +64,10 @@ def kind(path, project_root=None):
 def fixed(p):
     """Norm files whose text is fixed elsewhere (policy "norms_fixed", globs; a project file under a contract,
     say): nobody here can shorten or clean them, so they are not checked."""
-    import fnmatch
-    import os
     names = {str(Path(p).expanduser()), os.path.realpath(Path(p).expanduser())}  # whichever way the path is written
     globs = [str(Path(pattern)) for g in config.policy().get('norms_fixed') or []
              if (pattern := config.expanded_path(g))]
-    return any(fnmatch.fnmatch(n, g) or fnmatch.fnmatch(n, os.path.realpath(g)) for n in names for g in globs)
+    return any(wildcards.matches(n, g) or wildcards.matches(n, os.path.realpath(g)) for n in names for g in globs)
 
 
 def problems(path, which):

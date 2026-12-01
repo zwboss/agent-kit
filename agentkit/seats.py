@@ -11,8 +11,6 @@ Tiers are the user's choice, never inferred from how many directories were opene
 Ephemeral sessions (workers, snapshots; policy "ephemeral_env" / "ephemeral_paths") get the safety
 rules but no seat, no memory and no stop checks.
 """
-import fnmatch
-import glob
 import json
 import os
 import re
@@ -21,7 +19,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import config, onboarding, store
+from . import config, onboarding, store, wildcards
 
 REGISTRY = 'seats.json'
 REGISTRY_KEYS = {'governance', 'governance_sessions', 'seats', 'pending', 'retired_domains', 'renamed', 'tier0_cleared'}
@@ -318,7 +316,7 @@ def seat_name(session_id):
     pol = config.policy()
     pattern = config.expanded_path(pol.get('seat_session_files'))
     if pattern and session_id:
-        for f in glob.glob(str(Path(pattern))):
+        for f in wildcards.expand(str(Path(pattern))):
             try:
                 if Path(f).read_text().strip() == session_id:
                     return Path(f).stem
@@ -336,7 +334,7 @@ def ephemeral(e):
     if any(os.environ.get(v) for v in pol.get('ephemeral_env') or ['AGENT_KIT_EPHEMERAL']):
         return True
     cwd = str(Path(e.get('cwd') or os.getcwd()).expanduser())
-    return any(fnmatch.fnmatch(cwd, str(Path(pattern))) for g in pol.get('ephemeral_paths') or []
+    return any(wildcards.matches(cwd, str(Path(pattern))) for g in pol.get('ephemeral_paths') or []
                if (pattern := config.expanded_path(g)))
 
 
@@ -1051,4 +1049,4 @@ def on_session_start(seat, session_id, asked=''):
 def matches(seat, patterns):
     """True when the seat's name (or project directory) matches one of the glob patterns."""
     key = seat.partition(':')[2]
-    return any(fnmatch.fnmatch(key, p) or fnmatch.fnmatch(Path(key).name, p) for p in patterns or [])
+    return any(wildcards.matches(key, p) or wildcards.matches(Path(key).name, p) for p in patterns or [])

@@ -276,16 +276,25 @@ def rule_problems(p, fm):
     """A declarative rule needs a trigger, registry fields, and examples."""
     out = []
     when = fm.get('when') or {}
+    from .rules import declarative_event, extra_regexes
+    out.extend(f'{p.name}: {key}: expected {expected}' for key, expected in config.rule_field_problems(fm)
+               if key != 'action')
     if not isinstance(when, dict) or not (when.get('pattern') or when.get('match') or when.get('conditions')
                                          or when.get('paths') or fm.get('check')):
         out.append(t('memory.rule-no-when', f=p.name))
     if isinstance(when, dict) and when.get('paths') and (
             not isinstance(when['paths'], list) or not all(isinstance(p, str) for p in when['paths'])):
         out.append(f'{p.name}: when.paths must be a list of path patterns')
-    for k in ('pattern', 'match', 'unless'):
-        if isinstance(when, dict) and when.get(k):
+    if isinstance(when, dict):
+        try:
+            declarative_event(when.get('event', 'shell'))
+        except ValueError as exc:
+            out.append(f'{p.name}: {exc}')
+        patterns = [(str(when[k]), re.I | re.S) for k in ('pattern', 'match', 'unless') if when.get(k)]
+        patterns.extend(extra_regexes(when.get('paths'), when.get('conditions')))
+        for pattern, flags in patterns:
             try:
-                re.compile(str(when[k]))
+                re.compile(pattern, flags)
             except re.error as exc:
                 out.append(t('memory.rule-regex', f=p.name, err=str(exc)))
     action = fm.get('action', 'remind')
@@ -558,14 +567,17 @@ def rule_specs(directory, domain=''):
 
 
 def spec_of(fm, body, p):
-    when = fm.get('when') or {}
+    when = fm.get('when', {})
     if not isinstance(when, dict):
         raise ValueError(f'when must be a map, not {type(when).__name__}')
+    for key in ('pattern', 'match', 'unless'):
+        if key in when and not isinstance(when[key], str):
+            raise ValueError(f'when.{key}: expected str')
     spec = {'id': fm.get('name') or Path(p).stem, 'on': when.get('event', 'shell'), 'match': when.get('pattern') or when.get('match', ''),
-            'unless': when.get('unless', ''), 'paths': when.get('paths') or [], 'conditions': when.get('conditions') or [],
-            'action': fm.get('action', 'remind'), 'message': body.strip(), 'fields': fm.get('fields') or {},
-            'examples': fm.get('examples') or {}, 'norm': fm.get('norm', ''), 'file': str(p)}
-    for k in ('seats', 'except_seats', 'tags', 'except_tags', 'permission', 'min_tier'):
+            'unless': when.get('unless', ''), 'paths': when.get('paths', []), 'conditions': when.get('conditions', []),
+            'action': fm.get('action', 'remind'), 'message': body.strip(), 'fields': fm.get('fields', {}),
+            'examples': fm.get('examples', {}), 'norm': fm.get('norm', ''), 'file': str(p)}
+    for k in config.RULE_SCOPE:
         if k in fm:
             spec[k] = fm[k]
     return spec

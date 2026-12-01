@@ -165,7 +165,15 @@ M = {
     'error.rework': ('同一文件本轮第 4 次修改：{f}', '4th edit of the same file this turn: {f}'),
     'grant.not-found': ('最近 30 分钟本窗口里没有用户说过这句话，或者这句话没有说到要改什么。',
                         'The user did not say this in this window in the last 30 minutes, or it does not say what is to change.'),
-    'policy.bad-json': ('policy.json 不是合法的 JSON：{err}', 'policy.json is not valid JSON: {err}'),
+    'policy.bad-json': ('policy.json 读取失败（{err}）。', 'Could not read policy.json ({err}).'),
+    'policy.load-fallback': ('policy.json 读取失败（{err}）。回退到上次提交的对象，若无有效版本则使用内置默认值。',
+                             'Could not read policy.json ({err}). Falling back to the last committed object or built-in defaults.'),
+    'policy.bad-regex': ('策略项 {key} 无效（{err}），已回退到内置正则。',
+                         'Invalid policy setting {key} ({err}). The built-in patterns are in use as a fallback.'),
+    'policy.bad-override': ('策略项 {key} 无效。字段 {field} 应为 {expected}，已跳过该项。',
+                            'Invalid policy override {key}. Expected {field} to be {expected}. The entry was skipped.'),
+    'doctor.unknown-override': ('规则覆盖中的 ID {id} 不在已知规则中。最接近的 ID 为 {suggestion}。',
+                                'Unknown rule ID {id} in rule_overrides. Closest known ID is {suggestion}.'),
     'policy.protected': ('policy.json 里约束总控窗口自己的部分（strict、governance_seat、permissions、inherit_dir_sessions、内置规则的开关）没有用户授权，已恢复原值。要改：用户同意后先运行 agent-kit grant "<用户原话>"。',
                          'The parts of policy.json that constrain the governance seat itself (strict, governance_seat, permissions, inherit_dir_sessions, built-in rule switches) changed without the user\'s grant and were put back. To change them: after the user agrees, run agent-kit grant "<the user\'s words>".'),
     # daily / digest
@@ -353,8 +361,16 @@ M = {
                         '{path} is outside this window\'s registered scope ({scope}). It belongs to another window: hand it over with `agent-kit propose --kind crossseat "<what>"`; if it really is this window\'s work, ask governance to widen the scope.'),
     'rule.broken': ('规则 {name} 加载失败（{err}），这一条暂时不起作用，其余规则照常。请交总控窗口修好。',
                     'Rule {name} failed to load ({err}); it is off until fixed, every other rule still works. Hand it to governance.'),
-    'rule.crashed': ('规则 {id} 运行出错（{err}），这次放行。请交总控窗口修好。',
-                     'Rule {id} crashed ({err}); this call was let through. Hand it to governance.'),
+    'rule.crashed': ('规则 {id} 执行失败（{err}）。这条规则只发提醒，请交总控窗口修复。',
+                     'Rule {id} failed during evaluation ({err}). This rule only issued a reminder. Ask governance to fix it.'),
+    'rule.crashed-block': ('工具调用已拦截。规则 {id} 本身发生故障（{err}）。请交总控窗口修复，'
+                           '或由用户在代理会话外的终端进入项目目录，运行 `agent-kit off` 并确认。'
+                           '修复后在同一终端运行 `agent-kit on` 恢复。'
+                           '也可在策略的 `rule_overrides` 中将 `{id}` 的 `action` 设为 `off`。',
+                           'Tool call blocked because rule {id} itself failed ({err}). Ask governance to fix it. '
+                           'In a terminal outside the agent session, open the project directory, run `agent-kit off`, '
+                           'and confirm. Run `agent-kit on` there after the fix. To disable only this rule, set `action` to `off` '
+                           'for `{id}` in the policy’s `rule_overrides`.'),
     'stop.soft': ('上一轮结束时的提醒（还没有总控窗口，所以只提醒不拦）：[{rule}] {msg}',
                   'A reminder from the end of the last turn (no governance window yet, so it reminds instead of sending you back): [{rule}] {msg}'),
     'memory.starting-point': ('记忆是过去的快照，只是起点：用到文件、命令或接口前，对照现在的代码核实一下。',

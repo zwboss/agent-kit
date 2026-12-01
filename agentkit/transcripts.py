@@ -12,7 +12,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from . import seats, store
+from . import seats, store, wildcards
 
 
 def scoped_session(s, domain, reg):
@@ -55,7 +55,9 @@ def path_of(s):
         return s['transcript']
     if s.get('harness') == 'codex':
         home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
-        found = sorted((home / 'sessions').glob(f"*/*/*/rollout-*{s['sid']}.jsonl"))
+        root = wildcards.escape(str(home / 'sessions'))
+        sid = wildcards.escape(s['sid'])
+        found = sorted(wildcards.expand(f"{root}/*/*/*/rollout-*{sid}.jsonl"))
         return str(found[-1]) if found else ''
     return ''
 

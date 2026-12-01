@@ -104,6 +104,10 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 
 内置规则 `AK-promise-todo` 检查回复中的承诺是否记进待办。`AK-dangling-question` 检查回复最后一段是否把决定留给用户，且本轮没有调用提问工具。每轮最多触发一次，Tier 0 发提醒，Tier 1 起打回回复。可以在 `policy.json` 中用 `patterns.dangling_question` 覆盖匹配模式。
 
+规则加载失败时，agent-kit 跳过该规则并发提醒，其余规则照常运行。`before_tool` 阶段的 `block` 规则执行失败时，agent-kit 拦截这次工具调用，并报出规则 ID 和错误。其他事件或其他力度的规则执行失败时只发提醒。工具调用后的规则命中作为提醒投递，试运行命中照常记录。策略正则无效时逐项提醒并回退到内置默认值，格式无效的 `rule_overrides` 条目逐项跳过。
+
+需要临时暂停时，用户可在代理会话外的终端进入项目目录，运行 `agent-kit off` 并确认，修复后在同一终端运行 `agent-kit on` 恢复。若只停用故障规则，可在策略的 `rule_overrides` 中把该规则的 `action` 设为 `off`。
+
 规则可用 `norm: 不要强推` 关联规范，`agent-kit norms list` 会列出执行力度。每日任务自测规则示例。打开 `"confirm_new_rules": true` 后，新规则和修改过的规则先试运行，等你确认当前版本才生效。复杂的全局检查可以写在 `~/.agent-kit/rules/` 下。可选的场景包包括 `coding`、`research` 和 `ops`。
 
 `coding` 包的 `AK-push-ci` 在推送成功后记录更新的分支和完整 SHA，轮尾限时查询目标仓库的 GitHub Actions。从推送开始的那一秒起匹配分支和 SHA，并排除推送前已见过的同秒运行。至少有一次匹配且所有已出现的匹配运行都成功才算确认。运行还没出现时提示稍等后用 `gh run list --commit <sha>` 查询，运行中提示用 `gh run watch <id> --exit-status` 等待，失败时要求如实报告。查询不可用时，工具输出须能把结论关联到同一个 SHA。没配置 CI 的仓库免查。钩子会列出更新的标签供手动确认，批量推送也可能需要手动确认。推送到 fork 时可自动查 fork 自己的 GitHub Actions，上游 PR 检查及目标仓库 GitHub Actions 之外的 CI 需要手动确认。

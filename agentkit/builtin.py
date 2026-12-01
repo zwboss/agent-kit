@@ -4,13 +4,12 @@ they go in the user's policy.json or rule scripts.
 Each rule states its three registry fields and its examples; the daily self-test runs the examples. Every
 command check goes through agentkit.shell, one parser for all of them.
 """
-import fnmatch
 import os
 import re
 import subprocess
 from pathlib import Path
 
-from . import config, shell, store
+from . import config, shell, store, wildcards
 from .adapters import QUESTION_TOOLS, tool
 from .i18n import t
 from .rules import Rule, read_only
@@ -111,7 +110,7 @@ def test_exit(e, ctx):
     cmd = cmd_of(e)
     if not cmd or 'pipefail' in cmd:
         return None
-    tools = re.compile(r'(?:^|[\s/])(?:' + (config.policy().get('test_tools') or r'pytest|unittest') + r')\b')
+    tools = config.test_tool_regex(config.policy().get('test_tools'))
     for producer, consumer in shell.pipelines(cmd):
         if producer.name in NOT_RUNNING or consumer.name not in FILTERS:
             continue
@@ -231,11 +230,6 @@ def under(path, guarded, *, ancestors=False):
     return hits
 
 
-def redirect_targets(c, here):
-    return [shell.absolute(t, here) for op, t in c.redirects if '>' in op and t not in ('/dev/null', '/dev/stderr', '/dev/stdout')
-            and not (op.endswith('&') and t.isdigit())]
-
-
 def shell_touches(cmd, guarded, cwd, skip=None, also=None):
     """Guarded paths named by a simple command that is not read-only. `skip(c)` exempts a command's words (an
     agent-kit command writes through its own checks), never its redirections or substitutions. `also(path)`
@@ -245,7 +239,7 @@ def shell_touches(cmd, guarded, cwd, skip=None, also=None):
         if shell.simple_read_only(c, extra_reads()):
             continue
         if skip and skip(c) and not c.opaque:
-            sure, named = redirect_targets(c, here), []
+            sure, named = shell.redirect_targets(c, here), []
         else:
             sure, named = shell.touched(c, here)
         for p in [*sure, *named]:
@@ -450,9 +444,10 @@ def scoped_reads(e, ctx):
                    if s != actor[0] and seats.authorize(*actor, 'todo_read', s, reg=reg)}
     allowed_todos = {str(seats_root / p.parent.name / p.name) for p in child_todos}
     if not privileged:
+        patterns = [pattern for p in paths if (pattern := shell.path_glob(p))]
         for file in [*map(shell.absolute, protected), str(domains_root), str(seats_root)]:
             if any(parent and Path(file).is_relative_to(parent) for parent in searches) or any(
-                    fnmatch.fnmatchcase(file, p) for p in paths if any(ch in p for ch in '*?[')):
+                    wildcards.matches(file, pattern, case_sensitive=True) for pattern in patterns):
                 return t('rule.governance-files', path=file)
     history = [str(store.state(name)) + '/' for name in ('journal', 'sessions')]
     history += [str(store.state(name)) for name in ('daily.json', 'activity.jsonl')]
@@ -518,16 +513,16 @@ def scope_targets(c, here):
     agent-kit and agy-ask write only their own state, ssh only through a redirection here; codex-task writes
     where a work run is pointed (a read-only run, a review or a Gemini run writes nothing)."""
     if c.name in ('agent-kit', 'agy-ask', 'ssh') or c.name in (config.policy().get('remote_commands') or []):
-        return redirect_targets(c, here), []  # ssh and the like run their words over there; here only a redirection writes
+        return shell.redirect_targets(c, here), []  # ssh and the like run their words over there; here only a redirection writes
     if c.name in BUILDERS:  # a build writes its build directory: -B / -C, else where it runs
         a = c.argv[1:]
         dirs = [a[i + 1] for i, x in enumerate(a[:-1]) if x in BUILDERS[c.name]]
-        return [shell.absolute(d, here) for d in dirs or ['.']] + redirect_targets(c, here), []
+        return [shell.absolute(d, here) for d in dirs or ['.']] + shell.redirect_targets(c, here), []
     if c.name == 'codex-task':
         a = c.argv[1:]
         if a[:1] == ['start'] and not ({'--readonly', 'review', 'gemini'} & set(a)) and '--cwd' in a[:-1]:
-            return [shell.absolute(a[a.index('--cwd') + 1], here)] + redirect_targets(c, here), []
-        return redirect_targets(c, here), []
+            return [shell.absolute(a[a.index('--cwd') + 1], here)] + shell.redirect_targets(c, here), []
+        return shell.redirect_targets(c, here), []
     return shell.touched(c, here)
 
 
@@ -573,8 +568,9 @@ def seat_scope(e, ctx):
             if c.remote or shell.simple_read_only(c, extra_reads()):
                 continue  # a path on another machine is not in this machine's scope
             sure, named = scope_targets(c, here)
-            outside += [p for p in sure if p and not writable(p)]
-            outside += [p for p in named if p and not writable(p) and not scoped(p, inputs)]
+            outside += [p for path in sure for p in (path, *shell.glob_paths(path)) if p and not writable(p)]
+            outside += [p for path in named for p in (path, *shell.glob_paths(path))
+                        if p and not writable(p) and not scoped(p, inputs)]
     else:
         return None
     if outside:
@@ -595,7 +591,7 @@ def strict_readonly(e, ctx):
         sub = tuple(agent_kit_sub(c))
         if shell.simple_read_only(c, extra_reads()):
             continue
-        if (sub[:1] in WORK_CMDS or sub[:2] in WORK_CMDS) and not c.opaque and not redirect_targets(c, ''):
+        if (sub[:1] in WORK_CMDS or sub[:2] in WORK_CMDS) and not c.opaque and not shell.redirect_targets(c, ''):
             continue
         return t('rule.strict-readonly')
     return None

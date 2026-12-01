@@ -123,6 +123,18 @@ def append_line(p, line):
         f.write(line.rstrip('\n') + '\n')
 
 
+def audit(write, *args, **kwargs):
+    """Keep a failed audit write from changing the hook result."""
+    try:
+        write(*args, **kwargs)
+    except OSError as exc:
+        try:
+            name = getattr(write, '__name__', type(write).__name__)
+            append_line(state('hook-errors.log'), f'{now()} audit {name}: {exc}')
+        except OSError:
+            pass
+
+
 def now():
     return time.strftime('%Y-%m-%dT%H:%M:%S')
 
@@ -181,7 +193,7 @@ def commit(message, who='agent-kit', paths=()):
     with locked('git-index'):
         added = git('add', '-A', '--', *names)
         if added.returncode != 0:
-            append_line(state('hook-errors.log'), f'{now()} git add failed: {added.stderr.strip()[:300]}')
+            audit(append_line, state('hook-errors.log'), f'{now()} git add failed: {added.stderr.strip()[:300]}')
             return
         if git('diff', '--cached', '--quiet', '--', *names).returncode == 0:
             return

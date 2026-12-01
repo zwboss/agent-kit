@@ -1,5 +1,6 @@
 """`agent-kit doctor`: is everything installed and alive (with how long each hook event takes), how each rule
 takes effect on each harness, and how much of each size budget is used."""
+import difflib
 import os
 import platform
 import sys
@@ -65,7 +66,17 @@ def lines(cwd=None, registry=None, issues=None, *, actor=None):
     out += ['!! ' + issue for issue in issues] if issues else ['OK ' + t('doctor.registry')]
     out.append('')
     out.append(t('doctor.rules'))
+    out.extend('!! ' + warning for warning in config.policy_warnings())
     catalog = rules.all_rules(domains=visible_domains, executable=False)
+    overrides = config.policy_override_ids()
+    if overrides:
+        known = {r.id for r in catalog} | set(rules.script_ids())
+        hidden_domains = set(rules.active_domains(registry)) - set(visible_domains)
+        for rule_id in sorted(overrides - known):
+            if rule_id.partition(':')[0] in hidden_domains:
+                continue
+            closest = difflib.get_close_matches(rule_id, sorted(known), n=1, cutoff=0)
+            out.append('.. ' + t('doctor.unknown-override', id=rule_id, suggestion=closest[0] if closest else '—'))
     for r in catalog:
         cover = ', '.join(f'{n}={rules.coverage(r, n)}' for n in hs) or rules.coverage(r, 'claude')
         out.append(f'  {r.id:24} {r.action:7} {r.source:16} {cover}')

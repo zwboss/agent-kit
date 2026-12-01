@@ -5,6 +5,7 @@ registry fields (can a mistake be undone, what evidence says it happens, how it 
 that must block or must pass. The examples are run by the daily self-test, so a rule that silently stops
 working is found the next morning.
 """
+import ast
 import contextlib
 import copy
 import hashlib
@@ -16,12 +17,16 @@ import signal
 import threading
 from pathlib import Path
 
-from . import config, redact, shell, store
+from . import config, redact, shell, store, wildcards
 
-ACTIONS = ('block', 'remind', 'trial', 'off')
+ACTIONS = config.RULE_ACTIONS
+RULE_ERRORS = (Exception, SystemExit, GeneratorExit)
 FIELDS = ('reversible', 'evidence', 'detect')
 DECLARATIVE_ON = {'shell': ['before_tool'], 'write': ['before_tool'], 'reply': ['turn_stop'], 'prompt': ['user_turn'],
                   'all': ['before_tool', 'user_turn', 'turn_stop']}
+EVENT_ALIASES = {'bash': 'shell', 'file': 'write', 'stop': 'reply', 'user_prompt': 'prompt'}
+SCRIPT_EVENTS = {'session_start', 'before_tool', 'after_tool', 'user_turn', 'turn_stop', 'pre_invocation',
+                 'step', 'tool_failure', 'subagent_start', 'subagent_stop'}
 
 
 class Rule:
@@ -103,16 +108,66 @@ def field_value(e, field):
     return None
 
 
+def extra_regexes(paths, conditions):
+    """Regex forms in path filters and conditions, with their runtime flags."""
+    if isinstance(paths, list):
+        for path in paths:
+            if isinstance(path, str) and path.startswith('re:'):
+                yield path[3:], 0
+    if isinstance(conditions, list):
+        for condition in conditions:
+            if isinstance(condition, dict) and condition.get('operator', 'regex_match') == 'regex_match':
+                yield str(condition.get('pattern', '')), re.I | re.S
+
+
+def validate_rule_fields(spec, scope):
+    if not isinstance(spec.get('id'), str) or not spec['id'].strip():
+        raise ValueError('id: expected a non-empty str')
+    if not isinstance(scope, dict):
+        raise ValueError('scope: expected a mapping')
+    problems = [('scope.' + key, expected) for key, expected in config.rule_field_problems(scope)]
+    problems.extend(config.rule_field_problems({k: spec[k] for k in ('action',) if k in spec}))
+    for key in ('message', 'title', 'norm'):
+        if key in spec and not isinstance(spec[key], str):
+            problems.append((key, 'str'))
+    if 'fields' in spec and not isinstance(spec['fields'], dict):
+        problems.append(('fields', 'mapping'))
+    if problems:
+        raise ValueError(', '.join(f'{key}: expected {expected}' for key, expected in problems))
+
+
+def declarative_event(on):
+    if isinstance(on, str):
+        event = EVENT_ALIASES.get(on, on)
+        if event in DECLARATIVE_ON:
+            return event
+    raise ValueError('on: expected one of ' + ', '.join((*DECLARATIVE_ON, *EVENT_ALIASES)))
+
+
 def declarative(spec):
     """A policy rule: {"id", "on": shell|write|reply|prompt|all, "match", "unless", "paths", "conditions",
     "action", "message", ...}. "conditions" is a list of {field, operator, pattern} that must all hold."""
-    on = spec.get('on', 'shell')
-    match = re.compile(spec['match'], re.I | re.S) if spec.get('match') else None
-    unless = re.compile(spec['unless'], re.I | re.S) if spec.get('unless') else None
-    paths = spec.get('paths') or []
-    if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+    scope = {k: spec[k] for k in config.RULE_SCOPE if k in spec}
+    validate_rule_fields(spec, scope)
+    on = declarative_event(spec.get('on', 'shell'))
+    expressions = []
+    for key in ('match', 'unless'):
+        pattern = spec.get(key, '')
+        if not isinstance(pattern, str):
+            raise ValueError(f'when.{key}: expected str')
+        expressions.append(re.compile(pattern, re.I | re.S) if pattern else None)
+    match, unless = expressions
+    paths = spec.get('paths', [])
+    if not config.string_list(paths):
         raise ValueError('when.paths must be a list of path patterns')
-    conditions = spec.get('conditions') or []
+    conditions = spec.get('conditions', [])
+    if not isinstance(conditions, list) or not all(isinstance(c, dict) for c in conditions):
+        raise ValueError('when.conditions must be a list of conditions')
+    if any(not isinstance(c.get('field', ''), str) or not isinstance(c.get('operator', 'regex_match'), str)
+           for c in conditions):
+        raise ValueError('when.conditions field and operator must be str')
+    for pattern, flags in extra_regexes(paths, conditions):
+        re.compile(pattern, flags)
 
     def text_for(e):
         t = e.get('tool') or {}
@@ -160,13 +215,18 @@ def declarative(spec):
             return None
         return spec.get('message') or spec['id']
 
+    provided = spec.get('examples', {})
+    if not isinstance(provided, dict):
+        raise ValueError('examples: expected a mapping')
     examples = []
     for expect in ('block', 'pass'):
-        for ex in (spec.get('examples') or {}).get(expect, []):
+        entries = provided.get(expect, [])
+        if not isinstance(entries, list) or any(not isinstance(ex, (dict, str)) for ex in entries):
+            raise ValueError(f'examples.{expect}: expected a list of commands, paths, messages or event mappings')
+        for ex in entries:
             examples.append((example_event(on, ex), expect))
-    scope = {k: spec[k] for k in ('seats', 'except_seats', 'tags', 'except_tags', 'permission', 'min_tier') if k in spec}
     action = spec.get('action', 'remind')
-    return Rule(spec['id'], DECLARATIVE_ON.get(on, ['before_tool']), check, action,
+    return Rule(spec['id'], DECLARATIVE_ON[on], check, action,
                 spec.get('message', ''), scope, spec.get('fields'), examples, 'policy', spec.get('title', ''),
                 spec.get('norm', ''))
 
@@ -188,12 +248,11 @@ def example_event(on, ex):
 
 
 def path_matches(p, pattern):
-    import fnmatch
     p = str(config.expand(p))
     if pattern.startswith('re:'):
         return re.search(pattern[3:], p) is not None
     pat = config.expanded_path(pattern)
-    return bool(pat) and fnmatch.fnmatch(p, str(Path(pat)))
+    return bool(pat) and wildcards.matches(p, str(Path(pat)))
 
 
 def shell_path_matches(path, pattern):
@@ -201,7 +260,11 @@ def shell_path_matches(path, pattern):
         return True
     if any(path_matches(shell.absolute(p), pattern) for p in shell.glob_paths(path)):
         return True
-    return not pattern.startswith('re:') and any(c in path for c in '*?[') and path_matches(pattern, path)
+    glob = shell.path_glob(path)
+    if not glob or pattern.startswith('re:'):
+        return False
+    pat = config.expanded_path(pattern)
+    return bool(pat) and wildcards.matches(str(Path(pat)), glob)
 
 
 def fixed_part(pattern):
@@ -224,52 +287,103 @@ def shell_writes_to(cmd, patterns, cwd=''):
     return False
 
 
+def script_files():
+    directory = config.user_rules_dir()
+    return sorted(directory.glob('*.py')) if directory.exists() else []
+
+
+def script_ids():
+    """IDs declared in literal RULES lists and tuples, without running the scripts."""
+    for f in script_files():
+        try:
+            tree = ast.parse(store.managed_path(f, f.parent).read_bytes())
+        except (OSError, ValueError, SyntaxError):
+            continue
+        for stmt in tree.body:
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target] if isinstance(stmt, ast.AnnAssign) else []
+            if not any(isinstance(target, ast.Name) and target.id == 'RULES' for target in targets):
+                continue
+            if not isinstance(stmt.value, (ast.List, ast.Tuple)):
+                continue
+            for item in stmt.value.elts:
+                if isinstance(item, ast.Dict):
+                    values = (v for k, v in zip(item.keys, item.values) if isinstance(k, ast.Constant) and k.value == 'id')
+                elif isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id == 'dict':
+                    values = (kw.value for kw in item.keywords if kw.arg == 'id')
+                else:
+                    continue
+                yield from (v.value for v in values if isinstance(v, ast.Constant) and isinstance(v.value, str))
+
+
+def script_rule(spec, source):
+    if not isinstance(spec, dict):
+        raise ValueError('rule: expected a mapping')
+    scope = spec.get('scope', {})
+    validate_rule_fields(spec, scope)
+    on = spec.get('on', ['before_tool'])
+    if not isinstance(on, (list, tuple, set, frozenset)) or not all(isinstance(e, str) and e in SCRIPT_EVENTS for e in on):
+        raise ValueError('on: expected a collection of supported event names')
+    if not callable(spec.get('check')):
+        raise ValueError('check: expected a callable')
+    examples = spec.get('examples', [])
+    if not isinstance(examples, (list, tuple)) or any(not isinstance(ex, (list, tuple)) or len(ex) != 2 or
+            not isinstance(ex[0], dict) or ex[1] not in ('block', 'pass') for ex in examples):
+        raise ValueError('examples: expected a sequence of (event mapping, block or pass) pairs')
+    return Rule(spec['id'], on, spec['check'], spec.get('action', 'block'), spec.get('message', ''), scope,
+                spec.get('fields'), examples, source, spec.get('title', ''), spec.get('norm', ''))
+
+
 def scripts():
     """Rules written as Python by the user: ~/.agent-kit/rules/*.py, each with RULES = [dict(...)] whose
     'check' is a function (event, ctx) -> message or None."""
     out = []
     d = config.user_rules_dir()
-    for f in sorted(d.glob('*.py')) if d.exists() else []:
+    for f in script_files():
         try:
             store.managed_path(f, d)
             spec = importlib.util.spec_from_file_location(f'agentkit_user_{f.stem}', f)
             mod = importlib.util.module_from_spec(spec)
             with time_limit(3), contextlib.redirect_stdout(io.StringIO()):
                 exec(compile(f.read_bytes(), str(f), 'exec'), mod.__dict__)
-        except Exception as exc:  # a broken user script must not take every hook down
+                entries = list(getattr(mod, 'RULES', []))
+        except RULE_ERRORS as exc:  # a broken user script must not take every hook down
             out.append(broken_rule(f'script:{f.name}', f'script:{f.name}', exc))
             continue
-        for r in getattr(mod, 'RULES', []):
+        for r in entries:
             try:
-                out.append(Rule(r['id'], r.get('on', ['before_tool']), r['check'], r.get('action', 'block'), r.get('message', ''),
-                                r.get('scope'), r.get('fields'), r.get('examples'), f'script:{f.name}', r.get('title', ''),
-                                r.get('norm', '')))
-            except Exception as exc:
-                rid = r.get('id', '?') if isinstance(r, dict) else '?'
-                out.append(Rule(f'script:{f.name}:{rid}', ['before_tool'], _broken(f'{f.name} ({rid})', exc), 'remind',
-                                source=f'script:{f.name}'))
+                out.append(script_rule(r, f'script:{f.name}'))
+            except RULE_ERRORS as exc:
+                rid = dict.get(r, 'id') if isinstance(r, dict) else None
+                rid = rid if isinstance(rid, str) else '?'
+                out.append(broken_rule(f'script:{f.name}:{rid}', f'script:{f.name}', exc))
     return out
 
 
-def _broken(name, exc):
+def error_detail(exc):
+    name = type(exc).__name__
+    try:
+        return f'{name}: {exc}'[:200]
+    except RULE_ERRORS:
+        return name
+
+
+def _broken(name, detail):
     from .i18n import t
 
     def check(e, ctx):
-        return t('rule.broken', name=name, err=str(exc)[:200])
+        return t('rule.broken', name=name, err=detail)
     return check
 
 
 def broken_rule(rid, source, exc):
     """A rule that could not be built becomes one reminder; every other rule keeps working."""
-    return Rule(rid, ['before_tool', 'user_turn'], _broken(rid, exc), 'remind', source=source)
-
-
-EVENT_ALIASES = {'bash': 'shell', 'file': 'write', 'stop': 'reply', 'user_prompt': 'prompt'}
+    detail = error_detail(exc)
+    r = Rule(rid, ['before_tool', 'user_turn'], _broken(rid, detail), 'remind', source=source)
+    r.broken = detail
+    return r
 
 
 def from_entry(spec, source):
-    spec = dict(spec)
-    spec['on'] = EVENT_ALIASES.get(spec.get('on', 'shell'), spec.get('on', 'shell'))
     r = declarative(spec)
     r.source = source
     r.file = spec.get('file', '')
@@ -316,15 +430,16 @@ def memory_rules(specs, source):
     health = store.read_json(store.state('rule-health.json'), {})
     for spec in specs:
         domain = spec.get('domain', '')
-        disabled = domain and (overrides.get(spec['id']) or {}).get('action') == 'off'
+        rid = spec.get('id')
+        rid = rid if isinstance(rid, str) else Path(spec.get('file', '')).stem or '?'
+        disabled = domain and (overrides.get(rid) or {}).get('action') == 'off'
         try:
             if spec.get('broken'):
                 raise ValueError(spec['broken'])
             r = from_entry(spec, source)
         except Exception as exc:
-            r = broken_rule(spec.get('id', '?'), source, exc)
+            r = broken_rule(rid, source, exc)
             r.domain = domain
-            r.broken = str(exc)
             if disabled:
                 r.action = 'off'
             out.append(r)
@@ -372,9 +487,10 @@ def all_rules(*, domains=(), executable=True):
     overrides = pol.get('rule_overrides') or {}
     for r in rules:
         o = overrides.get(r.id) or {}
-        if o.get('action') in ACTIONS and not getattr(r, 'unconfirmed', False):
+        if (o.get('action') in ACTIONS and not getattr(r, 'unconfirmed', False)
+                and (not hasattr(r, 'broken') or o['action'] == 'off')):
             r.action = o['action']
-        for k in ('seats', 'except_seats', 'tags', 'except_tags', 'permission', 'min_tier'):
+        for k in config.RULE_SCOPE:
             if k in o:
                 r.scope[k] = o[k]
     from . import memory
@@ -420,16 +536,21 @@ def run(e, ctx, rules=None):
     """Apply the rules for this event. Returns (blocks, reminders, trials) as lists of (rule, message)."""
     blocks, reminders, trials = [], [], []
     domain = ctx.get('domain')
+    event = e.get('event')
     for r in rules if rules is not None else all_rules(domains=(domain,) if domain and not ctx.get('ephemeral') else ()):
         try:
-            if e.get('event') not in r.on or r.action == 'off' or not r.applies(ctx):
+            if event not in r.on or r.action == 'off' or not r.applies(ctx):
                 continue
             msg = call(r, e, ctx)
-        except Exception as exc:  # fail open, and say so
+            if not msg:
+                continue
+        except RULE_ERRORS as exc:
             from .i18n import t
-            msg = None
-            reminders.append((r.id, t('rule.crashed', id=r.id, err=str(exc)[:200])))
-        if not msg:
+            err = error_detail(exc)
+            if event == 'before_tool' and r.action == 'block':
+                blocks.append((r.id, t('rule.crashed-block', id=r.id, err=err)))
+            else:
+                reminders.append((r.id, t('rule.crashed', id=r.id, err=err)))
             continue
         msg = msg if isinstance(msg, str) else (r.message or r.id)
         if r.action == 'block':
@@ -471,11 +592,11 @@ def example_failures(rule, examples):
                'project': e.get('project', ''), 'state': e.get('state', {}), 'self_test': True,
                'domain': rule.domain}
         try:
-            got = call(rule, e, ctx)
-        except Exception as exc:
-            failures.append((rule.id, expect, f'crashed: {exc}'))
+            got = bool(call(rule, e, ctx))
+        except RULE_ERRORS as exc:
+            failures.append((rule.id, expect, f'crashed: {error_detail(exc)}'))
             continue
-        if bool(got) != (expect == 'block'):
+        if got != (expect == 'block'):
             failures.append((rule.id, expect, json.dumps(ev, ensure_ascii=False)[:200]))
     return failures
 
@@ -500,17 +621,17 @@ def record_domain_health(catalog, failures, allowed):
 def log_block(e, ctx, rule, action, msg):
     t = e.get('tool') or {}
     detail = t.get('command') or ' '.join(t.get('paths', [])) or (e.get('reply') or e.get('prompt') or '')[:200]
-    store.append_line(store.path('governance', 'blocks.jsonl'), json.dumps({
+    store.audit(store.append_line, store.path('governance', 'blocks.jsonl'), json.dumps({
         't': store.now(), 'rule': rule, 'action': action, 'seat': ctx.get('seat', ''), 'harness': e.get('harness', ''),
         'event': e.get('event'), 'detail': redact.clean(detail, 300)}, ensure_ascii=False))  # kept in git
 
 
 def coverage(rule, harness):
     """How a rule takes effect on a harness: block, next-step (Antigravity after a write), remind, text."""
+    if rule.on == {'after_tool'} and rule.action in ('block', 'remind'):
+        return 'next-step' if harness == 'antigravity' else 'remind'
     if rule.action != 'block':
         return rule.action
-    if harness == 'antigravity' and rule.on == {'after_tool'}:
-        return 'next-step'
     if harness == 'antigravity' and 'turn_stop' in rule.on:
         return 'block (reply read from transcript)'
     return 'block'

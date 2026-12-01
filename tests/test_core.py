@@ -2,6 +2,7 @@
 the contract tests)."""
 import json
 import os
+import shlex
 import subprocess
 import time
 import unittest
@@ -303,17 +304,217 @@ class Core(Home):
     def test_one_broken_rule_leaves_the_others_working(self):
         self.start()
         self.rule_file('bad-regex', 'broken', when={'event': 'shell', 'pattern': '(unclosed'}, action='block')
+        self.rule_file('bad-path', 'broken', when={'event': 'shell', 'paths': ['re:[t-k]']}, action='block')
+        self.rule_file('bad-condition', 'broken', when={'event': 'shell', 'conditions': [
+            {'field': 'command', 'pattern': '[t-k]'}]}, action='block')
         self.rule_file('bad-when', 'broken too', when='not a map', action='block')
+        self.policy(rule_overrides={'bad-regex': {'action': 'block'}})
         rules_dir = self.home() / 'rules'
         rules_dir.mkdir()
         (rules_dir / 'noisy.py').write_text("print('noise')\nRULES = [{'id': 'X-noisy', 'check': lambda e, c: print('more noise')}, {'oops': 1}]\n")
         _, err, code = self.bash('git push --force')
         self.assertEqual(code, 2)
         self.assertIn('AK-force-push', err)
+        self.assertNotIn('failed to load', err)
+        self.assertEqual(self.bash('ls')[2], 0)
         out, _, _ = self.bash('ls', post=True)
-        self.assertIn('failed to load', out)
+        for rule in ('bad-regex', 'bad-path', 'bad-condition', 'bad-when'):
+            self.assertIn(f'Rule {rule} failed to load', out)
         out, _, code = self.run_hook('codex', dict(self.claude('PreToolUse', 'cx'), tool_name='Bash', tool_input={'command': 'ls'}))
         self.assertEqual((out, code), ('', 0))  # a script's print never reaches the harness
+
+    def test_malformed_rule_fields_only_generate_load_reminders(self):
+        self.start()
+        self.rule_file('bad-tier', 'malformed rule', when={'event': 'shell', 'pattern': '.*'},
+                       action='block', min_tier='two')
+        self.rule_file('bad-event', 'malformed rule', when={'event': ['shell'], 'pattern': '.*'}, action='block')
+        self.rule_file('bad-pattern', 'malformed rule', when={'event': 'shell', 'pattern': False}, action='block')
+        self.rule_file('bad-trigger', 'malformed rule', when=[], action='block')
+        script_dir = self.home() / 'rules'
+        script_dir.mkdir()
+        (script_dir / 'checks.py').write_text(
+            "def check(e, ctx):\n    return 'would block'\n"
+            "RULES = [\n"
+            "    dict(id='bad-scope', scope={'min_tier': 'two'}, check=check),\n"
+            "    dict(id='bad-action', action=True, check=check),\n"
+            "    dict(id='bad-on', on='before_tool', check=check),\n"
+            "    dict(id='good-check', check=lambda e, c: 'valid rule' if e['tool']['command'] == 'ls' else None),\n"
+            "]\n")
+        self.assertEqual(self.bash('pwd')[2], 0)
+        _, err, code = self.bash('ls')
+        self.assertEqual(code, 2)
+        self.assertIn('[good-check] valid rule', err)
+        self.assertNotIn('itself failed', err)
+        out, _, _ = self.bash('pwd', post=True)
+        for rule, field in (('bad-tier', 'min_tier'), ('bad-event', 'on'), ('bad-pattern', 'when.pattern'),
+                            ('bad-trigger', 'when'), ('checks.py:bad-scope', 'min_tier'),
+                            ('checks.py:bad-action', 'action'), ('checks.py:bad-on', 'on')):
+            with self.subTest(rule=rule):
+                notice = f'{rule} failed to load'
+                self.assertIn(notice, out)
+                self.assertIn(field, out.split(notice, 1)[1].split(')', 1)[0])
+                self.assertEqual(out.count(notice), 1)
+
+    def test_runtime_rule_failure_blocks_only_before_tool_with_block_action(self):
+        from agentkit import rules
+        self.start()
+        rules_dir = self.home() / 'rules'
+        rules_dir.mkdir()
+        (rules_dir / 'checks.py').write_text(
+            "def check(e, ctx):\n    raise ValueError('example failure')\n"
+            "RULES = [\n"
+            "    dict(id='before-block', on=['before_tool'], check=check, action='block'),\n"
+            "    dict(id='before-remind', on=['before_tool'], check=check, action='remind'),\n"
+            "    dict(id='after-block', on=['after_tool'], check=check, action='block'),\n"
+            "    dict(id='stop-block', on=['turn_stop'], check=check, action='block'),\n"
+            "]\n")
+        _, err, code = self.bash('ls')
+        self.assertEqual(code, 2)
+        for detail in ('before-block', 'itself failed', 'ValueError: example failure', 'agent-kit off',
+                       'agent-kit on', 'terminal outside the agent session', 'rule_overrides'):
+            self.assertIn(detail, err)
+        self.assertNotIn('before-remind', err)
+        out, err, code = self.bash('ls', post=True)
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn('Rule before-remind failed during evaluation', out)
+        self.assertIn('Rule after-block failed during evaluation', out)
+        blocks, reminders, trials = rules.run({'event': 'after_tool'}, {})
+        self.assertEqual((blocks, trials), ([], []))
+        self.assertEqual([rule for rule, _ in reminders], ['after-block'])
+        self.assertIn('ValueError: example failure', reminders[0][1])
+        self.assertEqual(self.stop('Done.')[2], 0)
+        out, _, code = self.prompt('Continue with the next item.')
+        self.assertEqual(code, 0)
+        self.assertIn('Rule stop-block failed during evaluation', out)
+        self.policy(rule_overrides={'before-block': {'action': 'off'}})
+        self.assertEqual(self.bash('ls')[2], 0)
+
+    def test_hook_cli_delivers_after_tool_rule_hits_and_failures_as_reminders(self):
+        self.start()
+        script_dir = self.home() / 'rules'
+        script_dir.mkdir()
+        (script_dir / 'exiting.py').write_text("raise SystemExit('stopped while loading')\n")
+        (script_dir / 'hooks.py').write_text(
+            "def stopped(e, ctx):\n    raise SystemExit('stopped while checking')\n"
+            "RULES = [\n"
+            "    dict(id='before-exit', on=['before_tool'], check=stopped, action='block'),\n"
+            "    dict(id='after-exit', on=['after_tool'], check=stopped, action='block'),\n"
+            "    dict(id='after-hit', on=['after_tool'], check=lambda e, c: 'Report available', action='block'),\n"
+            "]\n")
+        for event in ('PreToolUse', 'PostToolUse'):
+            payload = self.claude(event, tool_name='Bash', tool_input={'command': 'ls'})
+            code, out, err = self.cli('hook', '--harness', 'claude', input_text=json.dumps(payload))
+            if event == 'PreToolUse':
+                self.assertEqual(code, 2, out + err)
+                self.assertIn('[before-exit]', err)
+                self.assertIn('SystemExit: stopped while checking', err)
+            else:
+                self.assertEqual((code, err), (0, ''))
+                text = json.loads(out)['hookSpecificOutput']['additionalContext']
+                self.assertIn('[after-hit] Report available', text)
+                self.assertIn('[after-exit] Rule after-exit failed', text)
+                self.assertIn('SystemExit: stopped while checking', text)
+                self.assertIn('SystemExit: stopped while loading', text)
+
+    def test_policy_validation_warns_and_retains_working_rules(self):
+        from agentkit import config
+        defaults = json.loads(config.DEFAULT_POLICY.read_text())
+        bad_patterns = {key: ['custom phrase', '[t-k]'] if isinstance(value, list) else '[t-k]'
+                        for key, value in defaults['patterns'].items()}
+        bad_overrides = {
+            'AK-force-push': {'action': 'off', 'tags': [None]},
+            'bad-scalar': True,
+            'bad-tier': {'min_tier': 'one'},
+            'bad-action': {'action': 'unknown'},
+            'AK-push-ci': {'action': 'off', 'permission': []},
+            'AK-private-key': {'action': 'remind'},
+            'rules': {'action': 'off'},
+        }
+        self.policy(packs=['coding'], test_tools='[t-k]', patterns=bad_patterns, rule_overrides=bad_overrides)
+        out, _, code = self.start()
+        self.assertEqual(code, 0)
+        self.assertIn('Invalid policy setting test_tools', out)
+        for key, default in defaults['patterns'].items():
+            field = f'patterns.{key}' + ('[1]' if isinstance(default, list) else '')
+            self.assertIn(f'Invalid policy setting {field}', out)
+            actual = config.policy()['patterns'][key]
+            self.assertEqual(actual, ['custom phrase'] + default if isinstance(default, list) else default)
+        for name in ('AK-force-push', 'bad-scalar', 'bad-tier', 'bad-action', 'AK-push-ci'):
+            self.assertIn(f'Invalid policy override rule_overrides.{name}', out)
+        self.assertEqual(config.policy()['rule_overrides'], {
+            'AK-push-ci': {'action': 'block'}, 'AK-private-key': {'action': 'remind'}, 'rules': {'action': 'off'},
+        })
+        self.assertEqual(self.bash('cat ~/.ssh/id_ed25519')[2], 0)
+        self.assertEqual(self.bash('git push --force')[2], 2)
+        _, err, code = self.bash('pytest -q | tail -1')
+        self.assertEqual(code, 2)
+        self.assertIn('AK-test-exit', err)
+        self.assertNotIn('itself failed', err)
+        self.assertNotIn('Invalid policy setting test_tools', self.prompt('Continue.')[0])
+        self.policy(patterns='bad mapping', rule_overrides=['bad mapping'])
+        out, _, code = self.prompt('Continue after the update.')
+        self.assertEqual(code, 0)
+        self.assertIn('Invalid policy override rule_overrides.', out)
+        self.assertIn('Invalid policy setting patterns', out)
+        self.assertEqual(config.policy()['patterns'], defaults['patterns'])
+
+    def test_doctor_reports_unknown_override_ids_and_invalid_fields(self):
+        self.start()
+        script_dir = self.home() / 'rules'
+        script_dir.mkdir()
+        (script_dir / 'local.py').write_text("raise SystemExit('must not execute')\n"
+                                            "RULES = [dict(id='local-check', check=lambda e, c: None)]\n")
+        self.policy(rule_overrides={'AK-force-pus': {'action': 'off'}, 'local-check': {'action': 'off'},
+                                    'bad-format': {'min_tier': 'two', 'tags': 'x'}})
+        code, out, err = self.cli('doctor')
+        self.assertEqual(code, 0, err + out)
+        self.assertIn('Unknown rule ID AK-force-pus in rule_overrides. Closest known ID is AK-force-push.', out)
+        self.assertIn('Unknown rule ID bad-format in rule_overrides', out)
+        self.assertIn('Expected min_tier to be non-negative int', out)
+        self.assertIn('Expected tags to be list[str]', out)
+        self.assertNotIn('Unknown rule ID local-check', out)
+        self.assertNotIn('must not execute', out + err)
+
+    def test_audit_write_failure_keeps_security_decisions_and_post_tool_state(self):
+        from agentkit import memory, session, store
+        self.start()
+        self.govern_here()
+        audit_file = store.path('governance', 'blocks.jsonl')
+        audit_file.mkdir(parents=True, exist_ok=True)
+        heartbeat = store.state('heartbeat.json')
+        heartbeat.unlink()
+        heartbeat.mkdir()
+        for _ in range(2):
+            _, err, code = self.bash('git push --force')
+            self.assertEqual(code, 2, err)
+            self.assertIn('AK-force-push', err)
+        script_dir = self.home() / 'rules'
+        script_dir.mkdir()
+        (script_dir / 'checks.py').write_text(
+            "RULES = [dict(id='after-note', on=['after_tool'], check=lambda e, c: 'post-tool reminder')]\n")
+        note = memory.seat_dir(self.me()) / 'sample.md'
+        note.write_text(NOTE.format(name='sample', desc='Sample fact', type='fact', extra='source: user', body='A fact.'))
+        out, err, code = self.write(note)
+        self.assertEqual(code, 0, err)
+        self.assertIn('post-tool reminder', out)
+        self.assertEqual(session.load('s1')['edits'][str(note.resolve())], 1)
+        self.assertEqual(store.git('ls-files', '--error-unmatch', store.rel(note)).returncode, 0)
+        self.assertIn('audit append_line', store.state('hook-errors.log').read_text())
+
+    def test_invalid_globs_keep_governance_guard_running(self):
+        from agentkit import govern
+        self.start()
+        (self.project / 'sample.txt').touch()
+        inbox = shlex.quote(str(self.home().joinpath(*govern.INBOX)))
+        for command, want in ((r"grep -o 'x\|[t-k]' sample.txt", 0),
+                              (r"grep -o 'x\|[t-k]' sample.txt" + f'; touch {inbox}', 2)):
+            _, err, code = self.bash(command)
+            self.assertEqual(code, want, err)
+            if want:
+                self.assertIn('AK-governance-files', err)
+                self.assertNotIn('itself failed', err)
+        out, _, _ = self.prompt('Continue.')
+        self.assertNotIn('bad character range', out)
 
     def test_parallel_hooks_of_one_session_keep_every_change(self):
         self.start()
@@ -2462,6 +2663,29 @@ class Core(Home):
         config._cache.clear()
         self.assertTrue(config.policy().get('strict'))  # the last version that parsed stays in force
 
+    def test_non_object_policy_falls_back_and_reports_to_hook_and_doctor(self):
+        from agentkit import config, store
+        self.start()
+        self.govern_here()
+        policy = store.path('policy.json')
+        store.write_json(policy, {'strict': True})
+        store.commit('policy', 'test', [policy])
+        for value in ([], None, 'wrong shape'):
+            with self.subTest(value=value):
+                store.write_json(policy, value)
+                config._cache.clear()
+                _, err, code = self.write(policy)
+                self.assertEqual(code, 2, err)
+                self.assertIn('expected a JSON object', err)
+                self.assertTrue(config.policy()['strict'])
+        out, _, code = self.start('new-session')
+        self.assertEqual(code, 0)
+        self.assertIn('Falling back to the last committed object', out)
+        code, out, err = self.cli('doctor')
+        self.assertEqual(code, 0, err + out)
+        self.assertIn('expected a JSON object', out)
+        self.assertEqual(json.loads(store.git('show', 'HEAD:policy.json').stdout), {'strict': True})
+
     def test_notices_beyond_the_budget_wait_for_the_next_time(self):
         self.start()
         from agentkit import govern
@@ -2495,6 +2719,187 @@ class Core(Home):
         self.assertNotIn('PROJECT-MARKER', out)  # Claude loads CLAUDE.md itself
 
     # ------------------------------------------------------------------ parsers
+
+    def test_path_wildcards_treat_bad_ranges_safely(self):
+        from agentkit import config, norms, rules, seats, shell
+        folder = self.project.resolve() / '[t-k]'
+        folder.mkdir()
+        item = folder / 'report-1.md'
+        item.write_text('a-session')
+        bad = str(folder / 'report-[0-9].md')
+        good = str(folder.parent / '*' / 'report-[0-9].md')
+        self.policy(norms_fixed=[bad], durable_paths_extra=[bad], ephemeral_paths=[str(folder)],
+                    seat_session_files=bad)
+        self.assertTrue(config.extra_match(item, 'durable_paths_extra'))
+        self.assertTrue(norms.fixed(item))
+        self.assertTrue(rules.path_matches(str(item), bad))
+        self.assertFalse(rules.path_matches(str(item).replace('[t-k]', 't'), bad))
+        self.assertTrue(seats.matches('name:[t-k]-1', ['[t-k]-[0-9]']))
+        self.assertTrue(seats.ephemeral({'cwd': str(folder)}))
+        self.assertEqual(seats.seat_name('a-session'), item.stem)
+        self.assertEqual(list(shell.glob_paths(bad)), [])
+        self.assertEqual(list(shell.glob_paths(good)), [str(item)])
+        with mock.patch.dict(os.environ):
+            os.environ.pop('AGENT_KIT_TEST_UNSET_PATH', None)
+            unresolved = str(folder.parent / '${AGENT_KIT_TEST_UNSET_PATH}' / 'report-1.md')
+            self.assertFalse(rules.shell_path_matches(good, unresolved))
+
+    def test_shell_globs_expand_only_unquoted_metacharacters(self):
+        from agentkit import rules, shell
+        root = self.project.resolve()
+        for dir_name in ('[data]', 'd'):
+            folder = root / dir_name
+            folder.mkdir()
+            for name in ('a.csv', '-.csv', 'z.csv', 'b.csv', 'x*.csv', 'xy.csv'):
+                (folder / name).touch()
+        for arg, paths in (
+                ("'[data]/*.csv'", []),
+                (r'\[data\]/\*.csv', []),
+                ('"[data]/"*".csv"', ['a.csv', '-.csv', 'z.csv', 'b.csv', 'x*.csv', 'xy.csv']),
+                ("'[data]/x*'.c?v", ['x*.csv']),
+                ("""'[data]/'[a"-"z].csv""", ['a.csv', '-.csv', 'z.csv']),
+                ('"[data]/?"*.csv', [])):
+            with self.subTest(arg=arg):
+                cmd, here = shell.walk('cat ' + arg, str(root))[0]
+                named, = shell.read_paths(cmd, here)
+                self.assertEqual(set(shell.glob_paths(named)), {str(root / '[data]' / path) for path in paths})
+                future = str(root / '[data]' / 'future.csv')
+                self.assertEqual(rules.shell_path_matches(named, future), arg == '"[data]/"*".csv"')
+        self.start()
+        prefix = str(self.home() / 'governance' / 'blocks')
+        self.assertEqual(self.bash('cat ' + shlex.quote(prefix + '*'))[2], 0)
+        _, err, code = self.bash('cat ' + shlex.quote(prefix + '*') + ' ' + shlex.quote(prefix) + '*')
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-governance-files', err)
+
+    def test_shell_comparisons_and_process_substitution_keep_real_redirections(self):
+        from agentkit import shell
+        cwd = str(self.project.resolve())
+        target = self.project / 'output.txt'
+        cmd_path = shlex.quote(str(target))
+
+        def writes(command):
+            return [p for c, here in shell.walk(command, cwd) for p in shell.redirect_targets(c, here)]
+
+        for command in ("[[ 'x' > '/outside/file' && 'y' < 'z' ]]", '(( x > y && y < z ))',
+                        'if [[ x > y ]]; then true; fi', 'for ((i=0; i < 1; i++)); do true; done',
+                        'printf x > >(cat)'):
+            self.assertEqual(writes(command), [], command)
+        for command in (f'[[ x > y ]] > {cmd_path}', f'(( x < y )) > {cmd_path}',
+                        f'echo [[ > {cmd_path}', f'printf x > >(cat > {cmd_path})',
+                        f'[[ "$(printf x > {cmd_path})" > y ]]'):
+            self.assertEqual(writes(command), [str(target.resolve())], command)
+
+    def test_scope_uses_shell_words_and_real_redirections(self):
+        from agentkit import seats
+        self.start()
+        self.govern_here()
+        work, shared = self.other('Work Data'), self.other('Shared Data')
+        seats.admit(f'dir:{work.resolve()}', 'work', [], scope_=[str(work)])
+        self.policy(scope_temp=['~/scratch/'])
+        self.start('work-session', work)
+        db, keychain = shared / 'records.db', shared / 'keys.keychain'
+        sql = f'sqlite3 -readonly "{db}" "select 1 > 0"'
+        import_key = f'security import "{work}/certificate.pem" -T "{shared}/sign"'
+        py = "python3 - <<'END'\nprint(a > b)\nEND"
+        for command in (sql, f'{sql} > "{work}/report.txt"', f'{import_key} -k "{work}/keys.keychain"', py,
+                        "grep 'a > b' sample.txt", "grep '>' /outside/sample.txt",
+                        'echo "x > y"', 'echo ">" /outside/sample.txt', r'echo \> /outside/sample.txt',
+                        f'echo "<<END"\n./tool --output "{work}/report.txt"'):
+            with self.subTest(command=command):
+                _, err, code = self.bash(command, 'work-session', work)
+                self.assertEqual(code, 0, err)
+        for command, target in (
+                (f'{import_key} -k "{keychain}"', keychain),
+                (f'sqlite3 "{db}" "create table items (id integer)"', db),
+                (f'{sql} > "{shared}/report.txt"', shared / 'report.txt'),
+                (f'echo ">" > "{shared}/report.txt"', shared / 'report.txt'),
+                (f'echo "<<END"\nprintf x > "{shared}/report.txt"', shared / 'report.txt'),
+                (f'./tool --output "{shared}/report.txt"', shared / 'report.txt'),
+                (f"python3 - <<'END'\nprint(a > b)\nopen('{shared}/report.txt', 'w')\nEND", shared / 'report.txt'),
+                (f"sh <<-'END'\n\tprintf x > '{shared}/report.txt'\n\tEND", shared / 'report.txt')):
+            with self.subTest(command=command):
+                _, err, code = self.bash(command, 'work-session', work)
+                self.assertEqual(code, 2, err)
+                self.assertIn('AK-seat-scope', err)
+                self.assertIn(str(target.resolve()), err)
+
+    def test_scope_checks_sqlite_dot_commands_and_security_writes_into_read_scope(self):
+        from agentkit import seats
+        self.start()
+        self.govern_here()
+        work, shared = self.other('workspace'), self.other('Shared Data')
+        seats.admit(f'dir:{work.resolve()}', 'work', [], scope_=[str(work)], read_scope_=[str(shared)])
+        self.policy(scope_temp=['~/scratch/'])
+        self.start('work-session', work)
+        db = shlex.quote(str(shared / 'records.db'))
+        keychain = shlex.quote(str(shared / 'keys.keychain'))
+        target = shared / 'report result.txt'
+        export = f'security -q export -k {keychain}'
+        import_key = f'security -v import fixture.pem -T {shlex.quote(str(shared / "sign"))}'
+        commands = [
+            f'sqlite3 -readonly {db} ' + shlex.quote(f"{dot} '{target}'")
+            for dot in ('.output', '.once', '.backup main', '.save', '.clone', '.log', '.trace')
+        ]
+        commands.extend((
+            f'sqlite3 -readonly -cmd {shlex.quote(f".output {str(target)!r}")} {db} .dump',
+            f'sqlite3 -readonly {db} .dump > {shlex.quote(str(target))}',
+            f'sqlite3 -readonly {db} <<< {shlex.quote(f".once {str(target)!r}")}',
+            f'sqlite3 -readonly {db} <<\'SQL\'\n.output {str(target)!r}\n.dump\nSQL',
+            f'printf "%s\\n" {shlex.quote(f".out {str(target)!r}")} .dump | sqlite3 -readonly {db}',
+            f'{export} -o {shlex.quote(str(target))}',
+            f'{export} -wo{shlex.quote(str(target))}',
+            f'security exp -o {shlex.quote(str(target))}',
+            f'sqlite3 -readonly {db} ' + shlex.quote(f"select writefile('{target}', 'data')"),
+        ))
+        for command in commands:
+            with self.subTest(command=command):
+                _, err, code = self.bash(command, 'work-session', work)
+                self.assertEqual(code, 2, err)
+                self.assertIn('AK-seat-scope', err)
+                self.assertIn(str(target.resolve()), err)
+        _, err, code = self.bash(f'{import_key} -k {keychain}', 'work-session', work)
+        self.assertEqual(code, 2, err)
+        self.assertIn(str((shared / 'keys.keychain').resolve()), err)
+        _, err, code = self.bash(f'security create-keypair -k {keychain}', 'work-session', work)
+        self.assertEqual(code, 2, err)
+        self.assertIn(str((shared / 'keys.keychain').resolve()), err)
+        for command in (export, f'{import_key} -k {work}/keys.keychain',
+                        f'sqlite3 -readonly {db} "select 1"'):
+            with self.subTest(command=command):
+                _, err, code = self.bash(command, 'work-session', work)
+                self.assertEqual(code, 0, err)
+
+    def test_stdin_scripts_and_file_descriptor_redirections(self):
+        from agentkit import shell
+        db = shlex.quote(str(self.project / 'sample.db'))
+        query = f'sqlite3 -readonly {db} "select 1"'
+        self.assertTrue(shell.read_only(query))
+        for command in (f'sqlite3 -readonly {db}', f'sqlite3 -readonly -cmd "select 1" {db}',
+                        f'{query} < statements.sql', f'cat statements.sql | {query}',
+                        f"cat statements.sql | sh -c '{query}'", f'{query} <<< "select 1"',
+                        f'sqlite3 -readonly {db} "select 1; delete from items"'):
+            with self.subTest(command=command):
+                self.assertFalse(shell.read_only(command))
+        target = self.project / 'output file.txt'
+        for command in ("python3 - 0<<< " + shlex.quote(f"open('{target}', 'w')"),
+                        "sh -s <<< " + shlex.quote(f"printf x > '{target}'")):
+            with self.subTest(command=command):
+                paths = [p for c, here in shell.walk(command, str(self.project)) for p in shell.touched(c, here)[0]]
+                self.assertIn(str(target.resolve()), paths)
+        for command in ('echo ok 2>&-', 'echo ok 3>&2-', 'echo ok 2>&1'):
+            self.assertTrue(shell.read_only(command))
+            self.assertEqual(shell.touched(shell.commands(command)[0], str(self.project)), ([], []))
+        target_redirection = f'echo ok >& {shlex.quote(str(target))}'
+        self.assertFalse(shell.read_only(target_redirection))
+        self.assertEqual(shell.redirect_targets(shell.commands(target_redirection)[0]), [str(target.resolve())])
+        for command, targets in (
+                ('security import data.pem -P -T /outside/input.pem', ['/outside/input.pem']),
+                ('security export -T /outside/item', ['/outside/item']),
+                ('security import data.pem -- -T /outside/item', ['/outside/item']),
+                ('security add-i -T /outside/signer', []),
+                ('security cms -T /outside/item', ['/outside/item'])):
+            self.assertEqual(shell.touched(shell.commands(command)[0])[1], targets)
 
     def test_read_only(self):
         from agentkit.rules import read_only
