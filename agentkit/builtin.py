@@ -91,8 +91,12 @@ SHOWS = {'cat', 'less', 'more', 'head', 'tail', 'cp', 'scp', 'rsync', 'base64', 
 def private_key(e, ctx):
     tl = e.get('tool') or {}
     if tl.get('kind') == 'shell':
-        for c in shell.commands(tl.get('command', '')):
+        for c, here in shell.walk(tl.get('command', ''), e.get('cwd', '')):
             if c.name in SHOWS and KEY.search(' '.join(c.argv[1:] + [x for _, x in c.redirects])):
+                return t('rule.private-key')
+            if ctx.get('registry_unavailable') and any(
+                    KEY.search(q) for p in shell.read_paths(c, here)
+                    for q in (p, *(shell.absolute(x) for x in shell.glob_paths(p)))):
                 return t('rule.private-key')
     if tl.get('kind') == 'read' and any(KEY.search(p) for p in tl.get('paths', [])):
         return t('rule.private-key')
@@ -276,6 +280,8 @@ WORK_CMDS = {('propose',), ('error', 'report'), ('seat', 'propose-duty'), ('stat
 
 
 def delegated_cmd(c, ctx):
+    if ctx.get('ephemeral'):
+        return False
     from . import cli, govern, seats
     actor = ctx.get('seat', ''), ctx.get('session', '')
     reg = ctx.get('registry')
@@ -409,6 +415,7 @@ def scoped_reads(e, ctx):
     reg = ctx.get('registry')
     reg = seats.registry() if reg is None else reg
     domain_mode = seats.has_domains(reg)
+    recovery = ctx.get('registry_unavailable')
     actor = ctx.get('seat', ''), ctx.get('session', '')
     privileged = seats.authorize(*actor, 'hierarchy', reg=reg) or reviewer(ctx)
     tl = e.get('tool') or {}
@@ -426,8 +433,11 @@ def scoped_reads(e, ctx):
                 continue
             if c.name == 'git':
                 locations = shell.git_locations(c, here)
-                if not privileged and shell.git_subcommand(c) in ('show', 'diff', 'log', 'grep', 'blame', 'cat-file',
-                                                                 'archive', 'format-patch', 'shortlog') and any(
+                _, sub, args = shell.git_parts(c.argv)
+                registry_log = recovery and sub == 'log' and args == ['--oneline', '--', seats.REGISTRY]
+                reads_history = sub in ('show', 'diff', 'log', 'grep', 'blame', 'cat-file', 'archive',
+                                        'format-patch', 'shortlog') or (sub == 'stash' and args[:1] == ['show'])
+                if not privileged and not registry_log and reads_history and any(
                         under(p, [str(store.home()) + '/']) for p in locations):
                     return t('rule.governance-files', path=store.home())
                 here = locations[0]
@@ -440,6 +450,8 @@ def scoped_reads(e, ctx):
                     link_searches.extend(roots)
     protected = [str(store.path(*govern.INBOX)), str(store.path('governance', 'blocks.jsonl'))]
     domains_root, seats_root = (store.path(part).resolve() for part in ('domains', 'seats'))
+    if recovery:
+        protected.extend([str(domains_root) + '/', str(seats_root) + '/'])
     child_todos = {todo.file_of(s, create=False).absolute() for s in reg['seats']
                    if s != actor[0] and seats.authorize(*actor, 'todo_read', s, reg=reg)}
     allowed_todos = {str(seats_root / p.parent.name / p.name) for p in child_todos}
@@ -465,7 +477,7 @@ def scoped_reads(e, ctx):
                     return t('rule.governance-files', path=p)
             if foreign_seat(p, ctx) and p not in allowed_todos:
                 return t('rule.governance-files', path=p)
-        if not domain_mode:
+        if not (domain_mode or recovery):
             continue
         if not privileged and under(p, history):
             return t('rule.governance-files', path=p)
@@ -478,7 +490,7 @@ def scoped_reads(e, ctx):
     if not privileged:
         link_roots = {Path(shell.absolute(q)) for p in link_searches for q in (p, *shell.glob_paths(p))}
         for root in link_roots:
-            if root.is_relative_to(domains_root) or root.is_relative_to(seats_root):
+            if recovery or root.is_relative_to(domains_root) or root.is_relative_to(seats_root):
                 link = escaping_link(root)
                 if link:
                     return t('rule.governance-files', path=link)
@@ -580,11 +592,18 @@ def seat_scope(e, ctx):
 # ------------------------------------------------------------ strict tier: read-only until admitted
 
 def strict_readonly(e, ctx):
-    if ctx.get('tier', 0) < 2 or ctx.get('registered', True):
+    from . import seats
+    reg = ctx.get('registry')
+    invalid = getattr(reg, 'invalid_imports', ())
+    seat = ctx.get('seat', '')
+    parent = reg['seats'].get(seat, {}).get('parent_domain') if invalid else ''
+    invalid_scope = seat in invalid or bool(parent and seats.lead_of(parent, reg) in invalid)
+    if not invalid_scope and (ctx.get('tier', 0) < 2 or ctx.get('registered', True)):
         return None
+    message = 'rule.invalid-seat-import' if invalid_scope else 'rule.strict-readonly'
     tl = e.get('tool') or {}
     if tl.get('kind') == 'write':
-        return t('rule.strict-readonly')
+        return t(message)
     if tl.get('kind') != 'shell':
         return None  # reading, asking the user, messaging, searching: all allowed
     for c in shell.commands(tl.get('command', '')):
@@ -593,7 +612,7 @@ def strict_readonly(e, ctx):
             continue
         if (sub[:1] in WORK_CMDS or sub[:2] in WORK_CMDS) and not c.opaque and not shell.redirect_targets(c, ''):
             continue
-        return t('rule.strict-readonly')
+        return t(message)
     return None
 
 

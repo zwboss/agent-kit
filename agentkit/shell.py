@@ -489,8 +489,10 @@ def git_read_only(argv):
             a in ('-l', '--list', '-a', '-r', '--contains', '--merged', '--no-merged', '--points-at', '--show-current',
                   '-v', '-vv') for a in args):
         return False  # `git branch name` creates a branch
-    if sub == 'remote' and args[:1] and args[0] not in ('-v', 'show', 'get-url', '--verbose'):
-        return False
+    if sub == 'remote':
+        operation = next((a for a in args if a not in ('-v', '--verbose')), '')
+        if operation not in ('', 'show', 'get-url'):
+            return False
     if sub == 'tag' and (args and not set(args) <= {'-l', '--list', '-n'} and not any(a in ('-l', '--list') for a in args)):
         return False
     if sub == 'config':
@@ -510,42 +512,51 @@ def git_read_only(argv):
     return True
 
 
-def sed_read_only(argv):
-    """sed only prints: no in-place edit, no script file, and every script is printing or substituting
-    without the w/e flags (combined flags like -ni and attached scripts like -e's/a/b/e' included)."""
-    scripts, rest, i = [], [], 1
+def _sed_args(argv, *, bsd=False):
+    scripts, operands, i = [], [], 1
+    inplace = script_file = False
     while i < len(argv):
         a = argv[i]
+        if a == '--':
+            operands.extend(argv[i + 1:])
+            break
         if a.startswith('--'):
-            if a.startswith(('--in-place', '--file')):
-                return False
-            if a.startswith('--expression='):
-                scripts.append(a.split('=', 1)[1])
-            elif a == '--expression':
-                scripts.append(argv[i + 1] if i + 1 < len(argv) else '')
-                i += 1
-            i += 1
-            continue
-        if a.startswith('-') and len(a) > 1:
-            flags = a[1:]
-            for k, ch in enumerate(flags):
-                if ch in 'if':
-                    return False
-                if ch == 'e':
-                    script = flags[k + 1:]
-                    if not script:
-                        script, i = (argv[i + 1] if i + 1 < len(argv) else ''), i + 1
-                    scripts.append(script)
-                    break
-            i += 1
-            continue
-        rest.append(a)
+            option, attached, value = a.partition('=')
+            inplace |= '--in-place'.startswith(option)
+            if '--expression'.startswith(option) or '--file'.startswith(option):
+                if not attached:
+                    i += 1
+                    value = argv[i] if i < len(argv) else ''
+                if '--file'.startswith(option):
+                    script_file = True
+                else:
+                    scripts.append(value)
+        elif a.startswith('-') and a != '-':
+            flag = re.search(r'[iIef]', a[1:])
+            if flag:
+                option, value = flag.group(), a[flag.end() + 1:]
+                if not value and (option != 'i' or bsd or argv[i + 1:i + 2] == ['']):
+                    i += 1
+                    value = argv[i] if i < len(argv) else ''
+                if option in 'iI':
+                    inplace = True
+                elif option == 'f':
+                    script_file = True
+                else:
+                    scripts.append(value)
+        else:
+            operands.append(a)
         i += 1
-    if not scripts and rest:
-        scripts = [rest[0]]
-    if not scripts:
-        return False
-    return all(SED_SCRIPT.match(part) for s in scripts for part in re.split(r';|\n', s) if part.strip())
+    if not (scripts or script_file) and operands:
+        scripts.append(operands.pop(0))
+    return inplace, script_file, scripts, operands
+
+
+def sed_read_only(argv):
+    """sed only prints if it has no in-place edit, script file, or script with side effects."""
+    inplace, script_file, scripts, _ = _sed_args(argv)
+    return not (inplace or script_file) and bool(scripts) and all(
+        SED_SCRIPT.match(part) for script in scripts for part in re.split(r';|\n', script) if part.strip())
 
 
 def redirection_parts(op):
@@ -621,7 +632,14 @@ def simple_read_only(c, extra=()):
                 or sub in (['inbox'], ['inbox', 'list'], ['inbox', 'show'], ['seat'], ['seat', 'list'], ['memory'],
                            ['memory', 'list'], ['memory', 'lint'], ['todo'], ['todo', 'list'], ['todo', 'lint'], ['norms'],
                            ['norms', 'list'], ['norms', 'check'], ['error'], ['error', 'list']))
-    return name in READ_COMMANDS or name in extra
+    if name in READ_COMMANDS:
+        return True
+    for entry in extra:
+        parts = entry.split() if isinstance(entry, str) else []
+        if parts == [name] or (len(parts) == 2 and parts[0] == name and len(w) > 1 and w[1]
+                               and w[1] in parts[1].split('|')):
+            return True
+    return False
 
 
 def sqlite_args(c):
@@ -1409,8 +1427,13 @@ def write_targets(c, cwd=''):
         return [] if ':' in last.split('/')[0] else [absolute(last, cwd)]
     if name in WRITERS_ALL:
         return [absolute(a, cwd) for a in args if not (name in ('chmod', 'chown') and a is args[0])]
-    if name in ('sed', 'perl') and any(a.startswith('-i') or a.startswith('--in-place') for a in c.argv):
-        args = [a for a in args if a]  # BSD sed -i '' takes an empty backup suffix
+    if name == 'sed':
+        # BSD accepts a separated backup suffix after -i. GNU interprets it as an operand.
+        files = [p for bsd in (False, True) for inplace, _, _, operands in [_sed_args(c.argv, bsd=bsd)]
+                 if inplace for p in operands if p and p != '-']
+        return list(dict.fromkeys(absolute(p, cwd) for p in files))
+    if name == 'perl' and any(a.startswith('-i') or a.startswith('--in-place') for a in c.argv):
+        args = [a for a in args if a]
         scripted = any(a in ('-e', '-f') or a.startswith('--expression') for a in c.argv)
         return [absolute(a, cwd) for a in (args if scripted else args[1:])]
     if name == 'dd':

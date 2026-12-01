@@ -11,17 +11,20 @@ Tiers are the user's choice, never inferred from how many directories were opene
 Ephemeral sessions (workers, snapshots; policy "ephemeral_env" / "ephemeral_paths") get the safety
 rules but no seat, no memory and no stop checks.
 """
+import hashlib
 import json
 import os
 import re
 import subprocess
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from . import config, onboarding, store, wildcards
 
 REGISTRY = 'seats.json'
+IMPORT_CACHE = 'seat-import.json'
+REGISTRY_EDIT = 'seat-registry-edit.json'
 REGISTRY_KEYS = {'governance', 'governance_sessions', 'seats', 'pending', 'retired_domains', 'renamed', 'tier0_cleared'}
 SEAT_KEYS = {'name', 'duty', 'since', 'by', 'tags', 'scope', 'read_scope', 'sessions', 'leads_domain',
              'lead_sessions', 'bound_sessions', 'parent_domain', 'domain_epoch'}
@@ -31,7 +34,26 @@ KEEP_PARENT = object()
 
 
 class RegistryError(ValueError):
-    pass
+    def __init__(self, path, reason, *, imported=False):
+        super().__init__(f'{path}: {reason}')
+        self.path = path
+        self.imported = imported
+
+
+class EffectiveRegistry(dict):
+    def __init__(self, raw):
+        super().__init__(raw, seats={s: dict(v) for s, v in raw['seats'].items()}, pending=dict(raw['pending']))
+        self.import_issues = []
+        self.imported_seats = set()
+        self.invalid_imports = set()
+
+
+def recovery_message(error):
+    import shlex
+    from .i18n import t
+    if error.imported:
+        return t('rule.seat-import', source=shlex.quote(str(error.path)))
+    return t('rule.seat-registry', home=shlex.quote(str(store.home().absolute())))
 
 
 def _unique_pairs(pairs):
@@ -43,117 +65,297 @@ def _unique_pairs(pairs):
     return out
 
 
-def _registry_expected():
+def _registry_expected(imported_governance=False):
     cfg = config.config()
-    if cfg.get('seat_registry_required') or cfg.get('governance_seat') or cfg.get('domains') or cfg.get('governance'):
+    if cfg.get('domains') or (not imported_governance and any(
+            cfg.get(key) for key in ('seat_registry_required', 'governance_seat', 'governance'))):
         return True
     inbox = store.read_json(store.path('governance', 'inbox.json'), {})
-    if any(item.get('origin_domain') or _domain_id(item.get('handler')) or item.get('kind') == 'admit-review'
-           for item in inbox.get('items', []) if isinstance(item, dict)):
+    items = inbox.get('items') if isinstance(inbox, dict) else None
+    if isinstance(items, list) and any(_domain_id(item.get('origin_domain')) or _domain_id(item.get('handler'))
+                                       for item in items if isinstance(item, dict)):
         return True
     domains = store.path('domains')
     if domains.is_dir() and any(p.is_dir() and _domain_id(p.name) for p in domains.iterdir()):
         return True
-    if not store.path('.git').is_dir():
-        return False
-    last = store.git('log', '-1', '--diff-filter=AM', '--format=%H', '--', REGISTRY, timeout=3).stdout.strip()
-    if not last:
-        return False
-    previous = store.git('show', f'{last}:{REGISTRY}', timeout=3)
-    if previous.returncode:
-        return False
-    data = json.loads(previous.stdout, object_pairs_hook=_unique_pairs)
-    if not isinstance(data, dict) or not data or not isinstance(data.get('seats', {}), dict):
-        raise ValueError('invalid seat registry in Git history')
-    return bool(data.get('governance') or has_domains(data))
+    return False
 
 
-def _load(path):
-    try:
+def _trusted_registry():
+    """Find the newest usable local snapshot, skipping corrupt or bare empty revisions."""
+    if not store.path('.git').exists():
+        return None
+    log = store.git('log', '--diff-filter=AM', '--format=%H', '--', REGISTRY, timeout=3)
+    if log.returncode:
+        return None
+    for revision in log.stdout.splitlines():
         try:
-            text = path.read_text()
-        except FileNotFoundError:
-            if path.is_symlink():
-                raise ValueError('broken registry symlink')
-            if _registry_expected():
-                raise ValueError('missing registry for an active governance or domain installation')
-            r = {}
-        else:
-            if not text.strip():
-                raise ValueError('empty seat registry')
-            r = json.loads(text, object_pairs_hook=_unique_pairs)
-            if r == {}:
-                raise ValueError('empty seat registry object')
-        _validate(r)
-        if r and not any(r.get(k) for k in ('seats', 'governance', 'retired_domains', 'tier0_cleared')):
-            if _registry_expected():
-                raise ValueError('wiped registry for an active governance or domain installation')
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise RegistryError(f'{path}: {exc}') from exc
-    r.setdefault('governance', '')
-    r.setdefault('seats', {})
-    r.setdefault('pending', {})
-    r.setdefault('retired_domains', [])
-    return r
+            previous = store.git('show', f'{revision}:{REGISTRY}', timeout=3)
+            if previous.returncode:
+                continue
+            data = json.loads(previous.stdout, object_pairs_hook=_unique_pairs)
+            if data:
+                _validate(data, check_scope=False)
+                return _registry_defaults(data)
+        except (ValueError, TypeError, RecursionError):
+            continue
+    return None
 
 
-def import_source():
-    src = config.expanded_path(config.policy().get('seat_registry_import'))
-    return (store.home() / src).resolve() if src else None
+def _registry_digest(raw):
+    text = json.dumps(raw, ensure_ascii=True, separators=(',', ':'), sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _with_imports(raw):
-    r = dict(raw, seats={s: dict(v) for s, v in raw['seats'].items()}, pending=dict(raw['pending']))
-    # A registry the user already keeps elsewhere ({name: {duty, research|tags, scope, read_scope}}) is read in as named
-    # seats, so an existing tool can stay the place where seats are registered (policy "seat_registry_import").
-    # For the windows it names it is the truth: a duty or scope changed there applies at once.
-    source = import_source()
-    if source:
-        imported = store.read_json(source, {})
-        if not isinstance(imported, dict):
-            raise ValueError('seat registry import must be an object')
-        for name, v in imported.items():
-            key = f'name:{name}'
-            if isinstance(v, dict) and canonical_seat(key, raw) == key:
-                tags = list(v.get('tags') or []) + (['research'] if v.get('research') else [])
-                seat = r['seats'].setdefault(key, {'since': v.get('since', ''), 'by': 'import'})
-                if (seat.get('leads_domain') or seat.get('parent_domain')) and 'readonly' in seat.get('tags', []):
-                    tags = list(dict.fromkeys([*tags, 'readonly']))
-                r['pending'].pop(key, None)  # registered there: no longer waiting here
-                seat.update(duty=v.get('duty', ''), tags=tags)
-                for field in ('scope', 'read_scope'):
-                    if not seat.get('leads_domain') or field not in seat:
-                        paths = map(config.expand, v.get(field) or [])
-                        seat[field] = [str(p if p.is_absolute() else scope_path(source.parent / p)) for p in paths]
-    return r
-
-
-def registry():
+def _registry_edits():
     try:
-        r = _with_imports(_load(store.path(REGISTRY)))
-        # External scope can change independently. Runtime access still intersects both scopes.
-        _validate(r, check_scope=False)
+        edits = store.read_json(store.state(REGISTRY_EDIT))
+    except RecursionError:
+        return {}
+    return edits if isinstance(edits, dict) else {}
+
+
+def _registry_file_id(stat):
+    return [stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size]
+
+
+def _matches_edit(edits, digest, file_id):
+    return bool(file_id and (edits.get('pending') == digest
+                            or (edits.get('digest') == digest and edits.get('file') == file_id)))
+
+
+def _read_local_registry(path):
+    try:
+        with path.open() as source:
+            text = source.read()
+            file_id = _registry_file_id(os.fstat(source.fileno()))
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ValueError('broken registry symlink')
+        return {}, 'missing registry', None
+    if not text.strip():
+        raise ValueError('empty seat registry')
+    return json.loads(text, object_pairs_hook=_unique_pairs), 'wiped registry', file_id
+
+
+def _load_registries(path, *, include_effective=True, cache_import=True):
+    try:
+        edits = _registry_edits()
+        r, empty_reason, file_id = _read_local_registry(path)
+        effective = _checked_registry(r, include_effective=include_effective, empty_reason=empty_reason,
+                                      cache_import=cache_import, edits=edits, file_id=file_id)
     except RegistryError:
         raise
     except (OSError, TypeError, ValueError, RuntimeError) as exc:
-        raise RegistryError(f'{store.path(REGISTRY)}: {exc}') from exc
-    return r
+        raise RegistryError(path, exc) from exc
+    return r, effective
+
+
+def _load(path, *, include_effective=True):
+    return _load_registries(path, include_effective=include_effective)[0]
+
+
+def import_source(*, resolve=True):
+    src = config.expanded_path(config.policy().get('seat_registry_import'))
+    if not src:
+        return None
+    path = store.home() / src
+    return path.resolve() if resolve else path.absolute()
+
+
+def _cached_import(configured):
+    try:
+        saved = store.read_json(store.state(IMPORT_CACHE))
+    except RecursionError:
+        return {}
+    if (not isinstance(saved, dict) or saved.get('configured') != str(configured)
+            or not isinstance(saved.get('source'), str) or not isinstance(saved.get('data'), dict)):
+        return {}
+    return saved
+
+
+def _read_import(configured, issues, saved):
+    source = configured
+    try:
+        source = configured.resolve()
+        data = json.loads(source.read_text(), object_pairs_hook=_unique_pairs)
+        if not isinstance(data, dict):
+            raise ValueError('seat registry import must be an object')
+    except (OSError, ValueError, RuntimeError) as exc:
+        error = RegistryError(source, exc, imported=True)
+        if not saved:
+            raise error from exc
+        issues.append(f'{error} (using the last valid import)')
+        return saved
+    return {'configured': str(configured), 'source': str(source), 'data': data}
+
+
+def _import_fields(source, entry):
+    if not isinstance(entry, dict):
+        raise ValueError('expected a window object')
+    for field in ('duty', 'since'):
+        if not isinstance(entry.get(field, ''), str):
+            raise ValueError(f'invalid {field}')
+    for field in ('tags', 'scope', 'read_scope'):
+        if not _strings(entry.get(field, [])):
+            raise ValueError(f'invalid {field}')
+    if not isinstance(entry.get('research', False), bool):
+        raise ValueError('invalid research')
+    fields = {'duty': entry.get('duty', ''), 'tags': list(entry.get('tags', []))}
+    if entry.get('research'):
+        fields['tags'].append('research')
+    for field in ('scope', 'read_scope'):
+        paths = map(config.expand, entry.get(field, []))
+        fields[field] = [str(p if p.is_absolute() else scope_path(source.parent / p)) for p in paths]
+    return fields
+
+
+def _merge_imports(r, raw, source, imported):
+    # A registry the user already keeps elsewhere ({name: {duty, research|tags, scope, read_scope}}) is read in as named
+    # seats, so an existing tool can stay the place where seats are registered (policy "seat_registry_import").
+    # For the windows it names it is the truth: a duty or scope changed there applies at once.
+    for name, entry in imported.items():
+        key = f'name:{name}'
+        if canonical_seat(key, raw) != key:
+            continue
+        try:
+            if not _seat_id(key):
+                raise ValueError('invalid window name')
+            fields = _import_fields(source, entry)
+        except (OSError, ValueError, RuntimeError) as exc:
+            r.invalid_imports.add(key)
+            r.import_issues.append(f'{source}: {key}: {exc} (window skipped)')
+            continue
+        seat = r['seats'].setdefault(key, {'since': entry.get('since', ''), 'by': 'import'})
+        if (seat.get('leads_domain') or seat.get('parent_domain')) and 'readonly' in seat.get('tags', []):
+            fields['tags'] = list(dict.fromkeys([*fields['tags'], 'readonly']))
+        if seat.get('leads_domain'):
+            for field in ('scope', 'read_scope'):
+                if field in seat:
+                    del fields[field]
+        r['pending'].pop(key, None)  # registered there: no longer waiting here
+        seat.update(fields)
+        r.imported_seats.add(key)
+
+
+@contextmanager
+def _with_imports(raw, *, cache_import=False):
+    effective = EffectiveRegistry(raw)
+    configured = import_source(resolve=False)
+    if not configured:
+        yield effective, None, {}
+        return
+    cache = store.state(IMPORT_CACHE)
+    with store.locked(cache) if cache_import else nullcontext():
+        saved = _cached_import(configured)
+        snapshot = _read_import(configured, effective.import_issues, saved)
+        source = Path(snapshot['source'])
+        _merge_imports(effective, raw, source, snapshot['data'])
+        try:
+            # Runtime scope still intersects the child and lead scopes even if they drift.
+            _validate(effective, check_scope=False)
+        except ValueError as exc:
+            raise RegistryError(source, exc, imported=True) from exc
+        yield effective, source, saved.get('data', {})
+        if cache_import and snapshot != saved and not effective.invalid_imports:
+            try:
+                _validate(effective)
+                store.write_json(cache, snapshot, within=store.state())
+            except (OSError, ValueError) as exc:
+                effective.import_issues.append(f'{source}: could not cache the import: {exc}')
+
+
+def _registry_defaults(raw):
+    raw.setdefault('governance', '')
+    raw.setdefault('seats', {})
+    raw.setdefault('pending', {})
+    raw.setdefault('retired_domains', [])
+    return raw
+
+
+def _checked_registry(raw, *, include_effective=True, empty_reason='wiped registry', check_scope=False,
+                      cache_import=True, edits=None, file_id=None, check_history=True):
+    _validate(raw, check_scope=check_scope)
+    _registry_defaults(raw)
+    local_state = any(raw.get(k) for k in ('seats', 'governance', 'retired_domains', 'tier0_cleared'))
+    known_edit = False
+    if file_id:
+        digest = _registry_digest(raw)
+        known_edit = _matches_edit(edits or {}, digest, file_id) or _matches_edit(_registry_edits(), digest, file_id)
+    if local_state and not include_effective and known_edit:  # rename handling needs only the local table
+        return None
+    with _with_imports(raw, cache_import=cache_import and include_effective) as (effective, source, saved):
+        gov = governance_of(effective)
+        known_governance = canonical_seat(gov, raw) in effective['seats']
+        expected = not local_state and _registry_expected(known_governance)
+        previous = _trusted_registry() if check_history and not known_edit and not expected else None
+        pinned = policy_governance()
+        if source and pinned:
+            # A name pinned only in policy can be virtual. A previously imported seat must still come from that source.
+            previously_imported = pinned.removeprefix('name:') in saved and canonical_seat(pinned, raw) == pinned
+            missing_import = previously_imported and pinned not in effective.imported_seats
+            legacy_wipe = not known_governance and (
+                pinned in effective.invalid_imports or (not local_state and previous is not None)
+                or not (effective['seats'] or effective.invalid_imports))
+            if missing_import or legacy_wipe:
+                raise RegistryError(source, f'{empty_reason}: missing or invalid imported governance seat {pinned}',
+                                    imported=True)
+        if expected:
+            raise ValueError(f'{empty_reason} for an active governance or domain installation')
+        if previous is not None:
+            lost = sorted(previous['seats'].keys() - raw['seats'].keys())
+            admitted = raw['seats'].keys() - previous['seats'].keys()
+            pending = sorted(previous['pending'].keys() - raw['pending'].keys() - admitted - effective.imported_seats)
+            if lost or pending:
+                missing = [*(f'seat {seat}' for seat in lost), *(f'pending {seat}' for seat in pending)]
+                raise ValueError(f'{empty_reason}: missing local registry entries: ' + ', '.join(missing))
+            if (not local_state and (has_domains(previous) or previous['governance'] and not known_governance)):
+                raise ValueError(f'{empty_reason} for an active governance or domain installation')
+        return effective
+
+
+def registry(*, cache_import=True):
+    return _load_registries(store.path(REGISTRY), cache_import=cache_import)[1]
+
+
+def recovery_registry():
+    """Read usable local state, falling back to the last committed local registry."""
+    try:
+        raw, _, _ = _read_local_registry(store.path(REGISTRY))
+        _validate(raw, check_scope=False)
+    except (OSError, TypeError, ValueError, RuntimeError):
+        raw = {}
+    if not any(raw.get(key) for key in ('seats', 'governance', 'pending', 'retired_domains', 'tier0_cleared')):
+        raw = _trusted_registry() or raw
+    return _registry_defaults(raw)
+
+
+def recovery_governance(reg, seat, sid):
+    # A directory binding must still prove which session governed it.
+    return bool(seat and sid and (not seat.startswith('dir:') or (
+        reg['governance'] == seat and sid in reg.get('governance_sessions', []))) and _is_governance(reg, seat, sid))
 
 
 @contextmanager
 def _edit(*touched):
     path = store.path(REGISTRY)
     with store.locked(path):
-        raw = _load(path)
-        current = _with_imports(raw)
-        _validate(current, check_scope=False)
+        raw, current = _load_registries(path)
         yield raw, current
-        _validate(raw)
-        updated = _with_imports(raw)
-        _validate(updated, check_scope=False)
+        updated = _checked_registry(raw, check_scope=True, cache_import=False, check_history=False)
         check_changed_scopes(current, updated, touched)
-        store.write_json(path, raw)
-        required = bool(raw['governance'] or has_domains(raw))
+        digest = _registry_digest(raw)
+        edit = store.state(REGISTRY_EDIT)
+        previous = _registry_edits()
+        # Readers can see either side of this authorized edit until its data-repo commit catches up.
+        store.write_json(edit, dict(previous, pending=digest), within=store.state())
+        try:
+            store.write_json(path, raw)
+        except BaseException:
+            store.write_json(edit, previous, within=store.state())
+            raise
+        store.write_json(edit, {'digest': digest, 'file': _registry_file_id(path.stat())}, within=store.state())
+        required = bool(raw['governance'] or has_domains(raw) or governance_of(updated) in updated['seats'])
         if required != bool(config.config().get('seat_registry_required')):
             config.set_config(seat_registry_required=required)
 
@@ -333,9 +535,34 @@ def ephemeral(e):
     pol = config.policy()
     if any(os.environ.get(v) for v in pol.get('ephemeral_env') or ['AGENT_KIT_EPHEMERAL']):
         return True
-    cwd = str(Path(e.get('cwd') or os.getcwd()).expanduser())
-    return any(wildcards.matches(cwd, str(Path(pattern))) for g in pol.get('ephemeral_paths') or []
-               if (pattern := config.expanded_path(g)))
+    cwd = Path(e.get('cwd') or os.getcwd()).expanduser()
+    resolved_cwd = None
+    for entry in pol.get('ephemeral_paths') or []:
+        expanded = config.expanded_path(entry)
+        if not expanded:
+            continue
+        pattern = Path(expanded)
+        if wildcards.matches(str(cwd), str(pattern)):
+            return True
+        try:
+            if resolved_cwd is None:
+                resolved_cwd = str(cwd.resolve())
+            if wildcards.matches(resolved_cwd, str(pattern.resolve())):
+                return True
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return False
+
+
+def identify_ephemeral(e, s):
+    if s.get('ephemeral'):
+        return True
+    if s.get('seat') or not ephemeral(e):
+        return False
+    s['seat'], s['ephemeral'] = '', True
+    if not s.get('project'):
+        s['project'] = project_root(e.get('cwd'))
+    return True
 
 
 def bound_seat(reg, sid):
@@ -345,11 +572,7 @@ def bound_seat(reg, sid):
 def identify(e, s, *, reg=None):
     """Resolve an explicit binding before the cached seat or launcher and directory defaults."""
     from . import session
-    if s.get('ephemeral'):
-        return ''
-    if not s.get('seat') and ephemeral(e):
-        s['seat'], s['ephemeral'] = '', True
-        s['project'] = project_root(e.get('cwd'))
+    if identify_ephemeral(e, s):
         return ''
     sid = e.get('session', '')
     if sid:
@@ -359,7 +582,7 @@ def identify(e, s, *, reg=None):
             s['project'] = project_root(e.get('cwd'))
         return s['seat']
     name = seat_name(sid)
-    root = project_root(e.get('cwd'))
+    root = s.get('project') or project_root(e.get('cwd'))
     s['project'] = root
     s['seat'] = f'name:{name}' if name else f'dir:{root}'
     return s['seat']
@@ -539,7 +762,11 @@ def tier():
 def strict_applies(seat):
     """Strict tier covers every seat, or only named ones (policy "strict_scope": "named"), so sessions a
     user opens ad hoc in a terminal keep working while the long-running named windows are governed."""
-    return strict() and not (config.policy().get('strict_scope') == 'named' and seat.startswith('dir:'))
+    return strict() and not _directory_outside_strict_scope(seat)
+
+
+def _directory_outside_strict_scope(seat):
+    return seat.startswith('dir:') and config.policy().get('strict_scope') == 'named'
 
 
 def registered(seat, session_id=''):
@@ -776,16 +1003,16 @@ def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_
                 entry['domain_epoch'] = uuid.uuid4().hex
             entry['leads_domain'] = domain_id or f'd-{slug or "domain"}-{uuid.uuid4().hex}'
             if adopt:
-                updated = _with_imports(r)
-                eligible = direct_work_seats(current) - {seat}
-                for child in adopt:
-                    if child not in eligible:
-                        raise ValueError(f'cannot adopt {child}: expected an existing direct work seat')
-                    conflicts = _scope_conflicts(current['seats'][child], updated['seats'][seat])
-                    if conflicts:
-                        raise ValueError(f'cannot adopt {child}: domain scope exceeds the lead ceiling: '
-                                         + ', '.join(conflicts))
-                    _set_parent(r['seats'].setdefault(child, {}), entry['leads_domain'], updated)
+                with _with_imports(r) as (updated, _, _):
+                    eligible = direct_work_seats(current) - {seat}
+                    for child in adopt:
+                        if child not in eligible:
+                            raise ValueError(f'cannot adopt {child}: expected an existing direct work seat')
+                        conflicts = _scope_conflicts(current['seats'][child], updated['seats'][seat])
+                        if conflicts:
+                            raise ValueError(f'cannot adopt {child}: domain scope exceeds the lead ceiling: '
+                                             + ', '.join(conflicts))
+                        _set_parent(r['seats'].setdefault(child, {}), entry['leads_domain'], updated)
         elif parent is not KEEP_PARENT or actor_domain and existing is None:
             new_parent = actor_domain if parent is KEEP_PARENT else _parent(parent, current)
             if actor_domain and new_parent != actor_domain:
@@ -897,8 +1124,8 @@ def drop(seat, reassign=KEEP_PARENT, *, actor=None):
         domain_id = entry.get('leads_domain')
         _require(actor, 'hierarchy' if domain_id or reassign is not KEEP_PARENT else 'govern', reg=current)
         display = label(seat, current['seats'])
-        if seat == policy_governance():
-            raise ValueError('replace the governance seat in policy first')
+        if seat in (r['governance'], governance_of(current)):
+            raise ValueError('cannot drop the governance seat; appoint a replacement or clear governance first')
         if domain_id:
             children = [s for s, v in r['seats'].items() if v.get('parent_domain') == domain_id]
             if children and reassign is KEEP_PARENT:
@@ -911,9 +1138,6 @@ def drop(seat, reassign=KEEP_PARENT, *, actor=None):
                     _set_parent(r['seats'][child], parent, current)
             r['retired_domains'].append(domain_id)
         r['seats'].pop(seat, None)
-        if r.get('governance') == seat:
-            r['governance'] = ''
-            r.pop('governance_sessions', None)
     for sid in entry.get('bound_sessions', []):
         with session.edit_binding(sid):
             pass
@@ -994,10 +1218,16 @@ def rename(old, new, *, actor=None):
             store.write_text(f, '\n'.join(lines) + ('\n' if lines else ''))
     store.commit(f'seats: {label(old, reg["seats"])} is now {label(new)}', 'governance', [store.path(REGISTRY), store.path('seats'),
                                                                           store.path('governance'), pol])
-    src_reg = import_source()
+    configured = import_source(resolve=False)
     left = []
-    if src_reg and old[5:] in store.read_json(src_reg, {}):
-        left.append(str(src_reg))
+    if configured:
+        try:
+            snapshot = _read_import(configured, [], _cached_import(configured))
+        except RegistryError as exc:
+            left.append(str(exc.path))  # the source changed after the rename and still needs inspection
+        else:
+            if old[5:] in snapshot['data']:
+                left.append(snapshot['source'])
     return left
 
 
@@ -1028,13 +1258,16 @@ def on_session_start(seat, session_id, asked=''):
     seat = canonical_seat(seat, reg)
     if _is_governance(reg, seat, session_id):
         return 'governance'
-    if seat in named_in_policy() or _registered(reg, seat, session_id) and seat in reg['seats']:
+    if strict() and _directory_outside_strict_scope(seat):
+        return 'known'
+    if seat in reg.invalid_imports or seat in named_in_policy() or _registered(reg, seat, session_id) and seat in reg['seats']:
         return 'known'
     with _edit() as (r, current):
         seat = canonical_seat(seat, r)
         if _is_governance(current, seat, session_id):
             return 'governance'
-        if seat in named_in_policy() or _registered(current, seat, session_id) and seat in current['seats']:
+        if (seat in current.invalid_imports or seat in named_in_policy()
+                or _registered(current, seat, session_id) and seat in current['seats']):
             return 'known'
         if strict_applies(seat):
             r.setdefault('pending', {})[seat] = {'since': store.now(), 'asked': asked, 'session': session_id}

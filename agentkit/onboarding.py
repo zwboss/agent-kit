@@ -50,7 +50,7 @@ def progress():
     configured = config.config().get('harnesses') or []
     harnesses = [name for name in HARNESSES if name in configured]
     beat = store.read_json(store.state('heartbeat.json'))
-    registry = seats.registry()
+    registry = seats.registry(cache_import=False)
     gov = seats.governance_of(registry)
     tier = 2 if seats.strict() else int(bool(gov))
     reg = registry['seats']
@@ -107,7 +107,7 @@ def lines(report):
 
 def level_plan(target):
     from . import seats
-    reg = seats.registry()
+    reg = seats.registry(cache_import=False)
     entries = reg['seats']
     gov = seats.governance_of(reg)
     leads = {entry['leads_domain']: seat for seat, entry in entries.items() if entry.get('leads_domain')}

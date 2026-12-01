@@ -7,7 +7,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from helpers import Home
+from helpers import Home, load
 from agentkit import adopt, builtin, config, govern, journal, memory, norms, seats, session, store, todo
 
 
@@ -519,6 +519,483 @@ class SessionBindings(Home):
         saved = store.read_json(session._file(sid))
         self.assertEqual(saved['seat'], 'name:work')
         self.assertEqual(saved['prompt'], 'Message from the running hook')
+
+
+class RegistryRecovery(Home):
+    def start(self, name):
+        with mock.patch.dict(os.environ, {'AGENT_KIT_SEAT': name}):
+            self.assertEqual(self.run_hook('claude', self.claude('SessionStart', name, source='startup'))[2], 0)
+
+    def tool(self, tool, sid='control', **args):
+        payload = self.claude('PreToolUse', sid, tool_name=tool, tool_input=args)
+        code, out, err = self.cli('hook', '--harness', 'claude', input_text=json.dumps(payload))
+        return out, err, code
+
+    def test_drop_last_local_seat_keeps_imported_governance(self):
+        source = self.tmp / 'windows.json'
+        imported = {'control': {}, 'work': {'scope': [str(self.project)]}}
+        store.write_json(source, imported)
+        self.policy(governance_seat='control', seat_registry_import=str(source), scope_temp=[])
+        path = store.path(seats.REGISTRY)
+        directory_seat = f'dir:{self.tmp / "old-project"}'
+        pending = {'name:waiting': {'session': 'waiting'}}
+        store.write_json(path, {'seats': {directory_seat: {}}, 'pending': pending})
+        store.write_json(store.path(*govern.INBOX), {'items': [
+            {'id': 'I-0001', 'kind': 'admit-review', 'status': 'closed', 'ref': directory_seat}]})
+        self.assertFalse(seats._registry_expected())
+        self.start('control')
+        self.start('work')
+
+        code, out, err = self.cli('seat', 'drop', directory_seat, env={'CLAUDE_CODE_SESSION_ID': 'control'})
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(seats._load(path)['seats'], {})
+        self.assertEqual(store.read_json(path)['pending'], pending)
+        self.assertEqual(set(seats.registry()['seats']), {'name:control', 'name:work'})
+        self.assertEqual(seats.governance(), 'name:control')
+        self.assertEqual(self.tool('Read', 'work', file_path=str(self.project / 'input'))[2], 0)
+        code, out, err = self.cli('seat', 'list', env={'CLAUDE_CODE_SESSION_ID': 'control'})
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('name:work', out)
+        self.assertEqual(self.tool('Bash', 'work', command='ls')[2], 0)
+        self.assertEqual(self.tool('Write', 'work', file_path=str(self.project / 'allowed'))[2], 0)
+        _, err, code = self.tool('Write', 'work', file_path=str(self.tmp / 'outside'))
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-seat-scope', err)
+
+        # Imports for unrelated seats cannot stand in for a missing governance seat.
+        store.write_json(source, {'work': imported['work']})
+        with self.assertRaisesRegex(seats.RegistryError, 'wiped registry'):
+            seats.registry()
+        store.write_json(source, imported)
+        saved = path.read_bytes()
+        path.write_text('{}')
+        with self.assertRaisesRegex(seats.RegistryError, 'pending name:waiting'):
+            seats.registry()
+        path.unlink()
+        with self.assertRaisesRegex(seats.RegistryError, 'pending name:waiting'):
+            seats.registry()
+        memory.domain_home('d-lost').mkdir(parents=True)
+        with self.assertRaisesRegex(seats.RegistryError, 'missing registry'):
+            seats.registry()
+        path.write_text('{}')
+        with self.assertRaisesRegex(seats.RegistryError, 'wiped registry'):
+            seats.registry()
+        memory.domain_home('d-lost').rmdir()
+        path.write_bytes(saved)
+        self.assertEqual(set(seats.registry()['seats']), {'name:control', 'name:work'})
+
+    def test_cannot_drop_governance_or_write_an_unreadable_candidate(self):
+        store.ensure_repo()
+        seats.set_governance('name:control')
+        self.start('control')
+        path = store.path(seats.REGISTRY)
+        before = path.read_bytes()
+
+        code, out, err = self.cli('seat', 'drop', 'control', env={'CLAUDE_CODE_SESSION_ID': 'control'})
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('cannot drop the governance seat', err)
+        with self.assertRaisesRegex(ValueError, 'wiped registry'):
+            with seats._edit() as (raw, _):
+                raw.clear()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(seats.governance(), 'name:control')
+
+    def test_empty_or_missing_registry_ignores_invalid_history_and_review_items(self):
+        store.ensure_repo()
+        path = store.path(seats.REGISTRY)
+        store.write_json(store.path(*govern.INBOX), {'items': [{'kind': 'admit-review', 'status': 'closed'}]})
+        for contents in ('{', '{"governance":"name:control","governance":""}', '{"seats":{"name:work":0}}',
+                         '[' * 2000 + ']' * 2000):
+            with self.subTest(contents=contents[:80]):
+                path.write_text(contents)
+                store.commit('fixture', paths=[path])
+                path.write_text('{}')
+                self.assertEqual(seats.registry()['seats'], {})
+                path.unlink()
+                self.assertEqual(seats.registry()['seats'], {})
+
+    def test_registry_skips_history_with_invalid_utf8(self):
+        store.ensure_repo()
+        path = store.path(seats.REGISTRY)
+        healthy = {'seats': {'name:work': {}}}
+        store.write_json(path, healthy)
+        store.commit('valid registry fixture', paths=[path])
+        path.write_bytes(b'{"seats": {"name:work": {"duty": "\xff"}}}')
+        store.commit('invalid UTF-8 registry fixture', paths=[path])
+
+        store.write_json(path, healthy)
+        code, out, err = self.cli('doctor')
+        self.assertEqual(code, 0, out + err)
+        path.write_text('{}')
+        with self.assertRaisesRegex(seats.RegistryError, 'missing local registry entries: seat name:work'):
+            seats.registry()
+
+    def test_upgrade_detects_an_empty_legacy_import_install(self):
+        from agentkit import config
+
+        # Captured from SessionStart using git archive HEAD before the upgrade.
+        legacy = load('legacy-import-registry.json')
+        source = self.tmp / 'windows.json'
+        store.write_json(source, {'control': {}, 'work': {}})
+        self.policy(governance_seat='control', seat_registry_import=str(source))
+        store.ensure_repo()
+        store.write_json(store.path('config.json'), legacy['config'])
+        path = store.path(seats.REGISTRY)
+        registry = legacy['registry']
+        directory = f'dir:{self.project.resolve()}'
+        registry['seats'][directory] = registry['seats'].pop('dir:PROJECT')
+        store.write_json(path, registry)
+        store.commit('legacy fixture', paths=[path])
+        self.assertIn(directory, seats.registry()['seats'])
+        self.assertFalse(config.config().get('seat_registry_required'))
+        store.write_json(source, {})
+        path.write_text('{}')
+        with self.assertRaisesRegex(seats.RegistryError, 'wiped registry'):
+            seats.registry()
+        path.unlink()
+        with self.assertRaisesRegex(seats.RegistryError, 'missing registry'):
+            seats.registry()
+
+    def test_legacy_history_detects_independent_losses_without_required_flag(self):
+        source = self.tmp / 'windows.json'
+        self.policy(governance_seat='control', seat_registry_import=str(source))
+        store.ensure_repo()
+        directory = f'dir:{self.project.resolve()}'
+        local = {'seats': {directory: {'scope': [str(self.project)]}},
+                 'pending': {'name:waiting': {'session': 'waiting'}}}
+        path = store.path(seats.REGISTRY)
+        store.write_json(path, local)
+        store.commit('last usable fixture', paths=[path])
+        store.write_json(path, {'seats': {directory: {'unknown': True}}})
+        store.commit('malformed fixture', paths=[path])
+        self.assertFalse(config.config().get('seat_registry_required'))
+        self.assertFalse(store.state(seats.IMPORT_CACHE).exists())
+
+        store.write_json(source, {'work': {}})
+        path.write_text('{}')
+        with self.assertRaisesRegex(seats.RegistryError, 'missing or invalid imported governance seat name:control') as err:
+            seats.registry()
+        self.assertEqual(err.exception.path, source.resolve())
+
+        store.write_json(source, {'control': {}, 'work': {}})
+        for raw, lost in (({'pending': local['pending']}, f'seat {directory}'),
+                          ({'seats': local['seats']}, 'pending name:waiting')):
+            with self.subTest(lost=lost):
+                store.write_json(path, raw)
+                with self.assertRaises(seats.RegistryError) as err:
+                    seats.registry()
+                self.assertIn(lost, str(err.exception))
+        store.write_json(path, local)
+        self.assertIn(directory, seats.registry()['seats'])
+        store.write_json(source, {'work': {}})
+        with_local_governance = dict(local, seats={**local['seats'], 'name:control': {}})
+        for raw in (local, with_local_governance):
+            store.write_json(path, raw)
+            with self.assertRaisesRegex(seats.RegistryError, 'imported governance seat name:control'):
+                seats.registry()
+
+    def test_bad_import_keeps_cached_scope_and_reports_the_source(self):
+        source = self.tmp / 'windows.json'
+        data = {'control': {}, 'work': {'scope': [str(self.project)]}}
+        store.write_json(source, data)
+        self.policy(governance_seat='control', seat_registry_import=str(source), scope_temp=[])
+        store.write_json(store.path(seats.REGISTRY), {'seats': {f'dir:{self.tmp / "other"}': {}}})
+        self.start('work')
+        outside = str(self.tmp / 'outside')
+        for contents in ('{', '[]', None):
+            with self.subTest(contents=contents):
+                if contents is None:
+                    source.unlink()
+                else:
+                    source.write_text(contents)
+                _, err, code = self.tool('Write', 'work', file_path=outside)
+                self.assertEqual(code, 2, err)
+                self.assertIn('AK-seat-scope', err)
+                self.assertEqual(self.tool('Write', 'work', file_path=str(self.project / 'allowed'))[2], 0)
+                code, out, err = self.cli('doctor')
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(str(source.resolve()), out)
+                self.assertIn('using the last valid import', out)
+
+        replacement = self.tmp / 'replacement.json'
+        self.policy(seat_registry_import=str(replacement))
+        replacement.write_text('[]')
+        with self.assertRaises(seats.RegistryError) as raised:
+            seats.registry()
+        self.assertEqual(raised.exception.path, replacement.resolve())
+        _, err, code = self.tool('Write', 'work', file_path=outside)
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-seat-registry', err)
+        self.assertIn(f'json.tool {replacement.resolve()}', err)
+        self.assertNotIn('restore --source=', err)
+
+    def test_invalid_imported_window_is_skipped_and_other_windows_keep_working(self):
+        source = self.tmp / 'windows.json'
+        store.write_json(source, {'control': {}, 'bad': {'scope': [False]}, 'work': {'scope': [str(self.project)]}})
+        self.policy(governance_seat='control', seat_registry_import=str(source), scope_temp=[])
+        self.start('work')
+        self.start('bad')
+        self.assertEqual(set(seats.registry()['seats']), {'name:control', 'name:work'})
+        path = str(self.project / 'ordinary')
+        self.assertEqual(self.tool('Write', 'work', file_path=path)[2], 0)
+        _, err, code = self.tool('Write', 'bad', file_path=path)
+        self.assertEqual(code, 2, err)
+        self.assertIn('invalid registry import', err)
+        code, out, err = self.cli('doctor')
+        self.assertEqual(code, 1, out + err)
+        self.assertIn(f'{source.resolve()}: name:bad: invalid scope', out)
+
+    def test_import_cache_keeps_last_jointly_valid_snapshot(self):
+        seats.set_governance('name:control')
+        seats.admit('name:lead', lead=True)
+        source = self.tmp / 'windows.json'
+        self.policy(seat_registry_import=str(source))
+        store.write_json(source, {'lead': {'duty': 'valid duty'}})
+        self.assertEqual(seats.registry()['seats']['name:lead']['duty'], 'valid duty')
+        cache = store.state(seats.IMPORT_CACHE)
+        previous = cache.read_bytes()
+
+        store.write_json(source, {'lead': {'tags': ['journal']}})
+        with self.assertRaisesRegex(seats.RegistryError, 'name:lead: journal must be directly under governance') as err:
+            seats.registry()
+        self.assertEqual(err.exception.path, source.resolve())
+        self.assertTrue(err.exception.imported)
+        self.assertEqual(cache.read_bytes(), previous)
+
+        store.write_json(source, {'lead': {'scope': [False]}})
+        self.assertIn('name:lead', seats.registry().invalid_imports)
+        self.assertEqual(cache.read_bytes(), previous)
+        source.write_text('{')
+        recovered = seats.registry()
+        self.assertEqual(recovered['seats']['name:lead']['duty'], 'valid duty')
+        self.assertIn('using the last valid import', recovered.import_issues[0])
+
+    def test_recovery_checks_read_subcommands_and_local_rules_at_pre_tool_use(self):
+        self.start('work')
+        self.policy(read_commands_extra=['pair ls', 'window_registry.py list|check|pending', 'legacy-pair'])
+        store.write_text(store.path('rules', 'legacy.py'), """
+def check(event, ctx):
+    if event['tool'].get('command') == 'legacy-pair change' and not ctx['governance']:
+        return 'legacy change needs governance'
+
+RULES = [dict(id='LOCAL-legacy', check=check)]
+""")
+        store.write_text(store.path('rules', 'private.md'), """---
+name: LOCAL-private
+when:
+  event: shell
+  match: ^pair ls private$
+action: block
+---
+Private window list.
+""")
+        store.path(seats.REGISTRY).write_text('{')
+        for command in ('pair ls', 'window_registry.py list', 'window_registry.py check item',
+                        'window_registry.py pending', 'legacy-pair ls', 'git remote -v',
+                        'git remote --verbose get-url origin'):
+            with self.subTest(command=command):
+                self.assertEqual(self.tool('Bash', 'work', command=command), ('', '', 0))
+        for command, rule in (('pair change', 'AK-seat-registry'), ('pair', 'AK-seat-registry'),
+                              ('window_registry.py update item', 'AK-seat-registry'),
+                              ('git remote -v add x url', 'AK-seat-registry'),
+                              ('legacy-pair change', 'LOCAL-legacy'), ('pair ls private', 'LOCAL-private')):
+            with self.subTest(command=command):
+                _, err, code = self.tool('Bash', 'work', command=command)
+                self.assertEqual(code, 2, err)
+                self.assertIn(rule, err)
+
+    def test_unreadable_registry_allows_diagnosis_and_blocks_writes(self):
+        self.start('control')
+        seats.set_governance('name:control')
+        self.policy(read_commands_extra=['touch', 'custom-inspect'])
+        path = store.path(seats.REGISTRY)
+        target = shlex.quote(str(self.project / 'outside'))
+        home = shlex.quote(str(self.home()))
+        for contents, reason in (('{', 'Expecting property name'),
+                                 ('{"seats": []}', 'invalid seats'),
+                                 ('{"seats": {}, "pending": {}}', 'wiped registry')):
+            with self.subTest(reason=reason):
+                path.write_text(contents)
+                self.assertEqual(self.tool('Read', file_path=str(path)), ('', '', 0))
+                self.assertEqual(self.tool('AskUserQuestion', questions=[]), ('', '', 0))
+                for read in (f'cat {shlex.quote(str(path))}', f'git -C {home} log --oneline -- seats.json | head -5',
+                             'agent-kit seat list', 'agent-kit inbox list', 'agent-kit inbox show I-0001',
+                             'agent-kit off --all', 'agent-kit on --all', 'custom-inspect input.txt', 'LC_ALL=C sort input.txt',
+                             'env LC_ALL=C sort input.txt', 'command cat input.txt',
+                             'agent-kit doctor && agent-kit status', f'{shlex.quote(str(store.REPO / "bin/agent-kit"))} status'):
+                    self.assertEqual(self.tool('Bash', command=read), ('', '', 0), read)
+                for write in (f'touch {target}', f'sed -i.bak s/a/b/ {target}', f'sed -I.bak s/a/b/ {target}',
+                              f'agent-kit seat list > {target}', 'sudo cat input.txt', 'env PATH=/tmp sort input.txt',
+                              f'agent-kit doctor && touch {target}', f'agent-kit status | tee {target}',
+                              f'git -C {home} restore --source=HEAD --worktree -- seats.json',
+                              f'agent-kit off --all > {target}', 'agent-kit seat admit worker',
+                              'agent-kit seat governance --clear', 'agent-kit inbox close I-0001',
+                              'env AGENT_KIT_HOME=/tmp/other agent-kit seat list'):
+                    _, err, code = self.tool('Bash', command=write)
+                    self.assertEqual(code, 2, write)
+                    self.assertIn('AK-seat-registry', err)
+                _, err, code = self.tool('Write', file_path=str(self.project / 'outside'))
+                self.assertEqual(code, 2, err)
+                for part in (reason, 'agent-kit doctor', 'agent-kit status', 'git -C', 'restore --source=REVISION',
+                             'agent-kit seat list'):
+                    self.assertIn(part, err)
+                for command in (('doctor',), ('status',), ('seat', 'admit', 'worker')):
+                    code, out, err = self.cli(*command, env={'CLAUDE_CODE_SESSION_ID': 'control'})
+                    self.assertEqual(code, 1, out + err)
+                    self.assertIn(reason, out + err)
+                self.assertEqual(path.read_text(), contents)
+
+    def test_unreadable_registry_keeps_private_reads_blocked(self):
+        store.write_text(store.path(seats.REGISTRY), '{')
+        for target, rule in ((store.path('domains', 'd-other', 'note.md'), 'AK-governance-files'),
+                             (store.path('seats', 'other', 'note.md'), 'AK-governance-files'),
+                             (self.project / 'private-key.pem', 'AK-private-key')):
+            store.write_text(target, 'fixture')
+            alias = self.project / 'alias.txt'
+            alias.symlink_to(target)
+            for path in (target, alias):
+                with self.subTest(path=path):
+                    for tool, args in (('Read', {'file_path': str(path)}),
+                                       ('Bash', {'command': f'cat {shlex.quote(str(path))}'})):
+                        _, err, code = self.tool(tool, **args)
+                        self.assertEqual(code, 2, err)
+                        self.assertIn(rule, err)
+            alias.unlink()
+        for part in ('domains', 'seats'):
+            _, err, code = self.tool('Grep', path=str(self.home()), pattern='fixture')
+            self.assertEqual(code, 2, err)
+            self.assertIn('AK-governance-files', err)
+            _, err, code = self.tool('Bash', command=f'ls {shlex.quote(str(self.home() / part))}')
+            self.assertEqual(code, 2, err)
+            self.assertIn('AK-governance-files', err)
+        _, err, code = self.tool('Bash', command=f'git -C {shlex.quote(str(self.home()))} stash show -p')
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-governance-files', err)
+
+    def test_cli_recovery_lists_available_data_and_requires_governance_to_pause(self):
+        store.ensure_repo()
+        seats.set_governance('name:control')
+        self.start('control')
+        self.start('work')
+        own = govern.add('proposal', 'own item', 'name:work')
+        other = govern.add('proposal', 'private item', 'name:other')
+        path = store.path(seats.REGISTRY)
+        path.write_text('{')
+        work = {'CLAUDE_CODE_SESSION_ID': 'work'}
+        control = {'CLAUDE_CODE_SESSION_ID': 'control'}
+        store.write_json(store.state('paused.json'), {'sessions': ['control']})
+        for args, env, marker in ((('seat', 'list'), work, 'name:work'), (('inbox', 'list'), work, own),
+                                  (('inbox', 'show', own), work, 'own item'),
+                                  (('inbox', 'show', other), control, 'private item')):
+            code, out, err = self.cli(*args, env=env)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn(marker, out)
+            self.assertIn('registry is unavailable', err)
+            if env == work:
+                self.assertNotIn('private item', out)
+        self.assertEqual(self.cli('inbox', 'show', other, env=work)[0], 1)
+        quote = 'Please pause all rules now'
+        self.run_hook('claude', self.claude('UserPromptSubmit', 'work', prompt=quote))
+        self.assertEqual(self.cli('off', '--all', '--quote', quote, env=work)[0], 1)
+        self.assertEqual(self.cli('off', '--all', '--quote', quote, env=control)[0], 1)
+        self.run_hook('claude', self.claude('UserPromptSubmit', 'control', prompt=quote))
+        for kind, args, expected in (('Read', {'file_path': 'ordinary'}, 0), ('Write', {'file_path': 'ordinary'}, 2),
+                                     ('Read', {'file_path': str(self.home() / 'seats/other/note.md')}, 2)):
+            self.assertEqual(self.tool(kind, **args)[2], expected)
+        self.assertEqual(self.cli('off', '--all', '--quote', quote, env=control)[0], 0)
+        resume = 'Please resume all rules now'
+        self.run_hook('claude', self.claude('UserPromptSubmit', 'control', prompt=resume))
+        self.assertEqual(self.cli('on', '--all', '--quote', resume, env=control)[0], 0)
+        self.assertFalse(store.read_json(store.state('paused.json'))['all'])
+        self.assertEqual(path.read_text(), '{')
+
+    def test_terminal_pause_resume_and_uninstall_are_independent_of_registry(self):
+        from agentkit import cli, install
+
+        self.start('control')
+        store.write_text(store.path(seats.REGISTRY), '{')
+        with mock.patch.object(cli, 'human', return_value=True), mock.patch('builtins.print'), \
+                mock.patch.object(install, 'uninstall', return_value=[]) as uninstall, \
+                mock.patch.object(seats, 'registry', side_effect=AssertionError('registry must not be read')), \
+                mock.patch.object(seats, '_load', side_effect=AssertionError('registry must not be read')):
+            self.assertEqual(cli.main(['off', '--all']), 0)
+            self.assertTrue(store.read_json(store.state('paused.json'))['all'])
+            before = self.claude('PreToolUse', 'control', tool_name='Write', tool_input={'file_path': 'file'})
+            self.assertEqual(self.run_hook('claude', before)[2], 0)
+            self.assertEqual(cli.main(['on', '--all']), 0)
+            self.assertFalse(store.read_json(store.state('paused.json'))['all'])
+            self.assertEqual(cli.main(['uninstall']), 0)
+            uninstall.assert_called_once_with()
+        _, err, code = self.tool('Write', file_path='file')
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-seat-registry', err)
+
+    def test_cli_recovery_pause_and_resume_only_the_session_quoting_the_user(self):
+        seats.set_governance('name:control')
+        self.start('control')
+        self.start('work')
+        path = store.state('paused.json')
+        original = {'all': False, 'projects': [str(self.tmp / 'unrelated')], 'sessions': ['other']}
+        store.write_json(path, original)
+        store.path(seats.REGISTRY).write_text('{')
+        quote = 'Please pause this session now'
+        env = {'CLAUDE_CODE_SESSION_ID': 'control'}
+        self.run_hook('claude', self.claude('UserPromptSubmit', 'work', prompt=quote))
+        self.assertEqual(self.cli('off', '--quote', quote, env=env)[0], 1)
+        self.assertEqual(self.cli('off', '--quote', quote, env={'CLAUDE_CODE_SESSION_ID': 'unknown'})[0], 1)
+        self.assertEqual(store.read_json(path), original)
+        self.run_hook('claude', self.claude('UserPromptSubmit', 'control', prompt=quote))
+        code, out, err = self.cli('off', '--quote', quote, env=env)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(store.read_json(path), dict(original, sessions=['other', 'control']))
+        resume = 'Please resume this session now'
+        self.assertEqual(self.cli('on', '--quote', resume, env=env)[0], 1)
+        self.run_hook('claude', self.claude('UserPromptSubmit', 'control', prompt=resume))
+        code, out, err = self.cli('on', '--quote', resume, env=env)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(store.read_json(path), original)
+
+    def test_named_strict_scope_does_not_register_directory_sessions(self):
+        self.policy(strict=True, strict_scope='named', governance_seat='control')
+        for event, sid in (('SessionStart', 'directory-start'), ('UserPromptSubmit', 'directory-prompt')):
+            self.assertEqual(self.run_hook('claude', self.claude(event, sid, prompt='Hello'))[2], 0)
+            state = session.load(sid)
+            self.assertEqual(state['seat'], f'dir:{self.project.resolve()}')
+            self.assertEqual(state['seat_status'], 'known')
+            self.assertEqual(self.tool('Write', sid, file_path=str(self.project / 'file'))[2], 0)
+        self.assertFalse(store.path(seats.REGISTRY).exists())
+        self.assertFalse(govern.inbox()['items'])
+
+    def test_named_scope_without_strict_still_auto_registers_directory_sessions(self):
+        self.policy(strict=False, strict_scope='named')
+        for tier, cwd in ((0, self.project), (1, self.tmp / 'other-project')):
+            if tier:
+                seats.set_governance('name:control')
+                cwd.mkdir()
+            sid = f'directory-{tier}'
+            self.assertEqual(self.run_hook('claude', self.claude('SessionStart', sid, cwd, source='startup'))[2], 0)
+            self.assertIn(f'dir:{cwd.resolve()}', seats.registry()['seats'])
+        self.assertEqual([it['kind'] for it in govern.open_items()], ['admit-review'])
+
+    def test_ephemeral_paths_resolve_aliases_before_registry_reads(self):
+        real = self.tmp / 'real'
+        directory = real / 'worker-1'
+        directory.mkdir(parents=True)
+        alias = self.tmp / 'alias'
+        alias.symlink_to(real, target_is_directory=True)
+        store.write_text(store.path(seats.REGISTRY), '{')
+        with mock.patch.object(seats, 'registry', side_effect=AssertionError('ephemeral reads no registry')), \
+                mock.patch.object(seats, '_load', side_effect=AssertionError('ephemeral reads no registry')):
+            for sid, cwd, pattern in (('worker-a', alias / directory.name, real / 'worker-*'),
+                                      ('worker-b', directory, alias / 'worker-*')):
+                self.policy(strict=True, ephemeral_paths=[str(pattern)])
+                start = self.claude('SessionStart', sid, cwd, source='startup')
+                self.assertEqual(self.run_hook('claude', start), ('', '', 0))
+                self.assertTrue(session.load(sid)['ephemeral'])
+                before = self.claude('PreToolUse', sid, cwd, tool_name='Bash', tool_input={'command': 'git push --force'})
+                _, err, code = self.run_hook('claude', before)
+                self.assertEqual(code, 2, err)
+                self.assertIn('AK-force-push', err)
 
 
 class Hierarchy(Home):
@@ -1191,6 +1668,9 @@ class Hierarchy(Home):
                     self.assertEqual(self.bash(sid, f'cd {shlex.quote(str(file.parent))} && cat {file.name}')[2], want)
         self.assertEqual(self.bash('rl', 'rg confidential ' + shlex.quote(str(store.path('governance'))))[2], 2)
         self.assertEqual(self.bash('rl', 'cat ' + shlex.quote(str(store.path('governance'))) + '/*.jsonl')[2], 2)
+        stash = f'git -C {shlex.quote(str(self.home()))} stash show -p'
+        self.assertEqual(self.bash('rl', stash)[2], 2)
+        self.assertEqual(self.bash('control', stash)[2], 0)
 
     def test_work_pause_is_bound_to_its_session_even_from_another_project(self):
         self.prompt('rl', 'Please pause the rules for a moment')
@@ -1395,6 +1875,18 @@ class Hierarchy(Home):
         self.assertIn('name:auto-seat', reg['seats'])
         self.assertIn('exceeds the lead ceiling', self.denied('control', 'seat', 'admit', 'rank-child', '--name', 'changed'))
 
+    def test_policy_scope_change_leaves_the_registry_readable(self):
+        child_scope = self.rank / 'child' / 'work'
+        child_scope.mkdir(parents=True)
+        self.ok('control', 'seat', 'admit', 'rank-child', '--scope', str(child_scope))
+        self.policy(scope_extra=[str(child_scope.parent)])
+        path = store.path(seats.REGISTRY)
+        self.assertIn('name:rank-child', seats._load(path)['seats'])
+        self.assertEqual(self.bash('rank-child', 'ls')[2], 0)
+        self.assertEqual(self.write('direct', self.project / 'ordinary')[2], 0)
+        self.assertIn('exceeds the lead ceiling', self.denied('control', 'doctor'))
+        self.assertIn('exceeds the lead ceiling', self.denied('control', 'seat', 'admit', 'rank-child', '--name', 'updated'))
+
     def test_unsessioned_daily_from_registered_work_directory(self):
         directory = self.tmp / 'cron-cwd'
         directory.mkdir()
@@ -1517,7 +2009,7 @@ class Hierarchy(Home):
         child = registry['seats']['name:rank-child']
         child['parent_domian'] = child.pop('parent_domain')
         for contents, reason in ((json.dumps(registry), 'unknown seat entry keys: parent_domian'),
-                                 ('{}', 'empty seat registry'), ('\n', 'empty seat registry'),
+                                 ('{}', 'wiped registry'), ('\n', 'empty seat registry'),
                                  ('{"seats": {}, "governance": ""}', 'wiped registry')):
             with self.subTest(contents=contents):
                 path.write_text(contents)
@@ -1621,6 +2113,11 @@ class Hierarchy(Home):
         self.assertEqual(self.write('rank-child', policy_dir / 'allowed')[2], 0)
         self.assertEqual(self.write('rank-child', self.agent / 'policy' / 'denied')[2], 2)
         self.ok('control', 'doctor')
+        alias.unlink()
+        alias.symlink_to(self.agent / 'unavailable.json')
+        self.assertEqual(self.write('rank-child', policy_dir / 'still-allowed')[2], 0)
+        self.assertEqual(self.write('rank-child', self.agent / 'policy' / 'still-denied')[2], 2)
+        self.assertIn('using the last valid import', self.denied('control', 'doctor'))
 
     def test_shell_path_rules_match_globs_with_existing_and_missing_targets(self):
         folder = self.rank / 'client records'

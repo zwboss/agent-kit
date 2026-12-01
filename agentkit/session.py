@@ -77,8 +77,8 @@ def follow_binding(s, sid, reg):
 def load(sid, *, reg=None):
     from . import seats
     s = _load_state(sid)
-    if s.get('sid'):
-        reg = seats._load(store.path(seats.REGISTRY)) if reg is None else reg
+    if s.get('sid') and not s.get('ephemeral'):
+        reg = seats._load(store.path(seats.REGISTRY), include_effective=False) if reg is None else reg
         follow_rename(s, reg)
         follow_binding(s, s['sid'], reg)
     return s
@@ -100,15 +100,19 @@ def edit_binding(sid):
 
 def save(sid, s):
     from . import seats
-    s['touched'] = time.time()
     if not s.get('seat', '').startswith('name:'):
-        store.write_json(_file(sid), s)
+        save_state(sid, s)
         return
     # Publish the first session file atomically with respect to seat renames. The caller holds the session lock.
     path = store.path(seats.REGISTRY)
     with store.locked(path):
-        follow_rename(s, seats._load(path))
-        store.write_json(_file(sid), s)
+        follow_rename(s, seats._load(path, include_effective=False))
+        save_state(sid, s)
+
+
+def save_state(sid, s):
+    s['touched'] = time.time()
+    store.write_json(_file(sid), s)
 
 
 def update_seats(affected, *, renamed=None):

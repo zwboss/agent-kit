@@ -2934,6 +2934,19 @@ class Core(Home):
         self.assertTrue(runs('python3 tests/test_parity.py') and runs('npm run test') and runs('make -C b check'))
         self.assertFalse(runs("python3 - <<'EOF'\nopen('tests/test_core.py', 'w')\nEOF") or runs('grep x test_a.py'))
 
+    def test_sed_in_place_flags_share_read_only_and_write_targets(self):
+        from agentkit import rules, shell
+
+        for opts in ('-I.bak', '-I .bak', "-I ''", '-ni.bak', '-i', "-i ''", '--in-place', '--in-place=.bak', '--in-pla'):
+            cmd = f"sed {opts} -e 's/a/b/' ordinary.txt"
+            with self.subTest(cmd=cmd):
+                self.assertFalse(rules.read_only(cmd))
+                self.assertEqual(shell.write_targets(shell.commands(cmd)[0], str(self.project)),
+                                 [str((self.project / 'ordinary.txt').resolve())])
+        cmd = "sed -e's/a/inside/' ordinary.txt"
+        self.assertTrue(rules.read_only(cmd))
+        self.assertEqual(shell.write_targets(shell.commands(cmd)[0], str(self.project)), [])
+
     def test_frontmatter_comments_indentation_and_line_ends(self):
         from agentkit import front
         fm, body = front.parse('---\r\nname: x   # slug\r\nwhen:\r\n    event: shell\r\n    conditions:\r\n'

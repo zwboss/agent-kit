@@ -553,12 +553,12 @@ def read_rule(p):
     return spec
 
 
-def rule_specs(directory, domain=''):
+def rule_specs(directory, domain='', *, managed=False):
     """Read each rule independently so a malformed entry does not affect its neighbors."""
     out = []
     for p in notes(directory):
         try:
-            spec = read_rule(p)
+            spec = read_rule(store.managed_path(p, directory) if managed else p)
             if spec is not None:
                 out.append(spec)
         except Exception as exc:  # one entry that cannot be read never takes the others down

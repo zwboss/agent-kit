@@ -11,7 +11,7 @@ from .i18n import t
 
 
 def structural_issues(reg, actor=None):
-    issues = []
+    issues = list(getattr(reg, 'import_issues', ()))
     entries = reg['seats']
     conflicts = []
     for seat, child in entries.items():
@@ -34,7 +34,7 @@ def structural_issues(reg, actor=None):
 
 
 def lines(cwd=None, registry=None, issues=None, *, actor=None):
-    registry = seats.registry() if registry is None else registry
+    registry = seats.registry(cache_import=False) if registry is None else registry
     issues = structural_issues(registry, actor) if issues is None else issues
     visible_domains = rules.visible_domains(actor, registry)
     domain_mode = seats.has_domains(registry)
@@ -80,7 +80,7 @@ def lines(cwd=None, registry=None, issues=None, *, actor=None):
     for r in catalog:
         cover = ', '.join(f'{n}={rules.coverage(r, n)}' for n in hs) or rules.coverage(r, 'claude')
         out.append(f'  {r.id:24} {r.action:7} {r.source:16} {cover}')
-    fails = rules.self_test(catalog)
+    fails = rules.self_test(catalog, registry=registry)
     out.append(('OK ' if not fails else '!! ') + t('doctor.selftest', n=len(fails)))
     for r, e, ex in fails[:10]:
         out.append(f'   - {r} want={e} {ex}')
@@ -137,10 +137,12 @@ def lines(cwd=None, registry=None, issues=None, *, actor=None):
             at = heard.get(seat, 0)
             stamp = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(at)) if at else ''
             ok = bool(at) and stamp >= since
-            scope = seats.scope(seat)
+            entry = reg.get(seat, {})
+            scope = entry.get('scope', [])
+            read_scope = entry.get('read_scope', [])
             out.append(f"  {'OK' if ok else '..'} {seats.label(seat, reg):28} {stamp or '-':19} "
                        + (t('doctor.scope', dirs=', '.join(scope)) if scope else t('doctor.no-scope'))
-                       + (t('doctor.read-scope', dirs=', '.join(seats.read_scope(seat))) if seats.read_scope(seat) else ''))
+                       + (t('doctor.read-scope', dirs=', '.join(read_scope)) if read_scope else ''))
     out.append('')
     out.append(t('doctor.sessions'))
     for s in recent_sessions(actor=actor, reg=registry):
@@ -153,8 +155,8 @@ def lines(cwd=None, registry=None, issues=None, *, actor=None):
     items = [item for item in govern.open_items() if govern.allowed(actor, item, reg=registry)]
     out.append('')
     out.append(t('doctor.inbox', n=len(items), b=sum(1 for x in items if x.get('blocking'))))
-    gov = seats.governance()
-    out.append(t('doctor.tier', tier=seats.tier(), gov=seats.label(gov, reg) if gov else '-'))
+    gov = seats.governance_of(registry)
+    out.append(t('doctor.tier', tier=2 if seats.strict() else int(bool(gov)), gov=seats.label(gov, reg) if gov else '-'))
     return out
 
 
@@ -168,10 +170,18 @@ def recent_sessions(n=10, *, actor=None, reg=None):
 
 def main(cwd=None, *, actor=None):
     try:
-        registry = seats.registry()
+        registry = seats.registry(cache_import=False)
     except seats.RegistryError as exc:
-        print(f'!! {exc}')
+        print(f'!! {exc}\n{seats.recovery_message(exc)}')
         return 1
+    if actor is not None:
+        from . import session
+        seat, sid = actor
+        if seat and sid:
+            state = session.load(sid, reg=registry)
+            if state.get('sid') == sid and not state.get('ephemeral'):
+                seat = state.get('seat', '')
+        actor = seats.canonical_seat(seat, registry), sid
     issues = structural_issues(registry, actor)
     print('\n'.join(lines(cwd, registry, issues, actor=actor)))
     return int(bool(issues))

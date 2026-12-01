@@ -421,6 +421,11 @@ def global_rule_list():
     return memory_rules(memory.global_rules(), 'global')
 
 
+def local_rule_list():
+    from . import memory
+    return memory_rules(memory.rule_specs(config.user_rules_dir(), managed=True), 'local')
+
+
 def memory_rules(specs, source):
     """Load each entry and apply its confirmation and health state."""
     from . import govern
@@ -479,7 +484,8 @@ def all_rules(*, domains=(), executable=True):
     """Built-in rules, the rules in global memory, the enabled packs, and the user's rule scripts."""
     pol = config.policy()
     rules = builtin()
-    for part in (global_rule_list, pack_rules, scripts) if executable else (global_rule_list, pack_rules):
+    loaders = (global_rule_list, local_rule_list, pack_rules)
+    for part in (*loaders, scripts) if executable else loaders:
         try:
             rules += part()
         except Exception as exc:
@@ -562,13 +568,13 @@ def run(e, ctx, rules=None):
     return blocks, reminders, trials
 
 
-def self_test(rules=None, only=None, *, domains=None):
+def self_test(rules=None, only=None, *, domains=None, registry=None):
     """Run every enabled rule's examples (or only the rules named in `only`). Returns the failures:
     (rule, expected, example)."""
     from . import builtin as b
     dynamic = b.dynamic_examples()
     failures = []
-    for r in rules if rules is not None else all_rules(domains=active_domains() if domains is None else domains):
+    for r in rules if rules is not None else all_rules(domains=active_domains(registry) if domains is None else domains):
         if r.action == 'off' or (only is not None and r.id not in only):
             continue
         if r.domain and getattr(r, 'broken', ''):
@@ -576,11 +582,11 @@ def self_test(rules=None, only=None, *, domains=None):
         elif hasattr(r, 'failures'):
             failures += r.failures
         else:
-            failures += example_failures(r, dynamic.get(r.id, r.examples))
+            failures += example_failures(r, dynamic.get(r.id, r.examples), registry=registry)
     return failures
 
 
-def example_failures(rule, examples):
+def example_failures(rule, examples, *, registry=None):
     failures = []
     for ev, expect in examples:
         e = dict(ev)
@@ -590,7 +596,7 @@ def example_failures(rule, examples):
         ctx = {'seat': e.get('seat', 'name:self-test'), 'tier': e.get('tier', 0), 'tags': e.get('tags', []),
                'governance': e.get('governance', True), 'registered': e.get('registered', True),
                'project': e.get('project', ''), 'state': e.get('state', {}), 'self_test': True,
-               'domain': rule.domain}
+               'domain': rule.domain, 'registry': registry}
         try:
             got = bool(call(rule, e, ctx))
         except RULE_ERRORS as exc:

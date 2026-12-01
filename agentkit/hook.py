@@ -26,6 +26,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import traceback
@@ -49,21 +50,30 @@ def heartbeat(harness, event, ms):
         h.setdefault(harness, {})[event or 'unknown'] = {'at': store.now(), 'ms': round(ms)}
 
 
+def unseated_context(e, s):
+    """Keep managed-file protections for events with no trusted seat identity."""
+    return {'seat': '', 'session': e.get('session', ''), 'registry': {'governance': '', 'seats': {}},
+            'domain': '', 'domain_epoch': '', 'tier': 2 if seats.strict() else 1, 'tags': [], 'governance': False,
+            'registered': True, 'project': s.get('project', ''), 'state': s, 'harness': e['harness'],
+            'ephemeral': True, 'cwd': e.get('cwd', ''), 'commit': []}
+
+
 def context(e, s, *, reg=None, resolve_identity=True):
+    if s.get('ephemeral') or (resolve_identity and seats.identify_ephemeral(e, s)):
+        return unseated_context(e, s)
+    sid = e.get('session', '')
     reg = seats.registry() if reg is None else reg
+    session.follow_rename(s, reg)
     if resolve_identity:
         seats.identify(e, s, reg=reg)
-    eph = bool(s.get('ephemeral'))
-    sid = e.get('session', '')
-    session.follow_rename(s, reg)
     seat = s['seat']
     tier = 2 if seats.strict() else int(bool(seats.governance_of(reg)))
-    gov = not eph and seats.authorize(seat, sid, 'govern', reg=reg)
+    gov = seats.authorize(seat, sid, 'govern', reg=reg)
     domain, epoch = seats.membership(seat, sid, reg)
     return {'seat': seat, 'session': sid, 'registry': reg, 'domain': domain, 'domain_epoch': epoch, 'tier': tier,
             'tags': reg['seats'].get(seat, {}).get('tags', []), 'governance': gov,
-            'registered': eph or seats._registered(reg, seat, sid), 'project': s.get('project', ''),
-            'state': s, 'harness': e['harness'], 'ephemeral': eph, 'cwd': e.get('cwd', ''), 'commit': []}
+            'registered': seats._registered(reg, seat, sid), 'project': s.get('project', ''),
+            'state': s, 'harness': e['harness'], 'ephemeral': False, 'cwd': e.get('cwd', ''), 'commit': []}
 
 
 def judge(seat, cwd, command='', write='', text='', harness='claude', session_id=''):
@@ -1035,6 +1045,87 @@ def run_ephemeral(e, s, ctx):
     return {}
 
 
+def recovery_shell_prefix_safe(c):
+    from . import cli, shell
+    if c.argv and c.original[-len(c.argv):] != c.argv:
+        return False  # a wrapper can reinterpret the original arguments
+    prefix = c.original[:-len(c.argv)] if c.argv else c.original
+    sensitive = ('AGENT_KIT_', 'GIT_', 'LD_', 'DYLD_', 'PYTHON', 'PERL', 'RUBY', 'BASH_FUNC_')
+    identity = {'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'IFS', 'ENV', 'BASH_ENV', 'ZDOTDIR', 'CDPATH',
+                'PAGER', 'LESSOPEN', 'LESSCLOSE', 'NODE_OPTIONS', 'RIPGREP_CONFIG_PATH', *cli.AGENT_ENV}
+    for i, arg in enumerate(prefix):
+        if re.match(r'^[A-Za-z_]\w*=', arg):
+            name = arg.partition('=')[0]
+            if name in identity or name.startswith(sensitive):
+                return False
+        elif arg in shell.KEYWORDS or arg in ('env', 'command', 'exec', 'builtin', 'time', 'nice', 'timeout'):
+            continue
+        elif i and ((prefix[i - 1] == 'env' and arg == '--') or
+                    (prefix[i - 1] == 'timeout' and re.fullmatch(r'\d+(?:\.\d+)?[smhd]?', arg))):
+            continue
+        else:
+            return False
+    return True
+
+
+def registry_recovery_allowed(e):
+    """Use only recognized reads and the registry CLI when seat permissions are unavailable."""
+    from . import shell
+    tool = e.get('tool') or {}
+    if tool.get('kind') == 'read' or tool.get('name') in adapters.QUESTION_TOOLS[e['harness']]:
+        return True
+    if tool.get('kind') != 'shell':
+        return False
+    extra_reads = builtin.extra_reads()
+    for c in shell.commands(tool.get('command', '')):
+        # Wrappers can replace the CLI's environment, and here-documents can execute substitutions.
+        if c.opaque or c.bodies or not recovery_shell_prefix_safe(c):
+            return False
+        if c.argv and c.argv[0] != c.name:
+            executable = str(store.REPO / 'bin' / 'agent-kit') if c.name == 'agent-kit' else shutil.which(c.name)
+            if not os.path.isabs(c.argv[0]) or not executable or os.path.realpath(c.argv[0]) != os.path.realpath(executable):
+                return False
+        sub = c.argv[1:3] if c.name == 'agent-kit' else []
+        if sub[:1] in (['off'], ['on']):
+            if shell.redirect_targets(c, e.get('cwd', '')):
+                return False
+        elif (sub == ['rules', 'test'] or not shell.simple_read_only(c, extra_reads)
+              or shell.write_targets(c, e.get('cwd', ''))):
+            return False
+    return True
+
+
+def render_registry_failure(ad, e, exc, *, saved_state=None):
+    if e['event'] == 'before_tool' and registry_recovery_allowed(e):
+        ctx = unseated_context(e, {})
+        ctx['registry_unavailable'] = True
+        key = builtin.private_key(e, ctx)
+        if key:
+            return ad.render(e, {'block': [('AK-private-key', key)]})
+        protected = builtin.scoped_reads(e, ctx)
+        if protected:
+            return ad.render(e, {'block': [('AK-governance-files', protected)]})
+        catalog = [rule for rule in rules.all_rules() if rule.source != 'builtin']
+        blocks, reminders, trials = rules.run(e, ctx, rules=catalog)
+        for action, hits in (('block', blocks), ('remind', reminders), ('trial', trials)):
+            for rule, msg in hits:
+                rules.log_block(e, ctx, rule, action, msg)
+        if saved_state is not None and reminders:
+            state_key, s = saved_state
+            for rule, msg in reminders:
+                session.queue(s, f'[{rule}] {msg}')
+            session.save_state(state_key, s)
+        return ad.render(e, {'block': blocks})
+    text = f'{exc}\n' + seats.recovery_message(exc)
+    if e['event'] == 'before_tool':
+        return ad.render(e, {'block': [('AK-seat-registry', text)]})
+    if e['event'] in ('user_turn', 'session_start', 'pre_invocation', 'step'):
+        if e['event'] == 'pre_invocation':
+            e['event'] = 'user_turn'
+        return ad.render(e, {'inject': [text]})
+    return '', text + '\n', 0
+
+
 def handle(harness, data):
     """Run the core on one payload. Returns (stdout, stderr, exit code)."""
     started = time.time()
@@ -1045,14 +1136,7 @@ def handle(harness, data):
     try:
         return run_event(harness, ad, e, started)
     except seats.RegistryError as exc:
-        text = str(exc)
-        if e['event'] == 'before_tool':
-            return ad.render(e, {'block': [('AK-seat-registry', text)]})
-        if e['event'] in ('user_turn', 'session_start', 'pre_invocation', 'step'):
-            if e['event'] == 'pre_invocation':
-                e['event'] = 'user_turn'
-            return ad.render(e, {'inject': [text]})
-        return '', text + '\n', 0
+        return render_registry_failure(ad, e, exc)
 
 
 def run_event(harness, ad, e, started):
@@ -1062,13 +1146,13 @@ def run_event(harness, ad, e, started):
     state_key = (sid, agent_id) if agent_id else sid
     store.ensure_repo()
     with session.lock(sid):
-        reg = seats.registry()
-        s = session.load(state_key, reg=reg)
-        parent = session.load(sid, reg=reg) if agent_id else {}
+        s = session._load_state(state_key)
+        known_session = bool(sid and s.get('sid') == sid)
+        parent = session._load_state(sid) if agent_id else {}
         parent_turn = parent.get('turn_id') or parent.get('turn_start')
         if agent_id:
             if not s.get('sid'):
-                s.update({key: parent[key] for key in ('seat', 'project', 'ephemeral') if key in parent})
+                s.update({key: parent[key] for key in ('seat', 'project', 'ephemeral', 'seat_binding') if key in parent})
             if event == 'subagent_start' or 'parent_turn' not in s:
                 s['parent_turn'] = parent_turn
         new = not s.get('sid') and event == 'session_start' and e.get('reason') not in ('resume', 'compact')
@@ -1077,11 +1161,32 @@ def run_event(harness, ad, e, started):
         if e.get('transcript'):
             s['transcript'] = e['transcript']  # where governance reads what this window said
         adapters.normalize(e)
-        ctx = context(e, s, reg=reg)
+        if not s.get('project'):
+            s['project'] = seats.project_root(e.get('cwd'))
+        pause = paused(s['project'], sid)
+        remember_consent = event in ('user_turn', 'pre_invocation') and (e.get('prompt') != s.get('prompt') or
+                          e.get('turn_id') and e['turn_id'] != s.get('turn_id'))
+        if pause and remember_consent:
+            begin_turn(e, s)  # `agent-kit on --quote` must still find the user's words
+        try:
+            if pause == 'project':
+                seats.identify_ephemeral(e, s)
+                ctx = unseated_context(e, s)
+            else:
+                ctx = context(e, s)
+        except seats.RegistryError as exc:
+            if remember_consent and known_session:
+                if not pause:
+                    begin_turn(e, s)
+                session.save_state(state_key, s)
+            return render_registry_failure(ad, e, exc, saved_state=(state_key, s) if known_session else None)
         for warning in config.policy_warnings():
             if session.once(s, 'policy:' + warning):
                 session.queue(s, warning)
         if not ctx['ephemeral']:
+            if parent.get('sid') and not parent.get('ephemeral'):
+                session.follow_rename(parent, ctx['registry'])
+                session.follow_binding(parent, sid, ctx['registry'])
             epoch = ctx['domain_epoch']
             turn = s.get('j')
             if turn and (turn['seat'], turn.get('domain', ''), turn.get('domain_epoch', '')) != (
@@ -1090,7 +1195,6 @@ def run_event(harness, ad, e, started):
             session.update_domain(s, ctx['domain'], epoch, new=new)
             if event not in ('user_turn', 'subagent_start', 'subagent_stop') and e.get('turn_id') and e['turn_id'] != s.get('turn_id'):
                 begin_turn(e, s)  # a tool or Stop can be the first event observed for this turn
-        pause = paused(ctx['project'], sid)
         if event == 'subagent_stop':
             jot(journal.close, s, 'done', e.get('reply', ''))
             r = {}
@@ -1098,13 +1202,11 @@ def run_event(harness, ad, e, started):
             r = {}
         elif pause:
             r = {}
-            if e['event'] in ('user_turn', 'pre_invocation') and (e.get('prompt') != s.get('prompt') or
-                    e.get('turn_id') and e['turn_id'] != s.get('turn_id')):
-                begin_turn(e, s)  # `agent-kit on --quote` must still find the user's words
             if e['event'] == 'before_tool':  # what would have been blocked is still recorded
                 boundaries = {'AK-internal-files', 'AK-governance-files', 'AK-seat-scope', 'AK-strict-readonly'}
                 enforced = []
-                for rule, msg in rules.run(e, ctx)[0]:
+                catalog = [r for r in rules.builtin() if r.id not in boundaries] if pause == 'project' else None
+                for rule, msg in rules.run(e, ctx, rules=catalog)[0]:
                     if pause == 'session' and rule in boundaries:
                         enforced.append((rule, msg))
                     rules.log_block(e, ctx, rule, 'block' if (rule, msg) in enforced else 'paused', msg)
@@ -1114,7 +1216,10 @@ def run_event(harness, ad, e, started):
         else:
             r = HANDLERS[e['event']](e, s, ctx)
         rendered = ad.render(e, r)
-        session.save(state_key, s)
+        if pause == 'project':
+            session.save_state(state_key, s)
+        else:
+            session.save(state_key, s)
         if (agent_id and ctx.get('todo_written') and parent_turn and s.get('parent_turn') == parent_turn
                 and not parent['touched_todo']):
             parent['touched_todo'] = True

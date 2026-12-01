@@ -58,11 +58,11 @@ def sections(path):
 def seat_for(section):
     """The registered window a section belongs to; an unknown one goes to governance."""
     from . import seats
-    reg = seats.registry()
+    reg = seats.registry(cache_import=False)
     seat = f'name:{section}'
     if seat in reg['seats']:
         return seat, ''
-    return (reg.get('governance') or seats.governance() or ''), section
+    return (reg['governance'] or seats.governance_of(reg)), section
 
 
 def todo_plan():

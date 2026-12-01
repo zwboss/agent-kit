@@ -39,12 +39,12 @@ def harness_context():
     return any(v in os.environ for v in AGENT_ENV)
 
 
-def caller_seat():
+def caller_seat(*, saved_only=False):
     """A harness session's identity comes only from its saved session state."""
     from . import session
     sid = caller_session()
     if sid:
-        state = session.load(sid)
+        state = session._load_state(sid) if saved_only else session.load(sid)
         return state.get('seat', '') if state.get('sid') == sid and not state.get('ephemeral') else ''
     if harness_context() or seats.ephemeral({'cwd': os.getcwd()}):
         return ''
@@ -87,8 +87,8 @@ def governs(seat):
     return seats.authorize(seat, caller_session(), 'govern')
 
 
-def caller():
-    return caller_seat(), caller_session()
+def caller(*, saved_only=False):
+    return caller_seat(saved_only=saved_only), caller_session()
 
 
 def history_actor():
@@ -143,23 +143,37 @@ def cmd_init(a):
     return 1 if any(x.startswith('!!') for x in out) else 0
 
 
-def cmd_off(a, on=False):
-    me, sid = caller()
-    l1 = seats.authorize(me, sid, 'hierarchy')
-    terminal = False
-    if not l1 and (a.all or not sid and seats.governance()):
-        terminal = human()
-        if not terminal:
-            print(t('cli.need-governance'))
+def cmd_off(a, on=False, *, terminal=False, recovery=None, session_only=False):
+    l1, sid = False, ''
+    action = 'resume' if on else 'pause'
+    action_key = 'action.resume' if on else 'action.pause'
+    if session_only:
+        from . import session
+        sid = caller_session()
+        state = session._load_state(sid) if sid else {}
+        if not sid or state.get('sid') != sid or state.get('ephemeral'):
+            raise ValueError('no registered seat for this harness session')
+        if not govern.user_said(a.quote, action=action, session=sid):
+            print(t('cli.need-user-quote', action=t(action_key)))
             return 1
-    if not terminal and not consent('resume' if on else 'pause', a.quote):
-        print(t('cli.need-user-quote', action=t('action.resume' if on else 'action.pause')))
-        return 1
+    elif not terminal:
+        me, sid = caller(saved_only=recovery is not None)
+        l1 = (seats.authorize(me, sid, 'hierarchy') if recovery is None else
+              seats.recovery_governance(recovery, me, sid))
+        if not l1 and (a.all or not sid and seats.governance()):
+            terminal = human()
+            if not terminal:
+                print(t('cli.need-governance'))
+                return 1
+        if not terminal and not consent(action, a.quote, me):
+            print(t('cli.need-user-quote', action=t(action_key)))
+            return 1
     project_control = l1 or not sid
     key = 'projects' if project_control else 'sessions'
     root = seats.project_root(os.getcwd()) if project_control else sid
     with store.update_json(store.state('paused.json')) as p:
-        p.setdefault('projects', [])
+        if not session_only:
+            p.setdefault('projects', [])
         p.setdefault('sessions', [])
         if a.all:
             p['all'] = not on
@@ -172,6 +186,12 @@ def cmd_off(a, on=False):
             if root not in p[key]:
                 p[key].append(root)
     print(t('cli.on' if on else 'cli.off', scope='all' if a.all else root))
+    return 0
+
+
+def cmd_uninstall():
+    from . import install
+    print('\n'.join(install.uninstall()))
     return 0
 
 
@@ -196,20 +216,29 @@ def cmd_propose(a):
     return 0
 
 
-def cmd_inbox(a):
-    actor = caller()
+def cmd_inbox(a, *, reg=None, recovery=False):
+    actor = caller(saved_only=recovery)
+    if a.action in (None, 'list', 'show'):
+        reg = seats.registry() if reg is None else reg
+
+    def visible(item):
+        if not recovery:
+            return govern.allowed(actor, item, reg=reg)
+        # Without the live registry, domain membership and reviewer delegation cannot be established.
+        return seats.recovery_governance(reg, *actor) or (bool(actor[0]) and item.get('seat') == actor[0]
+                and not item.get('origin_domain') and item.get('handler', 'governance') in ('governance', 'review', ''))
+
     if a.action == 'list' or not a.action:
         items = govern.open_items() if not a.all else govern.inbox()['items']
-        reg = seats.registry()
-        items = [it for it in items if govern.allowed(actor, it, reg=reg)]
+        items = [it for it in items if visible(it)]
         for it in items:
             print(f"{it['id']} [{it['kind']}]{' !' if it.get('blocking') else ''} {it['status']} {it['created'][:16]} "
-                  f"{seats.label(it['seat']) if it.get('seat') else '-'}: {it['text'][:160]}")
+                  f"{seats.label(it['seat'], reg['seats']) if it.get('seat') else '-'}: {it['text'][:160]}")
         if not items:
             print(t('cli.inbox-empty'))
         return 0
     if a.action == 'show':
-        it = next((x for x in govern.inbox()['items'] if x['id'] == a.id and govern.allowed(actor, x)), None)
+        it = next((x for x in govern.inbox()['items'] if x['id'] == a.id and visible(x)), None)
         print(json.dumps(it, ensure_ascii=False, indent=1) if it else t('inbox.no-item', id=a.id))
         return 0 if it else 1
     if a.action in ('close', 'escalate'):
@@ -266,9 +295,7 @@ def cmd_bootstrap_governance(a, sid):
     return 0
 
 
-def cmd_seat(a, bootstrap=False):
-    actor = caller()
-    me, sid = actor
+def cmd_seat(a, bootstrap=False, *, reg=None):
     if a.adopt is not None and (a.action not in ('new', 'admit') or not a.lead):
         raise ValueError('--adopt requires seat new or seat admit with --lead')
     if a.session is not None and (a.action not in ('new', 'admit') or not a.session):
@@ -276,9 +303,10 @@ def cmd_seat(a, bootstrap=False):
     if a.clear and (a.action != 'governance' or a.seat or a.name is not None):
         raise ValueError('--clear requires seat governance without a seat or --name')
     if a.action in (None, 'list'):
-        reg = seats.registry()
-        gov = seats.governance()
-        print(t('seat.list-head', gov=seats.label(gov, reg['seats']) if gov else '-', tier=seats.tier()))
+        reg = seats.registry() if reg is None else reg
+        gov = seats.governance_of(reg)
+        print(t('seat.list-head', gov=seats.label(gov, reg['seats']) if gov else '-',
+                tier=2 if seats.strict() else int(bool(gov))))
         if a.tree:
             seat_tree(reg, gov)
             return 0
@@ -289,6 +317,8 @@ def cmd_seat(a, bootstrap=False):
         for s_, v in sorted(reg.get('pending', {}).items()):
             print(f"- {seats.label(s_, reg['seats'])} [{s_}] {t('seat.pending')}: {v.get('asked') or '-'}")
         return 0
+    actor = caller()
+    me, sid = actor
     if a.action == 'propose-duty':  # a new window: the duty the user confirmed, for governance to register
         duty = a.seat or a.duty or ''
         if not duty or not consent('approve', a.quote):
@@ -964,11 +994,40 @@ def run(argv=None):
         return 0
     if a.cmd in ('doctor', 'status'):
         from . import doctor
-        return doctor.main(actor=history_actor())
+        return doctor.main(actor=caller(saved_only=True) if harness_context() else None)
+    if not harness_context():
+        if a.cmd == 'uninstall':
+            return cmd_uninstall()
+        if a.cmd in ('off', 'on') and a.all:
+            if not human():
+                print(t('cli.need-governance'))
+                return 1
+            return cmd_off(a, on=a.cmd == 'on', terminal=True)
     reading = {'doctor': None, 'status': None, 'rules': None, 'norms': ('list', 'check'), 'memory': ('list', 'lint'),
                'todo': ('list', 'lint', 'check'), 'inbox': (None, 'list', 'show'), 'error': (None, 'list'), 'seat': (None, 'list'),
                'activity': None, 'watch': None, 'journal': None, 'transcript': None, 'init': None, 'setup': None, 'uninstall': None}
-    reg = seats.registry()
+    preview = a.cmd == 'setup' or (a.cmd == 'init' and (a.plan or a.dry_run))
+    try:
+        reg = seats.registry(cache_import=not preview)
+    except seats.RegistryError as exc:
+        if a.cmd in ('off', 'on'):
+            if a.all:
+                print(f'{exc}\n{seats.recovery_message(exc)}', file=sys.stderr)
+                return cmd_off(a, on=a.cmd == 'on', recovery=seats.recovery_registry())
+            return cmd_off(a, on=a.cmd == 'on', session_only=True)
+        if (a.cmd == 'seat' and a.action in (None, 'list') or
+                a.cmd == 'inbox' and a.action in (None, 'list', 'show')):
+            print(t('cli.partial-registry', error=exc) + '\n' + seats.recovery_message(exc), file=sys.stderr)
+            partial = seats.recovery_registry()
+            if a.cmd == 'seat':
+                try:
+                    with seats._with_imports(partial) as (effective, _, _):
+                        partial = effective
+                except seats.RegistryError:
+                    pass
+                return cmd_seat(a, reg=partial)
+            return cmd_inbox(a, reg=partial, recovery=True)
+        raise
     governed = bool(seats.governance_of(reg)) or seats.strict()
     reading_only = a.cmd in reading and (reading[a.cmd] is None or getattr(a, 'action', None) in reading[a.cmd])
     needs_session = (not reading_only or a.cmd in ('daily', 'journal', 'activity', 'watch', 'transcript', 'uninstall')
@@ -994,9 +1053,7 @@ def run(argv=None):
         from . import onboarding
         return onboarding.main(a.action, a.json, a.level)
     if a.cmd == 'uninstall':
-        from . import install
-        print('\n'.join(install.uninstall()))
-        return 0
+        return cmd_uninstall()
     if a.cmd == 'daily':
         from . import daily
         print(daily.run())
@@ -1006,13 +1063,13 @@ def run(argv=None):
     if a.cmd == 'propose':
         return cmd_propose(a)
     if a.cmd == 'inbox':
-        return cmd_inbox(a)
+        return cmd_inbox(a, reg=reg)
     if a.cmd == 'error':
         if a.action == 'report' and not a.text:
             a.text = a.id or ''
         return cmd_error(a)
     if a.cmd == 'seat':
-        return cmd_seat(a, bootstrap)
+        return cmd_seat(a, bootstrap, reg=reg)
     if a.cmd in ('activity', 'watch'):
         return cmd_activity(a)
     if a.cmd == 'grant':

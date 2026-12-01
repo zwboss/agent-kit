@@ -1,0 +1,18 @@
+{
+  "revision": "b3c7cc0120c814d015cb79e79412402c4046eb81",
+  "config": {},
+  "registry": {
+    "governance": "",
+    "pending": {},
+    "retired_domains": [],
+    "seats": {
+      "dir:PROJECT": {
+        "by": "auto",
+        "duty": "",
+        "sessions": ["directory"],
+        "since": "2026-12-01",
+        "tags": []
+      }
+    }
+  }
+}

@@ -54,7 +54,7 @@ def default_harnesses():
 
 
 def load_profile(src):
-    """Copy a profile (policy.json, rules/*.py) into the data directory, and merge its config.json into the one
+    """Copy a profile (policy.json, rules/*.py and *.md) into the data directory, and merge its config.json into the one
     there: the install's own records (what it replaced, backed up and took over) must survive a second run.
     git keeps what was there."""
     src = Path(src).expanduser()
@@ -65,7 +65,9 @@ def load_profile(src):
         copied.append(store.path('policy.json'))
     if (src / 'config.json').exists():
         config.set_config(**store.read_json(src / 'config.json', {}))
-    for f in sorted((src / 'rules').glob('*.py')) if (src / 'rules').is_dir() else []:
+    for f in sorted((src / 'rules').glob('*')) if (src / 'rules').is_dir() else []:
+        if not f.is_file() or f.suffix not in ('.py', '.md'):
+            continue
         store.write_text(store.path('rules', f.name), f.read_text())
         copied.append(store.path('rules', f.name))
     config._cache.clear()
