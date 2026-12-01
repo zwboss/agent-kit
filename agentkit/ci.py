@@ -53,6 +53,7 @@ def _github_repo(url):
 def _push_args(args):
     """The remote and refspecs for a push with individually identifiable destinations."""
     remote, words = '', []
+    bulk = False
     args = iter(args)
     for arg in args:
         flag, eq, value = arg.partition('=')
@@ -60,7 +61,7 @@ def _push_args(args):
             words.extend(args)
             break
         if flag in ('--all', '--branches', '--mirror', '--tags', '--prune', '--delete', '-d'):
-            return '', None
+            bulk = True
         if flag in ('--repo', '--receive-pack', '--exec', '--push-option', '-o'):
             value = value if eq else next(args, '')
             if flag == '--repo':
@@ -69,7 +70,7 @@ def _push_args(args):
             words.append(arg)
     if not remote and words:
         remote = words.pop(0)
-    return remote, words
+    return remote, None if bulk else words
 
 
 def _default_remote(root, branch):
@@ -112,41 +113,55 @@ def _tracking_ref(specs, branch):
     return refs.pop() if len(refs) == 1 else ''
 
 
-def _reported_heads(output):
-    """Read new object IDs from Git's existing porcelain or human-readable ref updates."""
-    heads = {}
+def _reported_refs(output):
+    """Read changed and unchanged refs from existing Git output, with object IDs where available."""
+    updates, unchanged = {}, set()
     for line in output.splitlines():
         fields = line.split('\t')
-        if len(fields) == 3 and fields[0] in (' ', '+', '*'):
+        if len(fields) == 3 and fields[0] in (' ', '+', '*', '='):
             source, _, ref = fields[1].partition(':')
-            if not ref.startswith('refs/heads/'):
+            if not ref.startswith('refs/'):
                 continue
-            update = re.match(r'[0-9a-f]+\.{2,3}([0-9a-f]{4,64})(?:\s|$)', fields[2])
-            oid = update[1] if update else source if fields[0] == '*' and SHA.fullmatch(source) else ''
+            if fields[0] == '=':
+                unchanged.add(ref)
+                continue
+            summary = fields[2]
+            oid = source if fields[0] == '*' and SHA.fullmatch(source) else ''
         else:
-            update = re.match(r'^\s*(?:\+\s+)?[0-9a-f]+\.{2,3}([0-9a-f]{4,64})\s+\S+\s+->\s+(\S+)', line)
+            update = re.match(r'^\s*(?:([+*=])\s+)?(\[[^\]]+\]|[0-9a-f]+\.{2,3}[0-9a-f]+)\s+\S+\s+->\s+(\S+)', line)
             if not update:
                 continue
-            oid, ref = update.groups()
-            ref = ref if ref.startswith('refs/') else f'refs/heads/{ref}'
-        if oid:
-            heads.setdefault(ref, set()).add(oid)
-    return {ref: ids.pop() for ref, ids in heads.items() if len(ids) == 1}
+            flag, summary, ref = update.groups()
+            if flag == '=':
+                unchanged.add(ref)
+                continue
+            if not ref.startswith('refs/'):
+                if summary == '[new tag]':
+                    ref = f'refs/tags/{ref}'
+                elif summary == '[new branch]':
+                    ref = f'refs/heads/{ref}'
+            oid = ''
+        new_oid = re.match(r'[0-9a-f]+\.{2,3}([0-9a-f]{4,64})(?:\s|$)', summary)
+        updates.setdefault(ref, set()).add(new_oid[1] if new_oid else oid)
+    return {ref: ids.pop() if len(ids) == 1 else '' for ref, ids in updates.items()}, unchanged
 
 
-def _branch_pushes(root, args, reported):
+def _branch_pushes(root, args, reported, unchanged):
     remote, specs = _push_args(args)
-    if specs is None:
-        return
     branch = _git(root, 'symbolic-ref', '-q', 'HEAD')
     fetch_remote = ''
     if not remote or not specs:
         default_remote, fetch_remote = _default_remote(root, branch)
         remote = remote or default_remote
     urls = _git(root, 'remote', 'get-url', '--push', '--all', '--', remote).splitlines()
-    if len(urls) != 1:
+    repo = _github_repo(urls[0]) if len(urls) == 1 else ''
+    tags = {ref for ref in reported if ref.startswith('refs/tags/')}
+    for ref in tags:
+        yield dict(root=root, remote=remote, ref=ref, repo=repo, sha='')
+    if specs is None or len(urls) != 1:
+        if tags and set(reported) - tags:
+            yield dict(root=root, remote='', ref='', repo='', sha='')
         return
-    repo = _github_repo(urls[0])
     specs = specs or _git(root, 'config', '--get-all', f'remote.{remote}.push').splitlines()
     if not specs:
         spec = _default_spec(root, branch, remote, fetch_remote)
@@ -157,11 +172,19 @@ def _branch_pushes(root, args, reported):
     for spec in specs:
         source, _, dest = spec.lstrip('+').partition(':')
         dest = dest or (branch if source == 'HEAD' else source)
+        if dest.startswith('refs/tags/'):
+            short = dest.removeprefix('refs/tags/')
+            if dest not in tags and dest not in unchanged and (short in reported or not reported and short not in unchanged):
+                yield dict(root=root, remote=remote, ref=dest, repo=repo, sha='')
+            continue
         if not source or not dest or '*' in spec or (dest.startswith('refs/') and not dest.startswith('refs/heads/')):
             yield dict(root=root, remote='', ref='', repo='', sha='')
             continue
         ref = dest if dest.startswith('refs/heads/') else f'refs/heads/{dest}'
-        oid = reported.get(ref)
+        short = ref.removeprefix('refs/heads/')
+        if ref in unchanged or (ref not in reported and short not in reported and (reported or short in unchanged)):
+            continue
+        oid = reported.get(ref) or reported.get(short)
         sha = oid if oid and SHA.fullmatch(oid) else _git(root, 'rev-parse', '--verify', '--end-of-options',
                                                           f'{oid or source}^{{commit}}')
         if oid:
@@ -176,34 +199,41 @@ def _branch_pushes(root, args, reported):
 def successful_pushes(command, cwd, exit_code, response):
     """Only the status of a simple push or a shell chain known to have executed it is sufficient."""
     if exit_code != 0 or not shell.pushes(command):
-        return [], ''
+        return [], {}, set()
     walked = shell.walk(command, cwd)
     for i, (cmd, _) in enumerate(walked):
         if cmd.opaque or (cmd.sep != '&&' and i < len(walked) - 1 and cmd.name not in ('cd', 'pushd')):
-            return [], ''  # later commands could mask failure or a skipped push
+            return [], {}, set()  # later commands could mask failure or a skipped push
         if cmd.sep not in ('&&', ';') or cmd.name in ('exit', 'return', 'if', 'then', 'else', 'for', 'while', 'case'):
-            return [], ''
+            return [], {}, set()
     output = _text(response)
     if isinstance(response, dict) and isinstance(response.get('stderr'), str):
         output += '\n' + response['stderr']
     if re.search(r'(?m)^\s*!\t|^\s*!\s+\[(?:remote )?(?:rejected|failure)\]|^error: failed to push some refs', output):
-        return [], ''
-    return list(shell.push_commands(walked)), output
+        return [], {}, set()
+    pushes = list(shell.push_commands(walked))
+    reported, unchanged = _reported_refs(output) if len(pushes) == 1 else ({}, set())
+    if len(pushes) == 1 and not reported and (unchanged or any(line.strip() == 'Everything up-to-date'
+                                                             for line in output.splitlines())):
+        return [], {}, set()
+    return pushes, reported, unchanged
 
 
-def record_pushes(state, pushes, output, started):
+def record_pushes(state, pushes, reported, unchanged, before):
     changed = False
-    reported = _reported_heads(output) if len(pushes) == 1 else {}
+    if isinstance(before, (int, float)):
+        before = {'at': before}  # a pending PreToolUse recorded by the previous version
     for cmd, root, opts, args in pushes:
         if not shell.has_ci(root):
             continue
         entries = []
         if root and not cmd.opaque and len(opts) % 2 == 0 and all(opt == '-C' for opt in opts[::2]):
-            entries = list(_branch_pushes(root, args, reported))
+            entries = list(_branch_pushes(root, args, reported, unchanged))
         for push in entries or [dict(root=root, remote='', ref='', repo='', sha='')]:
             # A newer push to this branch supersedes the earlier head. Other branches still need a verdict.
             key = json.dumps([push['repo'].lower() or [push['root'], push['remote']], push['ref']])
-            push['started'] = started
+            push['started'] = before.get('at')
+            push['before_run_ids'] = [run_id for repo, run_id in before.get('runs', []) if repo == push['repo'].lower()]
             state['ci_pushes'][key] = push
         changed = True
     if changed:
@@ -223,14 +253,31 @@ def _succeeded(row):
     return row.get('status') == 'completed' and row.get('conclusion') == 'success'
 
 
+def _remember_runs(state, repo, rows):
+    """Keep recent run IDs observed in this session for the next push's time boundary."""
+    if not repo:
+        return
+    repo = repo.lower()
+    ids = {row.get('databaseId') for row in (rows if isinstance(rows, list) else [rows])
+           if isinstance(row, dict) and type(row.get('databaseId')) is int and row['databaseId'] > 0}
+    if not ids:
+        return
+    recent = [pair for pair in state.get('ci_seen_runs', []) if pair[0] != repo or pair[1] not in ids]
+    state['ci_seen_runs'] = (recent + [[repo, run] for run in sorted(ids)])[-RUN_LIMIT:]
+
+
 def _run_rows(rows, push, *, complete):
-    """Classify runs for the pushed SHA and branch that were created after the push began."""
+    """Classify runs for the pushed SHA and branch from the second in which the push began."""
     if isinstance(rows, dict):
         rows = [rows]
     if not isinstance(rows, list):
         return '', None
     complete = complete and all(isinstance(r, dict) and isinstance(r.get('headSha'), str) for r in rows)
     branch, started = push['ref'].removeprefix('refs/heads/'), push.get('started')
+    if started is None:
+        return '', None
+    push_second = int(started)
+    before_ids = set(push.get('before_run_ids', []))
     matched = []
     for row in rows:
         if not isinstance(row, dict) or row.get('headSha') != push['sha']:
@@ -242,10 +289,16 @@ def _run_rows(rows, push, *, complete):
         if head != branch:
             continue
         created = _timestamp(row.get('createdAt'))
-        if created is None or started is None:
+        if created is None:
             complete = False
-        elif created > started:
+        elif int(created) > push_second:
             matched.append(row)
+        elif int(created) == push_second:
+            run_id = row.get('databaseId')
+            if type(run_id) is not int or run_id <= 0:
+                complete = False
+            elif run_id not in before_ids:
+                matched.append(row)
     if complete and not matched:
         return 'missing', None
     waiting = None
@@ -310,6 +363,15 @@ def _gh_repo_arg(args):
     return ''
 
 
+def _check_repo(root, args):
+    explicit = _gh_repo_arg(args) or os.environ.get('GH_REPO', '')
+    if explicit:
+        host = os.environ.get('GH_HOST') or 'github.com'
+        return explicit if explicit.count('/') == 2 else f'{host}/{explicit}'
+    remotes = _git(root, 'remote').splitlines() if root else []
+    return _github_repo(_git(root, 'remote', 'get-url', '--', remotes[0])) if len(remotes) == 1 else ''
+
+
 def _unfiltered_list(args, rows, push):
     """Only an unfiltered, uncapped list can confirm every run (filtering to the pushed SHA is fine)."""
     if not isinstance(rows, list):
@@ -345,6 +407,13 @@ def record_check(state, command, cwd, response):
                                      args[1:2] in (['list'], ['view'], ['watch']))
         if cmd.name != 'ci-status' and not is_gh:
             continue
+        root = shell.repo_of(shell.absolute('.', here))
+        rows, target = None, ''
+        if is_gh and not re.search(r'\bGH_(?:HOST|REPO)=', command):
+            rows = _json(output)
+            if isinstance(rows, (list, dict)):
+                target = _check_repo(root, args)
+                _remember_runs(state, target, rows)
         if not state.get('pushed'):
             # A standalone CI check can still go in the journal without certifying a push.
             bad = r':\s*(?:failure|failed|cancelled|timed[_ ]out|action_required)\b|✗|\bX\s+\S+.*\bfailed\b|^\s*fail\b'
@@ -353,24 +422,13 @@ def record_check(state, command, cwd, response):
             if re.search(r'\bsuccess\b|\bpass(?:ed)?\b|✓', output, re.I):
                 return True
             continue
-        root = shell.repo_of(shell.absolute('.', here))
         for push in state['ci_pushes'].values():
             sha, repo = push['sha'], push['repo']
-            if not sha or root != push['root']:
+            if not sha or root != push['root'] or push.get('started') is None:
                 continue
             if is_gh:
-                if re.search(r'\bGH_(?:HOST|REPO)=', command):
-                    continue  # the command may have its own repository selection
-                explicit = _gh_repo_arg(args) or os.environ.get('GH_REPO', '')
-                if explicit:
-                    host = os.environ.get('GH_HOST') or 'github.com'
-                    target = explicit if explicit.count('/') == 2 else f'{host}/{explicit}'
-                else:
-                    remotes = _git(root, 'remote').splitlines()
-                    target = _github_repo(_git(root, 'remote', 'get-url', '--', remotes[0])) if len(remotes) == 1 else ''
                 if not target or target.lower() != repo.lower():
                     continue
-                rows = _json(output)
                 complete = args[:2] == ['run', 'list'] and _unfiltered_list(args[2:], rows, push)
                 status, run = _run_rows(rows, push, complete=complete)
                 evidence = rows if isinstance(rows, list) else [rows]
@@ -410,10 +468,12 @@ def refresh(state):
                                    '--json', 'headSha,headBranch,createdAt,status,conclusion,databaseId'],
                                   push['root'], left, env))
                 if isinstance(rows, list):
+                    _remember_runs(state, repo, rows)
                     queried[key] = _run_rows(rows, push, complete=len(rows) < RUN_LIMIT)
                 else:
                     state['ci_query_failed'] = True
-        status, run = queried[key] if queried[key] is not None else push.get('fallback', ('', None))
+        fallback = push.get('fallback', ('', None)) if started is not None else ('', None)
+        status, run = queried[key] if queried[key] is not None else fallback
         statuses.append(status)
         if status == 'pending' and (not waiting or (run and not waiting['id'])):
             waiting = dict(id=run, sha=sha, repo=repo)

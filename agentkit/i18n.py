@@ -35,6 +35,7 @@ M = {
                              'CI is still running for a pushed commit. Find its run ID and wait with `gh run watch <id> --exit-status` on GitHub Actions, or wait on the corresponding CI platform.'),
     'rule.push-ci-failed': ('本轮推送提交的 CI 失败了。请检查失败的运行，并在回复里如实说明。',
                             'CI failed for a commit pushed this turn. Inspect the failing run and report the failure accurately in your reply.'),
+    'rule.push-ci-tags': ('请手动确认本轮更新的标签 {tags} 的 CI。', 'Manually confirm CI for the updated tags {tags}.'),
     # memory
     'memory.too-many': ('{dir} 有 {n} 条记忆，超过上限 {cap}：先合并或删掉过时的，再加新的。', '{dir} has {n} notes, over the limit of {cap}: merge or delete stale ones first.'),
     'memory.no-frontmatter': ('{f}：缺少 frontmatter（--- name / description / metadata.type ---）。', '{f}: missing frontmatter (--- name / description / metadata.type ---).'),

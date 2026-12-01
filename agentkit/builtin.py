@@ -797,16 +797,25 @@ def reply_language(e, ctx):
 def push_ci(e, ctx):
     st = ctx.get('state') or {}
     if st.get('pushed') and not st.get('ci_checked'):
-        if st.get('ci_status') == 'failed':
-            return t('rule.push-ci-failed')
-        if st.get('ci_status') == 'missing':
-            return t('rule.push-ci-missing', sha=(st.get('ci_run') or {}).get('sha', '<sha>'))
-        if st.get('ci_status') == 'pending':
-            run = st.get('ci_run') or {}
+        pushes = list((st.get('ci_pushes') or {}).values())
+        tag_refs = [push['ref'] for push in pushes if push['ref'].startswith('refs/tags/')]
+        tags = t('rule.push-ci-tags', tags=', '.join(sorted(set(tag_refs)))) if tag_refs else ''
+        if tags and len(tag_refs) == len(pushes):
+            return tags
+        status = st.get('ci_status')
+        run = st.get('ci_run') or {}
+        if status == 'failed':
+            message = t('rule.push-ci-failed')
+        elif status == 'missing':
+            message = t('rule.push-ci-missing', sha=run.get('sha', '<sha>'))
+        elif status == 'pending':
             if run.get('id'):
-                return t('rule.push-ci-watch', run=run['id'], sha=run['sha'][:12], repo=run['repo'])
-            return t('rule.push-ci-pending')
-        return t('rule.push-ci')
+                message = t('rule.push-ci-watch', run=run['id'], sha=run['sha'][:12], repo=run['repo'])
+            else:
+                message = t('rule.push-ci-pending')
+        else:
+            message = t('rule.push-ci')
+        return f'{message} {tags}' if tags else message
 
 
 # ------------------------------------------------------------ the catalogue

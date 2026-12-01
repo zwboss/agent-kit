@@ -11,6 +11,7 @@ from . import store
 
 TURN_FIELDS = dict(turn_start=0.0, prompt='', pushed=False, ci_checked=False, touched_todo=False, touched_durable=False,
                    ci_pushes={}, ci_status='', ci_run={}, ci_query_failed=False, push_started={},
+                   ci_wait_reported=False, ci_failure_reported=False,
                    proposed=False, asked_user=False, stop_blocked=[], blocks={}, edits={})
 
 

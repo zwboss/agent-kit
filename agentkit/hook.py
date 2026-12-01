@@ -669,7 +669,7 @@ def on_before_tool(e, s, ctx):
     if not blocks and tl.get('kind') == 'shell':
         from . import shell
         if shell.pushes(tl.get('command', '')):
-            s['push_started'][push_tool_key(e)] = s['tool_started']
+            s['push_started'][push_tool_key(e)] = {'at': s['tool_started'], 'runs': s.get('ci_seen_runs', [])}
     for rule, msg in blocks:
         rules.log_block(e, ctx, rule, 'block', msg)
     for rule, msg in reminders:
@@ -798,10 +798,10 @@ def on_after_tool(e, s, ctx):
     if tl.get('kind') == 'shell':
         ctx['response'] = tl.get('response')
         ctx['shell_cwd'] = tl.get('workdir') or ctx['cwd']
-        pushes, output = ci.successful_pushes(tl.get('command', ''), ctx['shell_cwd'], tl.get('exit_code'), ctx['response'])
+        pushes, updated, unchanged = ci.successful_pushes(tl.get('command', ''), ctx['shell_cwd'], tl.get('exit_code'), ctx['response'])
         ctx['pushed_repos'] = [root for _, root, _, _ in pushes]
-        started = s['push_started'].pop(push_tool_key(e), time.time())
-        if ci.record_pushes(s, pushes, output, started) and s.get('j'):
+        before = s['push_started'].pop(push_tool_key(e), {})
+        if ci.record_pushes(s, pushes, updated, unchanged, before) and s.get('j'):
             s['j']['ci'] = ''
         shell_effects(tl.get('command', ''), s, ctx, rejected_paths)
         if not rules.read_only(tl.get('command', '')):
@@ -916,6 +916,14 @@ def shell_effects(cmd, s, ctx, rejected_paths):
                 break
 
 
+def first_ci_notice(s):
+    key = 'ci_failure_reported' if s['ci_status'] == 'failed' else 'ci_wait_reported'
+    if s[key]:
+        return False
+    s[key] = True
+    return True
+
+
 def on_turn_stop(e, s, ctx):
     pats = config.policy().get('patterns', {})
     reply = e.get('reply', '')
@@ -936,7 +944,10 @@ def on_turn_stop(e, s, ctx):
     out = []
     for rule, msg in blocks:
         again = rule == 'AK-reply-language' and s['stop_blocked'].count(rule) == 1  # a rewrite still not in the user's language
-        if rule in s['stop_blocked'] and not again:
+        if rule == 'AK-push-ci':
+            if not first_ci_notice(s):
+                continue
+        elif rule in s['stop_blocked'] and not again:
             continue
         s['stop_blocked'].append(rule)
         if ctx['tier'] == 0 and rule in builtin.SOFT_AT_TIER0:  # no governance yet: remind, do not send back
@@ -946,6 +957,8 @@ def on_turn_stop(e, s, ctx):
         rules.log_block(e, ctx, rule, 'block', msg)
         out.append((rule, msg))
     for rule, msg in reminders:
+        if rule == 'AK-push-ci' and not first_ci_notice(s):
+            continue
         rules.log_block(e, ctx, rule, 'remind', msg)
         session.queue(s, f'[{rule}] {msg}')
     for rule, msg in trials:
