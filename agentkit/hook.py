@@ -698,6 +698,9 @@ def on_before_tool(e, s, ctx):
         rules.log_block(e, ctx, rule, 'trial', msg)
     for rule, msg in blocks:
         jot(journal.blocked, s, ctx, rule)
+        if rule == builtin.DIAGRAM_RULE and tl.get('publication'):
+            ctx.get('diagram_turn', s)['diagram_blocked'].append(builtin.diagram_target(tl))
+            continue  # a block for a different file is expected
         n = s['blocks'].get(rule, 0) + 1
         s['blocks'][rule] = n
         if n == 2 and ctx['seat']:  # the same rule twice in one turn: the agent is trying another way round it
@@ -1288,6 +1291,8 @@ def run_event(harness, ad, e, started):
             session.update_domain(s, ctx['domain'], epoch, new=new)
             if event not in ('user_turn', 'subagent_start', 'subagent_stop') and e.get('turn_id') and e['turn_id'] != s.get('turn_id'):
                 begin_turn(e, s)  # a tool or Stop can be the first event observed for this turn
+        if agent_id and parent_turn and s.get('parent_turn') == parent_turn and harness == 'claude':
+            ctx['diagram_turn'] = parent
         if event == 'subagent_stop':
             jot(journal.close, s, 'done', e.get('reply', ''))
             r = {}
@@ -1315,7 +1320,9 @@ def run_event(harness, ad, e, started):
             session.save(state_key, s)
         if agent_id and parent_turn and s.get('parent_turn') == parent_turn:
             progress = {field: True for field in ctx.get('turn_progress', ()) if not parent[field]}
-            if progress:
+            diagram_blocked = ctx.get('diagram_turn') is parent and any(
+                rule == builtin.DIAGRAM_RULE for rule, _ in r.get('block', []))
+            if progress or diagram_blocked:
                 parent.update(progress)
                 session.save(sid, parent)
         if ctx['commit']:

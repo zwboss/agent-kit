@@ -106,7 +106,11 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 - `AK-dangling-question` 检查回复最后一段是否把决定留给用户，且本轮没有调用提问工具。匹配模式可用 `patterns.dangling_question` 覆盖。
 - `AK-run-it-yourself` 检查回复是否让用户运行行内代码或命令代码块中的命令，跳过单纯展示的示例和已执行的命令。`patterns.user_only_commands` 列出需要用户亲自运行的命令，默认包含 `gh auth login` 等交互登录命令。
 
-以上规则每轮各触发一次，Tier 0 发提醒，Tier 1 起打回回复。匹配模式在 `policy.json` 中配置。
+这三条回复检查每轮各触发一次，Tier 0 发提醒，Tier 1 起打回回复。匹配模式在 `policy.json` 中配置。
+
+`AK-diagram-as-image` 在 Claude Code 调用 `Artifact` 发布前检查（`action` 为 `publish` 或省略）。同一轮同一文件只拦一次，提示用 `SendUserFile` 直接交付 PNG 或 SVG。标题或文件名用不区分大小写的正则 `patterns.diagram_words` 匹配，默认包含架构图、流程图、系统架构、diagram、architecture、flowchart、flow chart 等图名，英文按词边界匹配。系统架构说明、Architecture Decision Records、Diagram API Reference 等文档标题交给正文判断。
+
+正文检查只读取不超过 512 KiB 的本地 `.html` 和 `.htm` 文件，在相同上限内对内存副本应用发布编辑。页面需以唯一的 SVG 为主，SVG 外至多有一段短文本。`budgets.diagram_visible_text` 设置非空白字符上限，默认 120。本轮最后一条明确交付指令要求网页、页面、网站、HTML 或 artifact 时放行。网页和图片请求分别用不区分大小写的正则列表 `patterns.diagram_page_ok` 和 `patterns.diagram_image_request` 配置。内置样例使用默认策略。此规则目前覆盖 Claude Code。Codex 和 Antigravity 适配器尚未映射同类发布工具。
 
 规则加载失败时，agent-kit 跳过该规则并发提醒，其余规则照常运行。`before_tool` 阶段的 `block` 规则执行失败时，agent-kit 拦截这次工具调用，并报出规则 ID 和错误。其他事件或其他力度的规则执行失败时只发提醒。工具调用后的规则命中作为提醒投递，试运行命中照常记录。策略正则无效时逐项提醒并回退到内置默认值，格式无效的 `rule_overrides` 条目逐项跳过。
 

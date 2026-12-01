@@ -19,6 +19,13 @@ def to_tool(name, inp, cwd=''):
                     run_in_background=inp.get('run_in_background') is True)
     if name == 'Monitor':
         return tool(name, 'other', command=str(inp.get('command') or ''))
+    if name == 'Artifact' and inp.get('action', 'publish') == 'publish':
+        path, title = inp.get('file_path'), inp.get('title')
+        path = path if isinstance(path, str) and '\0' not in path else ''
+        return dict(tool(name, 'other', paths=[path]), publication={
+            'filename': os.path.basename(path), 'title': title if isinstance(title, str) else '',
+            'edits': inp.get('edits', []),
+        })
     if name in WRITE:
         text = inp.get('content') or inp.get('new_string') or inp.get('new_source') or ''
         if name == 'MultiEdit':

@@ -164,6 +164,10 @@ def validated_overrides(pol, warnings, ids):
     return dict(pol, rule_overrides=valid)
 
 
+def default_policy():
+    return json.loads(DEFAULT_POLICY.read_text())
+
+
 def policy():
     """Default policy, then each enabled pack, then the user's policy.json; later wins, rule lists add up."""
     user_file = Path(PREVIEW['dir']) / 'policy.json' if PREVIEW.get('dir') else store.path('policy.json')
@@ -174,7 +178,7 @@ def policy():
     key = (str(user_file), mtime)
     if _cache.get('key') == key:
         return _cache['value']
-    defaults = json.loads(DEFAULT_POLICY.read_text())
+    defaults = default_policy()
     merged = defaults
     warnings = []
     override_ids = set()

@@ -75,6 +75,213 @@ class Adapters(Home):
         self.assertTrue(session.load('s1')['background_wait'])
         self.assertFalse(session.load('s1')['did_work'])
 
+    def claude_artifact_hook(self, event, **data):
+        payload = self.claude(event, **data)
+        return self.cli('hook', '--harness', 'claude', input_text=json.dumps(payload))
+
+    def publish_artifact(self, **tool_input):
+        return self.claude_artifact_hook('PreToolUse', tool_name='Artifact', tool_input=tool_input)
+
+    def test_claude_diagram_title_and_filename_block_once_per_file_per_turn(self):
+        self.claude_artifact_hook('UserPromptSubmit', prompt='画出系统设计。')
+        result = self.publish_artifact(file_path='overview.html', title='系统架构图')
+        self.assertEqual(result[0], 2, result)
+        for hint in ('AK-diagram-as-image', 'PNG', 'SVG', 'SendUserFile',
+                     '`sips -s format png x.svg --out x.png`', 'marker', 'polygon'):
+            self.assertIn(hint, result[2])
+        result = self.publish_artifact(file_path='overview.html', title='系统架构图', action='update')
+        self.assertEqual(result, (0, '', ''))
+        result = self.publish_artifact(file_path=str(self.project / 'overview.html'), title='New Architecture',
+                                       action='publish')
+        self.assertEqual(result, (0, '', ''))
+        self.assertEqual(self.publish_artifact(file_path='architecture.html', title='Overview', action='publish')[0], 2)
+        self.claude_artifact_hook('UserPromptSubmit', prompt='画出系统设计。')
+        result = self.publish_artifact(file_path='overview.html', title='系统架构图')
+        self.assertEqual(result[0], 2, result)
+
+    def test_claude_diagram_names_skip_broad_title_and_filename_matches(self):
+        for name, title, expected in (
+                ('overview.html', '系统架构', 2),
+                ('request_flow_chart.html', 'Overview', 2),
+                ('sequence.html', 'Sequence diagram', 2),
+                ('cash.html', 'Cash flow report', 0),
+                ('workflow.html', '工作流程说明', 0),
+                ('books.html', '图书清单', 0),
+                ('usage.html', 'Stack Overflow Usage', 0),
+                ('cash-flow-report.html', 'Overview', 0),
+                ('architectures.html', 'Diagramming library', 0)):
+            with self.subTest(name=name, title=title):
+                (self.project / name).write_text('<p>Quarterly results.</p>' * 20, encoding='utf-8')
+                result = self.publish_artifact(file_path=name, title=title)
+                self.assertEqual(result[0], expected, result)
+                self.assertEqual('AK-diagram-as-image' in result[2], expected == 2)
+
+    def test_claude_diagram_document_titles_defer_to_html_content(self):
+        report = '<h1>Overview</h1><p>Reference material for project maintainers.</p>'
+        drawing = '<h1>Overview</h1><svg width="800" height="400"><rect width="100" height="100"/></svg>'
+        for name, title, body, expected in (
+                ('records.html', 'Architecture Decision Records', report, 0),
+                ('overview.html', '系统架构说明', report, 0),
+                ('summary.html', '系统架构指南', report, 0),
+                ('decisions.html', '系统架构决策记录', report, 0),
+                ('reference.html', 'Diagram API Reference', report, 0),
+                ('architecture-decision-records.html', 'Overview', report, 0),
+                ('diagram_api_reference.html', 'Overview', report, 0),
+                ('overview-figure.html', '系统架构说明', drawing, 2),
+                ('figure.html', '架构图说明', report, 2),
+                ('sequence.html', 'Sequence diagram guide', report, 2)):
+            with self.subTest(name=name, title=title):
+                (self.project / name).write_text(body, encoding='utf-8')
+                result = self.publish_artifact(file_path=name, title=title)
+                self.assertEqual(result[0], expected, result)
+                self.assertEqual('AK-diagram-as-image' in result[2], expected == 2)
+
+    def test_claude_diagram_body_and_report_through_hook(self):
+        from agentkit.builtin import DIAGRAM_HTML_MAX_BYTES
+
+        labels = ''.join(f'<text>Service {number} API</text>' for number in range(1, 18))
+        svg = f'<svg viewBox="0 0 100 100"><rect width="100" height="100"/>{labels}</svg>'
+        long_copy = 'Overview of the quarterly results. ' * 20
+        diagram = (f'<html><head><title>{long_copy}</title></head><body>Overview'
+                   f'<script>const description = "{long_copy}";</script><style>/* {long_copy} */</style>'
+                   f'{svg}</body></html>')
+        for name, body, expected in (
+                ('overview.html', diagram, 2),
+                ('sketch.HTM', f'<!doctype html>{svg}', 2),
+                ('implicit-head.html', f'<!doctype html><head><title>Overview</title><body><h1>Overview</h1>{svg}</body>', 2),
+                ('report.html', f'<html><body>{long_copy}{svg}</body></html>', 0),
+                ('details.html', f'<body>{svg}{svg}</body>', 0),
+                ('dashboard.html', f'<h1>Revenue</h1><p>Q4 · $3.2M · +12%</p>{svg}', 0),
+                ('cards.html', f'{svg}<aside><div>Revenue 3M</div><div>Growth 12%</div></aside>', 0),
+                ('metrics.html', f'{svg}<section class="metrics"><span>Users 20</span><span>Growth 2%</span></section>', 0),
+                ('icon.html', '<h1>Status</h1><svg width="24" height="24"><path d="M0 0"/></svg>', 0),
+                ('icon-style.html', '<h1>Status</h1><svg style="width: 1em; height: 1em"><circle r="6"/></svg>', 0),
+                ('decorative.html', f'<small>{svg}</small><h1>Incident Report</h1>', 0),
+                ('usage.md', f'Use this example:\n\n```html\n{svg}\n```', 0),
+                ('large.html', f'<body>{svg}<!--{" " * DIAGRAM_HTML_MAX_BYTES}--></body>', 0)):
+            with self.subTest(name=name):
+                (self.project / name).write_text(body, encoding='utf-8')
+                result = self.publish_artifact(file_path=name, title='Summary', action='publish')
+                self.assertEqual(result[0], expected, result)
+                self.assertEqual('AK-diagram-as-image' in result[2], expected == 2)
+        self.assertEqual(self.publish_artifact(file_path='missing.html', title='Summary'), (0, '', ''))
+
+    def test_claude_diagram_page_request_checks_the_current_user_prompt(self):
+        for prompt, expected in (
+                ('请把架构图做成网页。', 0),
+                ('做成页面。', 0),
+                ('请做一个展示系统架构的网页。', 0),
+                ('Please make it a web page.', 0),
+                ('Please build a website for the diagram.', 0),
+                ('Can you create an interactive web page for this diagram?', 0),
+                ('Please create a simple static site.', 0),
+                ('Please publish an artifact for the diagram.', 0),
+                ('Put the diagram on a web page.', 0),
+                ('Show the diagram in an HTML page.', 0),
+                ('请把流程图放在网页上。', 0),
+                ('用网页展示流程图。', 0),
+                ('Please create an artifact for the diagram.', 0),
+                ('不用 PNG，做成网页。', 0),
+                ('请画网站架构图。', 2),
+                ('请画一张流程图，说明怎么创建网页。', 2),
+                ('画个示意图说明如何把图片做成网页。', 2),
+                ('Draw a flowchart to explain how to create a website.', 2),
+                ('Create a diagram of a web page.', 2),
+                ('请把上次做成网页的方案画成图。', 2),
+                ('不要做成网页，直接发图片。', 2),
+                ('不要，做成网页会很麻烦，请直接发图。', 2),
+                ('No, make it a website would take too long. Send a PNG.', 2)):
+            with self.subTest(prompt=prompt):
+                self.claude_artifact_hook('UserPromptSubmit', prompt=prompt)
+                result = self.publish_artifact(file_path='overview.html', title='系统架构图')
+                self.assertEqual(result[0], expected, result)
+
+    def test_claude_diagram_delivery_uses_the_latest_explicit_format(self):
+        for prompt, expected in (
+                ('The previous version was published as an artifact.', 2),
+                ('Please send a PNG. The previous version was published as an artifact.', 2),
+                ('请直接发 PNG。上次做成网页了。', 2),
+                ('请做成网页。不，还是直接发 PNG。', 2),
+                ('请做成网页，还是直接发 SVG。', 2),
+                ('Please make it a web page. Please send a PNG.', 2),
+                ('Please make it a web page but send me a PNG instead.', 2),
+                ('Please send a PNG. Actually, create an interactive web page.', 0),
+                ('请直接发 PNG。不，还是做成网页。', 0),
+                ('Please make it a web page. The previous version was sent as a PNG.', 0)):
+            with self.subTest(prompt=prompt):
+                self.claude_artifact_hook('UserPromptSubmit', prompt=prompt)
+                result = self.publish_artifact(file_path='overview.html', title='Flowchart')
+                self.assertEqual(result[0], expected, result)
+                self.assertEqual('AK-diagram-as-image' in result[2], expected == 2)
+
+    def test_claude_diagram_policy_overrides_and_chinese_message(self):
+        from agentkit import config
+
+        config.set_config(language='zh')
+        self.policy(patterns={'diagram_words': 'schematic', 'diagram_page_ok': ['^外部预览$']},
+                    budgets={'diagram_visible_text': 0})
+        self.assertEqual(self.publish_artifact(file_path='overview.html', title='系统架构图'), (0, '', ''))
+        result = self.publish_artifact(file_path='overview.html', title='Schematic')
+        self.assertEqual(result[0], 2, result)
+        self.assertIn('直接发给用户', result[2])
+        self.assertIn('请用 polygon 画箭头', result[2])
+        (self.project / 'caption.html').write_text('<svg><circle r="10"/></svg>A', encoding='utf-8')
+        (self.project / 'overview.html').write_text('<svg><circle r="10"/></svg> ', encoding='utf-8')
+        self.assertEqual(self.publish_artifact(file_path='caption.html'), (0, '', ''))
+        self.claude_artifact_hook('UserPromptSubmit', prompt='外部预览')
+        self.assertEqual(self.publish_artifact(file_path='overview.html'), (0, '', ''))
+        self.claude_artifact_hook('UserPromptSubmit', prompt='画图')
+        self.assertEqual(self.publish_artifact(file_path='overview.html')[0], 2)
+        result = self.cli('rules', 'test')
+        self.assertEqual(result[0], 0, result)
+
+    def test_claude_diagram_publish_classifies_edited_html_in_memory(self):
+        page = self.project / 'update.html'
+        report = '<p>Quarterly results. ' + 'Revenue rose. ' * 16 + '</p>'
+        drawing = '<h1>Overview</h1><svg viewBox="0 0 20 20"><rect width="20" height="20"/></svg>'
+        source = f'<body>\r\n{report}\r\n</body>'.encode()
+        page.write_bytes(source)
+        url = 'https://example.com/artifact/overview'
+        edits = [{'old_str': f'<body>\n{report}', 'new_str': '<body>\n<!--placeholder-->'},
+                 {'old_str': '<!--placeholder-->', 'new_str': drawing}]
+        self.assertEqual(self.publish_artifact(file_path=page.name, title='Summary', url=url), (0, '', ''))
+        result = self.publish_artifact(file_path=page.name, action='publish', title='Summary', url=url, edits=edits)
+        self.assertEqual(result[0], 2, result)
+        self.assertIn('AK-diagram-as-image', result[2])
+        self.assertEqual(page.read_bytes(), source)
+
+        page = self.project / 'revision.htm'
+        page.write_text(drawing, encoding='utf-8')
+        edits = [{'old_str': drawing, 'new_str': report}]
+        self.assertEqual(self.publish_artifact(file_path=page.name, url=url, edits=edits), (0, '', ''))
+        self.assertEqual(page.read_text(encoding='utf-8'), drawing)
+        edits.append({'old_str': 'missing', 'new_str': drawing})
+        self.assertEqual(self.publish_artifact(file_path=page.name, url=url, edits=edits), (0, '', ''))
+
+    def test_claude_diagram_applies_size_limit_to_edited_html(self):
+        from agentkit.builtin import DIAGRAM_HTML_MAX_BYTES
+
+        drawing = '<svg><circle r="10"/></svg>'
+        pad = 'x' * (DIAGRAM_HTML_MAX_BYTES - len(drawing) - len('<!---->'))
+        for name, trailing, expected in (('at-limit.html', '', 2), ('over-limit.html', ' ', 0)):
+            with self.subTest(name=name):
+                source = f'<!--{pad}-->insert'
+                (self.project / name).write_text(source, encoding='utf-8')
+                edits = [{'old_str': 'insert', 'new_str': drawing + trailing}]
+                result = self.publish_artifact(file_path=name, edits=edits)
+                self.assertEqual(result[0], expected, result)
+                self.assertEqual((self.project / name).read_text(encoding='utf-8'), source)
+
+    def test_claude_diagram_subagent_uses_parent_turn(self):
+        tool_input = {'file_path': 'overview.html', 'title': 'Flowchart'}
+        for prompt, expected in (('Please make it as a web page.', 0), ('Draw the diagram.', 2)):
+            self.claude_artifact_hook('UserPromptSubmit', prompt=prompt)
+            self.claude_artifact_hook('SubagentStart', agent_id='worker')
+            result = self.claude_artifact_hook('PreToolUse', agent_id='worker', tool_name='Artifact',
+                                              tool_input=tool_input)
+            self.assertEqual(result[0], expected, result)
+            self.assertEqual(self.publish_artifact(**tool_input), (0, '', ''))
+
     def test_shell_exit_status_comes_from_the_tool_result(self):
         from agentkit.adapters import antigravity, claude, codex
         payload = dict(hook_event_name='PostToolUse', tool_name='Bash', tool_input={'command': 'git push'})

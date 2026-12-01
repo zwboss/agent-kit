@@ -22,12 +22,23 @@
   "norm_line": 340,
   "errors_days": 90,
   "todo_stale_days": 7,
-  "reinject_turns": 30
+  "reinject_turns": 30,
+  "diagram_visible_text": 120
  },
  "norms_clean_check": true,
  "test_tools": "pytest|unittest|jest|vitest|mocha|go test|cargo test|ctest|npm (?:run )?test|pnpm test|yarn test|make test",
  "read_commands_extra": [],
  "patterns": {
+  "diagram_words": "架构图|流程图|示意图|时序图|拓扑图|系统架构(?![\\s_：:—-]*(?:决策记录|说明|文档|指南|参考|手册|教程|规范|api\\b))|(?<![a-z0-9])(?:flow[ _-]?charts?|(?:sequence|architecture|class|network|component|deployment|state)[ _-]+diagrams?|(?:diagrams?|architecture)(?![\\s_.:—-]+(?:(?:decision|design)[\\s_.-]+)?(?:records?|reference|api|docs?|documentation|guides?|manuals?|tutorials?|spec(?:ifications?)?)(?![a-z0-9])))(?![a-z0-9])",
+  "diagram_page_ok": [
+   "^\\s*(?:(?:请(?:你|您)?|麻烦(?:你|您)?|我想|这次|还是|而是|直接)\\s*){0,3}(?:(?:把|将)[^，,。；;]{1,80}?)?(?:做成|制成|改[成为]|转成|放[在到]|发布[成为到]?|输出[成为]?|导出[成为]?|交付[成为]?|做|生成|创建|制作|构建|给我|要)\\s*(?:一?[个份套](?:[^，,。；;]{1,80}?的)?\\s*)?(?:网页|页面|网站|(?<![a-z])(?:artifact|html|web[ \\t]*page|(?:web)?site)(?![a-z]))(?!\\s*(?:的(?!形式|格式)|架构|流程|结构|导航|拓扑|图|了))",
+   "^\\s*(?:(?:请(?:你|您)?|麻烦(?:你|您)?|还是|而是|直接)\\s*){0,3}(?:用|以)\\s*(?:网页|页面|网站|artifact|html|web[ \\t]*page|(?:web)?site)\\s*(?:的?形式|格式|(?:来)?(?:展示|呈现|交付))",
+   "^\\s*(?:(?:but|actually|instead|rather|please|(?:can|could|would)\\s+you)\\s+){0,3}(?:build|create|generate|produce|publish|deliver|give\\s+me|send(?:\\s+me)?|(?:I\\s+)?(?:want|need)|make(?:\\s+(?:it|this|that))?|(?:put|show|display|present|publish|deliver|export|output|render|convert|make)(?:\\s+[^,;.!?]{1,80}?)?\\s+(?:as|in|into|on|to))\\s+(?:(?:an?|the)\\s+)?(?:(?!(?:for|of|about|how|to|from|on|as|diagrams?|flowcharts?|guides?|reports?|references?|tutorials?|documentation)\\b)[a-z][a-z-]*\\s+){0,3}(?:artifacts?|html|web[ \\t]*pages?|(?:web)?sites?)\\b(?![ \\t]+(?:architecture|diagram|design|flow|structure|guide|reference|tutorial)\\b)"
+  ],
+  "diagram_image_request": [
+   "^\\s*(?:(?:请(?:你|您)?|麻烦(?:你|您)?|我想|这次|还是|而是|直接|只)\\s*){0,3}(?:(?:把|将)[^，,。；;]{1,80}?)?(?:发(?:送|给我)?|给我|改[成为]|做成|画成|转成|保存为|导出[成为]?|输出[成为]?|交付[成为]?|要)\\s*(?:一?[张个份]\\s*)?(?:图(?:片|像)?(?![的表链接])|(?<![a-z])(?:png|svg|jpe?g|webp|gif|pdf)(?![a-z]))",
+   "^\\s*(?:(?:but|actually|instead|rather|please|just|(?:can|could|would)\\s+you)\\s+){0,3}(?:send(?:\\s+me)?|give\\s+me|provide|use|(?:I\\s+)?(?:want|need)|make(?:\\s+(?:it|this|that))?|(?:send|deliver|export|output|save|render|convert|make)(?:\\s+[^,;.!?]{1,80}?)?\\s+(?:as|in|into|to))\\s+(?:(?:an?|the)\\s+)?(?:png|svg|jpe?g|webp|gif|pdf|image(?: file)?|picture)\\b"
+  ],
   "promise": [
    "(?:之后|稍后|回头|随后|(?:完成|结束|做完|跑完|出来)后?|明天|下次|下一步)[^。\\n；]{0,20}我(?:会|再|就|来|去|按|把|将)",
    "我(?:会|再|将)[^。\\n；]{0,8}(?:跟进|处理|补上|补齐|去做|报告|汇报|检查|核对|更新|加进|改成|通知你)",

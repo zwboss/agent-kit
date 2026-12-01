@@ -6,7 +6,9 @@ command check goes through agentkit.shell, one parser for all of them.
 """
 import os
 import re
+import stat
 import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
 
 from . import config, shell, store, wildcards
@@ -713,6 +715,204 @@ def strict_readonly(e, ctx):
     return None
 
 
+# ------------------------------------------------------------ send diagrams as images
+
+DIAGRAM_RULE = 'AK-diagram-as-image'
+DIAGRAM_HTML_MAX_BYTES = 512 * 1024
+PAGE_REQUEST_CLAUSE = re.compile(
+    r'([。！？!?，,；;\n]|(?<=\.)\s+|\s+(?=(?:but|instead|actually)\s+)|(?=而是|还是直接))', re.I)
+PAGE_REQUEST_NEGATION = re.compile(
+    r'不要|不用|无需|不必|别(?:做|制|生|创|构|发|用|转|改|把|给)|禁止|避免|不(?:做|制作|发布|输出|导出)'
+    r'|\b(?:no|not|never|avoid|without|don[\'’]t)\b', re.I)
+PAGE_REQUEST_TOPIC = re.compile(r'怎么|如何|怎样|\bhow\s+to\b', re.I)
+PAGE_REQUEST_CORRECTION = re.compile(r'^\s*(?:而是|还是|改为|改成|请|(?:but|actually|instead|rather|please)\b)', re.I)
+SVG_DIMENSION = re.compile(r'(\d+(?:\.\d+)?|\.\d+)(px|em|rem)?', re.I)
+SVG_MIN_AREA = 64 * 64
+METRIC_SECTION = re.compile(r'(?:^|\s)(?:kpis?|metrics?|stats?)(?:[-_](?:cards?|grid|row|panel|summary))?(?=\s|$)', re.I)
+
+
+def requests_diagram_page(prompt, page_patterns, image_patterns):
+    """Take the last explicit delivery instruction, with page requests as the opt-out."""
+    parts = PAGE_REQUEST_CLAUSE.split(prompt)
+    for i in range(len(parts) - 1, -1, -2):
+        clause = parts[i]
+        if i >= 2 and parts[i - 1] in ('，', ',') and not PAGE_REQUEST_CORRECTION.match(clause):
+            previous = parts[i - 2].strip()
+            if previous in ('不', '别') or PAGE_REQUEST_NEGATION.fullmatch(previous):
+                continue
+        latest = None
+        for is_page, patterns in ((True, page_patterns), (False, image_patterns)):
+            for pattern in patterns:
+                for match in re.finditer(pattern, clause, re.I):
+                    negation = PAGE_REQUEST_NEGATION.search(clause, 0, match.end())
+                    if negation and negation.start() < match.start():
+                        continue
+                    if PAGE_REQUEST_TOPIC.search(clause, 0, match.start()):
+                        continue
+                    if latest is None or match.start() >= latest[0]:
+                        latest = (match.start(), is_page)
+        if latest is not None:
+            return latest[1]
+    return False
+
+
+def prominent_svg(attrs):
+    if attrs.get('aria-hidden') == 'true' or 'icon' in (attrs.get('class') or '').lower().split():
+        return False
+    style = (attrs.get('style') or '').lower()
+    attrs.update(re.findall(r'(?:^|;)\s*(width|height)\s*:\s*([^;]+)', style))
+    dimensions = []
+    for axis in ('width', 'height'):
+        match = SVG_DIMENSION.fullmatch((attrs.get(axis) or '').strip())
+        if match:
+            dimensions.append(float(match[1]) * (16 if match[2] in ('em', 'rem') else 1))
+    # The viewBox defines coordinates, not rendered size. An unsized SVG can fill
+    # the page. One declared length gives a square estimate when its other axis is unknown.
+    if not dimensions:
+        return True
+    return dimensions[0] * dimensions[-1] >= SVG_MIN_AREA
+
+
+class DiagramHTML(HTMLParser):
+    """Find a standalone drawing and measure the text around it."""
+
+    ignored = {'head', 'script', 'style', 'title', 'desc', 'template', 'defs', 'symbol'}
+    icon_containers = {'button', 'label', 'small', 'summary'}
+    text_blocks = {'article', 'aside', 'blockquote', 'br', 'dd', 'div', 'dt', 'figcaption', 'footer', 'h1', 'h2',
+                   'h3', 'h4', 'h5', 'h6', 'header', 'li', 'main', 'p', 'pre', 'section', 'td', 'th'}
+    graphics = {'circle', 'ellipse', 'foreignobject', 'image', 'line', 'path', 'polygon', 'polyline', 'rect', 'text', 'use'}
+
+    def __init__(self):
+        super().__init__()
+        self.in_body = True
+        self.skipped = []
+        self.icon_context = []
+        self.has_graphics = self.prominent = self.block_has_text = self.metric_section = False
+        self.svg_depth = self.drawings = self.visible_chars = self.visible_blocks = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'body' and self.skipped == ['head']:
+            self.skipped.clear()
+        if tag in self.ignored:
+            self.skipped.append(tag)
+        if self.skipped or not self.in_body:
+            return
+        if tag == 'svg':
+            if not self.svg_depth:
+                self.drawings += 1
+                self.prominent = not self.icon_context and prominent_svg(dict(attrs))
+                self.block_has_text = False
+            self.svg_depth += 1
+        elif self.svg_depth:
+            self.has_graphics |= tag in self.graphics
+        elif tag in self.icon_containers:
+            self.icon_context.append(tag)
+        elif tag in self.text_blocks:
+            self.block_has_text = False
+            self.metric_section |= any(METRIC_SECTION.search(value or '') for key, value in attrs
+                                       if key in ('class', 'id'))
+
+    def handle_endtag(self, tag):
+        if self.skipped:
+            if tag == self.skipped[-1]:
+                self.skipped.pop()
+        elif self.svg_depth:
+            if tag == 'svg':
+                self.svg_depth -= 1
+        elif tag in self.icon_containers and self.icon_context and tag == self.icon_context[-1]:
+            self.icon_context.pop()
+        elif tag in self.text_blocks:
+            self.block_has_text = False
+        elif tag == 'body':
+            self.in_body = False
+
+    def handle_data(self, data):
+        if self.in_body and not self.skipped and not self.svg_depth:
+            size = len(''.join(data.split()))
+            if size:
+                self.visible_chars += size
+                if not self.block_has_text:
+                    self.visible_blocks += 1
+                    self.block_has_text = True
+
+
+def apply_artifact_edits(data, edits):
+    if not isinstance(edits, list) or len(edits) * len(data) > 512 * DIAGRAM_HTML_MAX_BYTES:
+        return None
+    crlf = data.count(b'\r\n') * 2 > data.count(b'\n')
+    original = data.replace(b'\r\n', b'\n') if crlf else data
+    data = original
+    remaining = DIAGRAM_HTML_MAX_BYTES
+    for edit in edits:
+        if not isinstance(edit, dict):
+            return None
+        old, new = edit.get('old_str'), edit.get('new_str')
+        if not (isinstance(old, str) and old and isinstance(new, str)) or '\0' in new:
+            return None
+        remaining -= len(old) + len(new)
+        if remaining < 0:
+            return None
+        old, new = old.encode('utf-8'), new.encode('utf-8')
+        if crlf:
+            old, new = old.replace(b'\r\n', b'\n'), new.replace(b'\r\n', b'\n')
+        start = data.find(old)
+        if start < 0 or data.find(old, start + 1) >= 0 or len(data) + len(new) - len(old) > DIAGRAM_HTML_MAX_BYTES:
+            return None
+        data = data[:start] + new + data[start + len(old):]
+    final_size = len(data) + (data.count(b'\n') if crlf else 0)
+    return data if data != original and final_size <= DIAGRAM_HTML_MAX_BYTES else None
+
+
+def html_is_diagram(path, visible_limit, edits):
+    try:
+        # Nonblocking open prevents a special file such as a FIFO from holding up the hook.
+        with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > DIAGRAM_HTML_MAX_BYTES:
+                return False
+            data = f.read(DIAGRAM_HTML_MAX_BYTES + 1)
+        if len(data) > DIAGRAM_HTML_MAX_BYTES:
+            return False
+        if edits != []:
+            data = apply_artifact_edits(data, edits)
+            if data is None:
+                return False
+        page = DiagramHTML()
+        page.feed(data.decode('utf-8-sig', errors='replace'))
+        page.close()
+    except (OSError, ValueError, AssertionError):
+        return False
+    return (page.drawings == 1 and page.prominent and page.has_graphics and not page.metric_section
+            and page.visible_blocks <= 1 and page.visible_chars <= visible_limit)
+
+
+def diagram_target(tl):
+    paths = tl.get('paths', [])
+    return paths[0] if paths else tl.get('publication', {}).get('title', '')
+
+
+def diagram_as_image(e, ctx):
+    tl = e.get('tool') or {}
+    publication = tl.get('publication')
+    if e.get('harness') != 'claude' or not publication or ctx.get('ephemeral'):
+        return None
+    state = ctx.get('diagram_turn', ctx.get('state', {}))
+    if diagram_target(tl) in state.get('diagram_blocked', []):
+        return None
+    policy = config.default_policy() if ctx.get('self_test') else config.policy()
+    pats = policy['patterns']
+    if requests_diagram_page(state.get('prompt', ''), pats['diagram_page_ok'], pats['diagram_image_request']):
+        return None
+    filename = publication['filename']
+    if any(re.search(pats['diagram_words'], value, re.I) for value in (filename, publication['title'])):
+        return t('rule.diagram-as-image')
+    paths = tl.get('paths', [])
+    if paths and Path(filename).suffix.lower() in ('.html', '.htm'):
+        visible_limit = int(policy['budgets']['diagram_visible_text'])
+        if html_is_diagram(paths[0], visible_limit, publication['edits']):
+            return t('rule.diagram-as-image')
+
+
 # ------------------------------------------------------------ stop checks
 
 def clean_reply(text):
@@ -1077,6 +1277,12 @@ F = dict  # registry fields
 SOFT_AT_TIER0 = ('AK-promise-todo', 'AK-dangling-question', 'AK-run-it-yourself', 'AK-rule-landed',
                  'AK-reply-language')  # remind once
 
+
+def artifact_example(title, action='publish', **ctx):
+    from .adapters.claude import to_tool
+    return dict(event='before_tool', tool=to_tool('Artifact', {'action': action, 'title': title}), **ctx)
+
+
 RULES = [
     Rule('AK-hook-bypass', ['before_tool'], hook_bypass, fields=F(
         reversible='no: a skipped hook lets unchecked work into history', evidence='agents reach for --no-verify when a hook refuses',
@@ -1121,6 +1327,23 @@ RULES = [
     Rule('AK-strict-readonly', ['before_tool'], strict_readonly, fields=F(
         reversible='yes', evidence='strict tier: a seat acts only after it is admitted', detect='seat not in the registry'),
         examples=[]),
+    Rule(DIAGRAM_RULE, ['before_tool'], diagram_as_image, fields=F(
+        reversible='yes, but the user has to ask again for a file',
+        evidence='a requested architecture diagram was published as a webpage',
+        detect='Claude Artifact publication with a diagram name or one prominent SVG, unless the user requests a page'),
+        examples=[(artifact_example('系统架构图'), 'block'),
+                  (artifact_example('System flow chart'), 'block'),
+                  (artifact_example('Cash flow report'), 'pass'),
+                  (artifact_example('工作流程说明'), 'pass'),
+                  (artifact_example('Flowchart', action='update'), 'pass'),
+                  (artifact_example('Flowchart', state={'prompt': '请把它做成网页'}), 'pass'),
+                  (artifact_example('Flowchart', state={'prompt': 'Please make it a web page.'}), 'pass'),
+                  (artifact_example('Flowchart', state={'prompt': '请做成网页。不，还是直接发 PNG。'}), 'block'),
+                  (artifact_example('Flowchart', state={'prompt': 'The previous version was published as an artifact.'}), 'block'),
+                  (artifact_example('Architecture Decision Records'), 'pass'),
+                  (artifact_example('Flowchart', state={'prompt': '画一张流程图，说明怎么创建网页'}), 'block'),
+                  (artifact_example('Flowchart', state={'prompt': '不要，做成网页会很麻烦'}), 'block'),
+                  (artifact_example('Flowchart', state={'diagram_blocked': ['Flowchart']}), 'pass')]),
     Rule('AK-promise-todo', ['turn_stop'], promise_todo, fields=F(
         reversible='yes, but the promise is lost when the window closes', evidence='promises in replies were never done',
         detect='first-person promise without work, a background wait, or a to-do this turn'),

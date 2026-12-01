@@ -69,7 +69,7 @@ agent-kit/                      仓库根目录同时是三家的插件根
 
 ## 统一事件
 
-`session_start(reason)`、`user_turn(prompt)`、`before_tool(tool)`、`after_tool(tool)`、`turn_stop(reply, stop_active)`，另有 Antigravity 的 `step` 和 Claude Code 的 `tool_failure`（记录 `AskUserQuestion` 调用或返回退出码的 Bash 失败事件）。`tool` 统一成 `{name, kind: shell|write|read|other, command, paths, text, response}`。路径按会话的工作目录补全成绝对路径（Codex 的补丁是相对路径）。
+`session_start(reason)`、`user_turn(prompt)`、`before_tool(tool)`、`after_tool(tool)`、`turn_stop(reply, stop_active)`，另有 Antigravity 的 `step` 和 Claude Code 的 `tool_failure`（记录 `AskUserQuestion` 调用或返回退出码的 Bash 失败事件）。`tool` 统一成 `{name, kind: shell|write|read|other, command, paths, text, response}`，Claude Code 的 `Artifact` 发布调用另带 `publication` 的原文件名、标题和编辑。路径按会话的工作目录补全成绝对路径（Codex 的补丁是相对路径）。
 
 同一会话的事件在会话锁下串行处理，三家并行调用工具时，"本轮写过待办""本轮推送过"这类状态不会互相覆盖。回复结束时的检查不解析各家的会话记录，由核心自己记本轮状态；只有 Antigravity 的 Stop 不带回复文字，从它的对话记录末尾取最后一条 PLANNER_RESPONSE（只读末尾，长会话也不慢），取不到就放行。
 
@@ -81,6 +81,11 @@ Codex 用 `turn_id` 判断轮次。同一 ID 的补充消息沿用本轮的工�
 - 进策略：路径和主机规则、严格档、指名窗口的权限、关键词、大小上限、临时会话的标记（`ephemeral_env`、`ephemeral_paths`）、范围外允许写的目录、要不要先确认新规则。
 - 规则写成带触发条件的全局记忆，每条附"应该拦"和"不该拦"的例子，核心自动跑。表达不了的写成用户自己的规则脚本，同样配例子。非内置规则在时限内运行（写坏的正则卡不住每次 hook），脚本里的 print 到不了各家的回复。
 - 临时会话（别的工具起的工人、只读快照）只受安全规则约束，不建工位、不写记忆、不走回复结束时的检查。
+- `AK-diagram-as-image` 在 `before_tool` 检查 Claude Code 的 `Artifact` 发布（`action` 为 `publish` 或省略）。`patterns.diagram_words` 对标题参数和文件名匹配图名，默认英文图名有词边界。泛指的图名跟文档限定词时交给正文判断。
+  - 按本轮原话中最后一条明确的交付格式决定是否放行。用 `patterns.diagram_page_ok` 匹配网页交付，用 `patterns.diagram_image_request` 匹配图片交付。跳过历史描述、网页作为主题的描述和否定语境，识别独立否定词后的紧邻逗号。正则不区分大小写，内置样例使用默认策略。
+  - 正文检测只读至多 512 KiB 的 `.html` 或 `.htm` 普通文件。按发布顺序在内存副本替换唯一匹配的 `old_str`，并对编辑后的内容应用同一上限。HTML 解析跳过 `head`、`script`、`style` 等不可见内容，遇到 `<body>` 时结束省略闭合标签的 `head`。
+  - 正文须有唯一且带绘图元素的外层 SVG。用声明尺寸排除小于 4096 CSS 像素平方的图标，同时检查图标容器和装饰标记。SVG 内的标签不计入正文文字，SVG 外至多允许一个短文本块，并跳过带独立指标区的页面。`budgets.diagram_visible_text` 将 SVG 外的非空白字符数默认限制为 120。
+  - 同一轮按解析后的文件路径只拦一次，提示用 `SendUserFile` 直接发 PNG 或 SVG。同一父轮内的 Claude Code 子代理共享这项状态。Codex 和 Antigravity 适配器尚未映射可供这条规则使用的发布工具。
 - `AK-promise-todo` 在 `turn_stop` 检查承诺有没有着落。能开始就本轮动手，等结果就挂后台等待，现在做不了才记待办并写明依赖。工具完成事件记录本轮写文件、执行非只读命令和挂后台等待的证据。只读查询、帮助命令和启动前失败的工具调用仍照常检查。等待工具名和 shell 命令由 `patterns.background_wait_tools` 和 `patterns.background_wait_commands` 配置。Claude Code 在 PreToolUse 对带命令的 `Monitor` 运行 shell 检查，在 PostToolUse 记录已启动的等待。Bash 的后台参数或任务 ID 也可作为等待证据。
 - `AK-dangling-question` 在 `turn_stop` 检查最后一个正文段落，列表收尾时只看最后一项。检查跳过代码块、有来源标题的末尾链接附录、引语和紧接明确答案的问句。通过 PreToolUse 检查的提问调用当即记入本轮，PostToolUse 记录用户答案。中英文模式由策略的 `patterns.dangling_question` 提供。
 - `AK-run-it-yourself` 在 `turn_stop` 检查正文中让用户运行的行内命令和命令代码块，包括明确指令后紧随的命令列表和 Claude Code 的 `! ` 提示。沿用相同的引语、代码块边界和来源附录处理，也跳过示例段落和结果陈述。`patterns.user_only_commands` 是交给用户的命令名单，正则逐条匹配 shell 解析后的命令，包括同一代码片段里的多条命令。三条规则默认每轮各提醒一次，Tier 1 起每轮各打回一次。

@@ -165,8 +165,8 @@ built-in and global rules. Governance can turn off a domain rule with `action: o
 `rule_overrides` entry keyed by `<domain-id>:<rule>`. A rule names the norm it enforces (`norm: Never force-push`),
 so `agent-kit norms list` shows each norm's real strength without ids cluttering the norms. Built-in rules
 hold for anyone (never skip commit hooks, never force-push, never print private keys, never hide a test's
-exit code behind a pipe, never edit a running shell script in place, agent-kit's own state changes only
-through its commands, standing instructions get written down, and the final reply is in the user's language).
+exit code behind a pipe, never edit a running shell script in place, deliver diagrams as image files,
+change agent-kit's own state through its commands, record standing instructions, and reply in the user's language).
 
 - `AK-promise-todo` asks the agent to start promised work this turn when possible. For a pending result,
   set up a background wait that notifies the session. When work has to be deferred, record a to-do
@@ -179,7 +179,23 @@ through its commands, standing instructions get written down, and the final repl
   Command examples and reports of commands already run are skipped. Set `patterns.user_only_commands` to
   exempt commands that require the user's participation. The defaults cover interactive logins such as `gh auth login`.
 
-Each check reminds once per turn at Tier 0 and sends the reply back once per turn at Tier 1 or higher.
+These three reply checks remind once per turn at Tier 0 and send the reply back once per turn at Tier 1 or higher.
+
+`AK-diagram-as-image` checks Claude Code's `Artifact` before publishing, including calls that omit the action.
+It blocks once per file per turn and asks you to send the diagram directly as PNG or SVG with `SendUserFile`.
+It looks for a case-insensitive `patterns.diagram_words` regex match in the title or filename
+(for example, 架构图, 流程图, 系统架构, diagram, architecture, flowchart and flow chart). The default
+English names use word boundaries. Titles such as Architecture Decision Records, Diagram API Reference
+and 系统架构说明 are checked by content. For local `.html` and `.htm` files, the check reads up to 512 KiB
+and applies any publish edits to an in-memory copy under the same limit. The body check looks for one
+prominent SVG with at most one short text block outside it. `budgets.diagram_visible_text` sets the
+non-whitespace character limit for that block (120 by default). The last explicit delivery instruction in
+the current user prompt determines whether publication is allowed. Configure page and image requests with
+the case-insensitive regex lists `patterns.diagram_page_ok` and `patterns.diagram_image_request`.
+The rule examples use the default policy.
+This rule currently covers Claude Code. The Codex and Antigravity adapters have no mapped equivalent
+publication tool.
+
 Set the patterns in your `policy.json`. Complex checks are
 Python scripts in `~/.agent-kit/rules/`; the daily run self-tests every example. Every command check goes
 through one shell parser (pipes, `&&`, `bash -c`, `ssh host '…'`, `env`/`sudo`/`timeout` wrappers, heredocs).

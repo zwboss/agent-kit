@@ -11,7 +11,7 @@ Unified event (a dict):
   tool        before_tool / after_tool / tool_failure: {'name', 'kind': 'shell'|'write'|'read'|'other', 'command', 'paths', 'text',
               'response' (after_tool, when the harness gives it), 'run_in_background' (Claude Bash),
               'execution_unconfirmed' (Antigravity error without evidence that the tool ran),
-              'delete_only' (dedicated deletion tool)};
+              'delete_only' (dedicated deletion tool), 'publication' (Claude Artifact publish: filename, title, edits)};
               paths are absolute after normalize()
   reply       turn_stop: the assistant's final text ('' when the harness does not give it)
   stop_active turn_stop: a stop check already sent the agent back once this turn

@@ -634,6 +634,9 @@ def log_block(e, ctx, rule, action, msg):
 
 def coverage(rule, harness):
     """How a rule takes effect on a harness: block, next-step (Antigravity after a write), remind, text."""
+    from .builtin import DIAGRAM_RULE
+    if rule.id == DIAGRAM_RULE and rule.source == 'builtin' and harness != 'claude':
+        return 'off'
     if rule.on == {'after_tool'} and rule.action in ('block', 'remind'):
         return 'next-step' if harness == 'antigravity' else 'remind'
     if rule.action != 'block':
