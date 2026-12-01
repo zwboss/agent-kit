@@ -5,6 +5,7 @@ them. Notes queued for the agent (reminders, feedback Antigravity could not deli
 """
 import hashlib
 import time
+from contextlib import contextmanager
 
 from . import store
 
@@ -47,12 +48,52 @@ def follow_rename(s, reg):
     update_domain(s, *seats.membership(new, s.get('sid', ''), reg))
 
 
-def load(sid):
+def follow_binding(s, sid, reg):
+    """Refresh cached identity from the registry, including after a binding is removed."""
+    from . import seats
+    if s.get('ephemeral'):
+        return False
+    previous = s.get('seat', '')
+    was_bound = bool(s.get('seat_binding'))
+    target = seats.bound_seat(reg, sid)
+    if target:
+        s['seat_binding'] = True
+    elif was_bound:
+        s.pop('seat_binding')
+        target = 'dir:' + (s.get('project') or seats.project_root(s.get('cwd')))
+    else:
+        return False
+    s['seat'] = target
+    if previous and previous != target:
+        for key in ('base_at', 'view', 'seat_status', 'inbox_told', 'continuing'):
+            s.pop(key, None)
+        s['pending'] = []
+        update_domain(s, *seats.membership(target, sid, reg))
+    return previous != target or was_bound != bool(s.get('seat_binding'))
+
+
+def load(sid, *, reg=None):
     from . import seats
     s = _load_state(sid)
-    if s.get('seat', '').startswith('name:'):
-        follow_rename(s, seats._load(store.path(seats.REGISTRY)))
+    if s.get('sid'):
+        reg = seats._load(store.path(seats.REGISTRY)) if reg is None else reg
+        follow_rename(s, reg)
+        follow_binding(s, s['sid'], reg)
     return s
+
+
+@contextmanager
+def edit_binding(sid):
+    """Lock the live state before a registry edit and reconcile it after the registry write."""
+    if not sid:
+        yield {}
+        return
+    from . import seats
+    with lock(sid):
+        s = _load_state(sid)
+        yield s
+        if s.get('sid') == sid and follow_binding(s, sid, seats.registry()):
+            save(sid, s)
 
 
 def save(sid, s):

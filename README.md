@@ -69,20 +69,24 @@ Run `agent-kit setup` to check hook heartbeats and choose up to three levels.
 
 With two or three levels, we recommend one global memory-review window
 (tag `journal`). It reads the daily logs, gives you a short brief, tidies stale or conflicting memory, and
-sends short norm and rule proposals to the governance window. You can clear its conversation daily
-because it works from files. You can also defer setup and leave the daily review with the governance window.
+sends short norm and rule proposals to the governance window. You can also defer setup and leave the
+daily review with the governance window.
 
 You can give any window a display name. Try “CEO” and “CEO Assistant”, “Control” and “Memory Review”,
 or any names you like. The window ID in `agent-kit seat list` is the reference to use in commands.
 
 - In the window you choose for governance, run
   `agent-kit seat governance --name "CEO" --quote "<your exact words confirming governance>"`.
-- From governance, register an existing window with
-  `agent-kit seat admit <window> --name "CEO Assistant" --duty "Daily memory review" --tags journal`.
-  In Antigravity, use a dedicated sidebar conversation and pass its agent-kit window ID or project path.
-- In Claude Code or Codex, get a launch command with
+- In Antigravity, open a dedicated sidebar conversation in the same workspace. From governance, run
+  `agent-kit seat new ceo-assistant --name "CEO Assistant" --duty "Daily memory review" --tags journal --session <conversation-id>`.
+  For a domain lead, open another conversation and run
+  `agent-kit seat new ranklist-lead --lead --name "Ranklist Lead" --session <conversation-id>`.
+  Bind a conversation to an already registered named seat with `agent-kit seat admit name:<slug> --session <conversation-id>`.
+  The seat takes effect on the conversation's next message.
+- In Claude Code or Codex, get a launch command from governance with
   `agent-kit seat new memory-review --name "CEO Assistant" --duty "Daily memory review" --tags journal`
-  (add `--harness codex` for Codex). The first argument sets the launch name.
+  (add `--harness codex` for Codex). For an existing window, use
+  `agent-kit seat admit <window> --name "CEO Assistant" --duty "Daily memory review" --tags journal`.
 - To change an existing window's display name, run
   `agent-kit seat admit <window-id> --name "<new display name>"` from governance.
 - To start a domain, governance runs `agent-kit seat new ranklist-lead --lead --name "Ranklist Lead"` or
@@ -239,8 +243,8 @@ agent-kit memory confirm <name> --quote "…"  confirm the current version (gove
 agent-kit norms list                  each norm and its real strength
 agent-kit propose "<what and why>"    propose to the domain lead, or use --target global for governance
 agent-kit seat governance             set this window's role to governance (tier 1), with the user's words
-agent-kit seat new <launch-name> --duty …  register a new window and print its launch command (optional --name)
-agent-kit seat admit <window> --name …    set the display name of a registered window
+agent-kit seat new <slug> --duty …        register a named seat and get a launch command, or bind it with --session
+agent-kit seat admit name:<slug> --session <id>  bind an existing conversation to a named seat
 agent-kit seat list --tree           show the governance, domain, and work seats
 agent-kit seat move <window> --parent <lead|governance>  move a registered work window
 agent-kit seat rename <old> --to <new>  governance renames a window; its memory, to-dos, sessions and records move with it

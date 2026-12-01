@@ -45,8 +45,8 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 每个窗口都可以自取显示名，比如用「CEO / CEO 助理」「总控窗口 / 记忆巡检窗口」，也可以起「整理助手」这样的名字。在命令里用 `agent-kit seat list` 显示的窗口标识来定位窗口。
 
 - 在选定的总控窗口中运行 `agent-kit seat governance --name "CEO" --quote "<确认设为总控窗口的用户原话>"`。
-- 由总控窗口运行 `agent-kit seat admit <窗口> --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal` 登记已有窗口。在 Antigravity 中，先在侧栏选择或新建专用对话，再用它的窗口标识或项目路径登记。
-- 在 Claude Code 或 Codex 中，可运行 `agent-kit seat new memory-review --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal` 获取启动命令，Codex 加 `--harness codex`。位置参数 `memory-review` 是启动时用的名称。
+- 在 Antigravity 中，可以在同一个工作区打开独立的侧栏对话。由总控运行 `agent-kit seat new ceo-assistant --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal --session <conversation-id>`。登记主管时，另开一个对话并运行 `agent-kit seat new ranklist-lead --lead --name "榜单主管" --session <conversation-id>`。已有命名席位可用 `agent-kit seat admit name:<席位名> --session <conversation-id>` 绑定，发送下一条消息时生效。
+- 在 Claude Code 或 Codex 中，由总控运行 `agent-kit seat new memory-review --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal` 获取启动命令，Codex 加 `--harness codex`。登记已有窗口用 `agent-kit seat admit <窗口> --tags journal`，可同时设置 `--name` 和 `--duty`。
 - 已登记的窗口可以用 `agent-kit seat admit <窗口标识> --name "<新显示名>"` 改名。
 - 总控可用 `agent-kit seat new ranklist-lead --lead --name "榜单主管"` 新建主管，或用 `agent-kit seat admit <窗口> --lead` 任命已有窗口。可选 `--scope <目录>` 限制写入范围。用 `seat new <工作窗口> --parent <主管>` 或 `seat admit <工作窗口> --parent <主管>` 登记下属。已登记的工作窗口由总控用 `seat move <工作窗口> --parent <主管|governance>` 迁移。用 `agent-kit seat list --tree` 查看席位关系。
 
@@ -149,8 +149,8 @@ agent-kit memory confirm <规则> --quote "…"  确认当前版本，总控可�
 agent-kit norms list                  每条规范和它的实际力度
 agent-kit propose "<改什么、为什么>"    向领域主管提议，--target global 直接交总控
 agent-kit seat governance             将本窗口设为总控窗口（Tier 1），须引用用户原话
-agent-kit seat new <启动名> --duty …   预先登记新窗口并给出启动命令，可用 --name 设置显示名
-agent-kit seat admit <窗口> --name …    修改已登记窗口的显示名
+agent-kit seat new <席位名> --duty …   登记席位并给出启动命令，也可以用 --session 直接绑定会话
+agent-kit seat admit name:<席位名> --session <会话 ID>   给命名席位绑定已有会话
 agent-kit seat list --tree           查看总控、主管和工作窗口的关系
 agent-kit seat move <窗口> --parent <主管|governance>  迁移已登记的工作窗口
 agent-kit seat rename <旧名> --to <新名>  修改窗口标识，并迁移它的记忆、待办、会话和记录

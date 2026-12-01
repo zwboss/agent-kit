@@ -47,11 +47,12 @@ def heartbeat(harness, event, ms):
         h.setdefault(harness, {})[event or 'unknown'] = {'at': store.now(), 'ms': round(ms)}
 
 
-def context(e, s):
-    seats.identify(e, s)
+def context(e, s, *, reg=None, resolve_identity=True):
+    reg = seats.registry() if reg is None else reg
+    if resolve_identity:
+        seats.identify(e, s, reg=reg)
     eph = bool(s.get('ephemeral'))
     sid = e.get('session', '')
-    reg = seats.registry()
     session.follow_rename(s, reg)
     seat = s['seat']
     tier = 2 if seats.strict() else int(bool(seats.governance_of(reg)))
@@ -77,7 +78,7 @@ def judge(seat, cwd, command='', write='', text='', harness='claude', session_id
     adapters.normalize(e)
     s = {k: (v if not isinstance(v, (list, dict)) else type(v)()) for k, v in session.TURN_FIELDS.items()}
     s.update(seat=seat, project=seats.project_root(cwd))
-    return rules.run(e, context(e, s))
+    return rules.run(e, context(e, s, resolve_identity=False))
 
 
 def who(ctx):
@@ -1023,8 +1024,9 @@ def run_event(harness, ad, e, started):
     state_key = (sid, agent_id) if agent_id else sid
     store.ensure_repo()
     with session.lock(sid):
-        s = session.load(state_key)
-        parent = session.load(sid) if agent_id else {}
+        reg = seats.registry()
+        s = session.load(state_key, reg=reg)
+        parent = session.load(sid, reg=reg) if agent_id else {}
         parent_turn = parent.get('turn_id') or parent.get('turn_start')
         if agent_id:
             if not s.get('sid'):
@@ -1037,10 +1039,12 @@ def run_event(harness, ad, e, started):
         if e.get('transcript'):
             s['transcript'] = e['transcript']  # where governance reads what this window said
         adapters.normalize(e)
-        ctx = context(e, s)
+        ctx = context(e, s, reg=reg)
         if not ctx['ephemeral']:
             epoch = ctx['domain_epoch']
-            if s.get('j') and (s['j'].get('domain', ''), s['j'].get('domain_epoch', '')) != (ctx['domain'], epoch):
+            turn = s.get('j')
+            if turn and (turn['seat'], turn.get('domain', ''), turn.get('domain_epoch', '')) != (
+                    ctx['seat'], ctx['domain'], epoch):
                 jot(journal.close, s, 'interrupted')
             session.update_domain(s, ctx['domain'], epoch, new=new)
             if event not in ('user_turn', 'subagent_start', 'subagent_stop') and e.get('turn_id') and e['turn_id'] != s.get('turn_id'):

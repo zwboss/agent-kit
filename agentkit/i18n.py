@@ -128,6 +128,9 @@ M = {
     'seat.role-work': ('工作窗口，负责项目任务，通过 `agent-kit propose` 提交规范、全局记忆和规则建议',
                        'work window, responsible for project tasks and using `agent-kit propose` for norms, global memory and rules'),
     'seat.name-help': ('为 governance、admit 或 new 设置窗口的显示名', 'Set a display name with governance, admit or new'),
+    'seat.session-help': ('用 new 或 admit 绑定会话 ID（例如 Antigravity 侧栏对话）。配合 --lead 可选定目录席位的会话。',
+                          'With new or admit, bind a session ID (for example, an Antigravity sidebar conversation). '
+                          'With --lead, select a session for a directory seat.'),
     'seat.no-duty': ('（未定）', '(not set)'),
     'seat.list-head': ('总控窗口：{gov}；档位：{tier}', 'Governance: {gov}; tier: {tier}'),
     'seat.pending': ('等待纳入', 'waiting'),
@@ -361,6 +364,8 @@ M = {
                             'Governance window: {seat} (tier 1 from now on: it looks after norms, global memory and the daily review).'),
     'seat.start-command': ('已登记。用这条命令打开这个窗口：{cmd}',
                            'Registered. Open the window with: {cmd}'),
+    'seat.bound-session': ('已将 {seat} 绑定到会话 {sid}。在该会话发送下一条消息即可使用。',
+                           '{seat} is bound to session {sid} and ready for its next message.'),
     'todo.pointer': ('本窗口有 {n} 条未完成的待办，见 {file}。',
                      'This window has {n} open to-dos, see {file}.'),
     'todo.approved': ('已批准：{cmd}',

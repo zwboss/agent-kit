@@ -271,6 +271,8 @@ def cmd_seat(a, bootstrap=False):
     me, sid = actor
     if a.adopt is not None and (a.action not in ('new', 'admit') or not a.lead):
         raise ValueError('--adopt requires seat new or seat admit with --lead')
+    if a.session is not None and (a.action not in ('new', 'admit') or not a.session):
+        raise ValueError('--session requires seat new or seat admit and a session ID')
     if a.clear and (a.action != 'governance' or a.seat or a.name is not None):
         raise ValueError('--clear requires seat governance without a seat or --name')
     if a.action in (None, 'list'):
@@ -342,7 +344,7 @@ def cmd_seat(a, bootstrap=False):
         tags = None if a.tags is None else [x for x in a.tags.split(',') if x]
         if a.replace and not a.lead:
             raise ValueError('--replace requires --lead')
-        if a.session and (not a.lead or not seat.startswith('dir:')):
+        if a.session and seat.startswith('dir:') and not a.lead:
             raise ValueError('--session must identify a known session of the directory lead')
         adopt = [child.strip() for child in a.adopt.split(',')] if a.adopt is not None else []
         if '' in adopt:
@@ -352,7 +354,10 @@ def cmd_seat(a, bootstrap=False):
                     replace=resolve_seat(a.replace) if a.replace else '', adopt=tuple(map(resolve_seat, adopt)))
         if a.action == 'admit':
             govern_close_admit(seat, actor)
-        else:
+        if a.session and seat.startswith('name:'):
+            print(t('seat.bound-session', seat=seats.label(seat), sid=a.session))
+            return 0
+        if a.action == 'new':
             name = seat.partition(':')[2]
             quoted_name = shlex.quote(name)
             if quoted_name == name:
@@ -888,7 +893,7 @@ def run(argv=None):
     p.add_argument('--parent')
     p.add_argument('--reassign', help='drop: move the lead’s children to this lead or governance')
     p.add_argument('--replace', help='with --lead: take over this lead’s existing domain')
-    p.add_argument('--session', help='with --lead: identify the directory session to appoint')
+    p.add_argument('--session', help=t('seat.session-help'))
     p.add_argument('--tree', action='store_true')
     p.add_argument('--read-scope', dest='read_scope', help='directories outside the scope it takes inputs from')
     p.add_argument('--to', help='rename: the new name')

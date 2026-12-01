@@ -1,7 +1,7 @@
-"""Seats: who a session is. A seat is a named session (a name given by the user's launcher) or a project
-directory (a git worktree counts as its main repository). A session's seat is fixed the first time it is
-seen. The registry (seats.json) holds each seat's duty, tags, scope and optional display name. One seat may
-be the governance seat.
+"""Seats: who a session is. A seat is named by an explicit session binding or a launcher, or identified by
+its project directory (a linked worktree counts as its main repository). Launcher and project identities
+are cached the first time a session is seen. The registry holds each seat's duty, tags, scope and name.
+One seat may be the governance seat.
 
 Tiers are the user's choice, never inferred from how many directories were opened:
   0 = no governance seat: every session looks after itself (the default);
@@ -26,8 +26,9 @@ from . import config, onboarding, store
 REGISTRY = 'seats.json'
 REGISTRY_KEYS = {'governance', 'governance_sessions', 'seats', 'pending', 'retired_domains', 'renamed', 'tier0_cleared'}
 SEAT_KEYS = {'name', 'duty', 'since', 'by', 'tags', 'scope', 'read_scope', 'sessions', 'leads_domain',
-             'lead_sessions', 'parent_domain', 'domain_epoch'}
+             'lead_sessions', 'bound_sessions', 'parent_domain', 'domain_epoch'}
 DOMAIN_ID = re.compile(r'd-[a-z0-9][a-z0-9-]*\Z')
+SESSION_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 KEEP_PARENT = object()
 
 
@@ -193,6 +194,8 @@ def _validate(r, check_scope=True):
     for seat, entry in list(entries.items()) + list(pending.items()):
         if not _seat_id(seat) or not isinstance(entry, dict):
             raise ValueError(f'invalid seat entry: {seat}')
+    if any('bound_sessions' in entry for entry in pending.values()):
+        raise ValueError('bound_sessions require a registered named seat')
     renamed = r.get('renamed', {})
     if not isinstance(renamed, dict) or not all(
             _seat_id(old) and _seat_id(new) and old.startswith('name:') and new.startswith('name:')
@@ -203,6 +206,7 @@ def _validate(r, check_scope=True):
     g = policy_governance() or stored
     named = named_in_policy()
     leads = {}
+    bindings = {}
     for seat, entry in entries.items():
         unknown = entry.keys() - SEAT_KEYS
         if unknown:
@@ -213,6 +217,16 @@ def _validate(r, check_scope=True):
         for field in ('scope', 'read_scope', 'tags', 'sessions', 'lead_sessions'):
             if not _strings(entry.get(field, [])):
                 raise ValueError(f'{seat}: invalid {field}')
+        if 'bound_sessions' in entry:
+            bound = entry['bound_sessions']
+            if not seat.startswith('name:') or not _strings(bound) or not all(SESSION_ID.fullmatch(sid) for sid in bound):
+                raise ValueError(f'{seat}: invalid bound_sessions')
+            for sid in bound:
+                if sid in bindings:
+                    raise ValueError(f'session {sid} is already bound to {bindings[sid]}')
+                if sid in r.get('governance_sessions', []):
+                    raise ValueError(f'session {sid} is bound to governance')
+                bindings[sid] = seat
         lead, parent = entry.get('leads_domain'), entry.get('parent_domain')
         if 'domain_epoch' in entry and not isinstance(entry['domain_epoch'], str):
             raise ValueError(f'{seat}: invalid domain epoch')
@@ -239,6 +253,9 @@ def _validate(r, check_scope=True):
             raise ValueError(f'{seat}: lead sessions require a domain')
     conflicts = []
     for seat, entry in entries.items():
+        for sid in entry.get('lead_sessions', []):
+            if sid in bindings and bindings[sid] != seat:
+                raise ValueError(f'session {sid} is bound to directory or lead seat {seat}')
         domain = entry.get('parent_domain')
         if not domain:
             continue
@@ -322,16 +339,27 @@ def ephemeral(e):
     return any(fnmatch.fnmatch(cwd, str(config.expand(g))) for g in pol.get('ephemeral_paths') or [])
 
 
-def identify(e, s):
-    """Seat id of the session behind event `e` ('name:<n>' or 'dir:<project root>'). Fixed for the session the
-    first time it is seen, so `cd` into another repository does not make a new seat."""
-    if s.get('seat'):
-        return s['seat']
-    if ephemeral(e):
+def bound_seat(reg, sid):
+    return next((seat for seat, entry in reg['seats'].items() if sid in entry.get('bound_sessions', [])), '')
+
+
+def identify(e, s, *, reg=None):
+    """Resolve an explicit binding before the cached seat or launcher and directory defaults."""
+    from . import session
+    if s.get('ephemeral'):
+        return ''
+    if not s.get('seat') and ephemeral(e):
         s['seat'], s['ephemeral'] = '', True
         s['project'] = project_root(e.get('cwd'))
         return ''
-    name = seat_name(e.get('session', ''))
+    sid = e.get('session', '')
+    if sid:
+        session.follow_binding(s, sid, registry() if reg is None else reg)
+    if s.get('seat'):
+        if not s.get('project'):
+            s['project'] = project_root(e.get('cwd'))
+        return s['seat']
+    name = seat_name(sid)
     root = project_root(e.get('cwd'))
     s['project'] = root
     s['seat'] = f'name:{name}' if name else f'dir:{root}'
@@ -686,7 +714,10 @@ def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_
     from . import session
     if adopt and not lead:
         raise ValueError('--adopt requires --lead')
-    with _edit(seat) as (r, current):
+    explicit = session_id if seat.startswith('name:') else ''
+    if explicit and not SESSION_ID.fullmatch(explicit):
+        raise ValueError('--session requires a valid session ID')
+    with session.edit_binding(explicit) as state, _edit(seat) as (r, current):
         adopt = tuple(dict.fromkeys(canonical_seat(child, current) for child in adopt))
         existing = current['seats'].get(seat)
         if lead or replace:
@@ -699,7 +730,7 @@ def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_
         actor_domain = lead_domain(*actor, reg=current) if actor else ''
         if actor_domain:
             if existing and any(v is not None for v in (tags_, scope_, read_scope_)):
-                raise ValueError('domain leads can update only the name and duty of existing children')
+                raise ValueError('domain leads cannot change the tags or scope of existing children')
             if set(tags_ or ()) & {'lead', 'journal'}:
                 raise ValueError('domain leads cannot grant lead or journal tags')
         pending = (current['pending'].get(seat) or {}).get('session', '')
@@ -768,11 +799,33 @@ def admit(seat, duty_text='', tags_=None, by='governance', session_id='', scope_
                 entry['parent_domain'] = new_parent
                 if not existing:
                     entry['domain_epoch'] = uuid.uuid4().hex
+        if explicit:
+            _bind_session(entry, seat, explicit, state, actor, current)
         if not pending or not lead or pending == bound:
             r['pending'].pop(seat, None)
     if adopt:
         session.update_seats({seat, *adopt})
     store.commit(f'seats: admit {label(seat)}', by, [store.path(REGISTRY)])
+
+
+def _bind_session(entry, seat, sid, state, actor, reg):
+    owner = bound_seat(reg, sid)
+    if owner and owner != seat:
+        raise ValueError(f'session {sid} is already bound to {owner}')
+    for other, info in reg['seats'].items():
+        if other != seat and sid in info.get('lead_sessions', []):
+            raise ValueError(f'session {sid} is bound to lead seat {other}')
+    if state.get('ephemeral'):
+        raise ValueError('cannot bind an ephemeral session')
+    source = canonical_seat(state.get('seat', ''), reg)
+    if source and source != seat and _is_governance(reg, source, sid):
+        raise ValueError(f'session {sid} is bound to governance')
+    if actor is not None and not _is_governance(reg, *actor):
+        lead = lead_domain(*actor, reg=reg)
+        if not lead or entry.get('parent_domain') != lead or source not in ('', seat):
+            raise ValueError('only governance can bind a session across seats; domain leads can bind their own children')
+    if not owner:
+        entry.setdefault('bound_sessions', []).append(sid)
 
 
 def directory_sessions(seat):
@@ -863,6 +916,9 @@ def drop(seat, reassign=KEEP_PARENT, *, actor=None):
         if r.get('governance') == seat:
             r['governance'] = ''
             r.pop('governance_sessions', None)
+    for sid in entry.get('bound_sessions', []):
+        with session.edit_binding(sid):
+            pass
     if domain_id:
         session.update_seats({seat, *children})
     store.commit(f'seats: drop {display}', 'governance', [store.path(REGISTRY)])

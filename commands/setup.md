@@ -7,10 +7,11 @@ description: Check the installation and guide the user through setup one choice 
 1. Run `agent-kit setup --json`. Use the checklist to pick the next step. Ask one question at a time
    in the user's language with the harness's question tool. Offer to skip at each step. If the user
    chooses to skip, run `agent-kit setup --skip` and end the guide.
-2. If the data directory or a client's hooks still need installing, follow the install steps in the
-   agent-kit skill. If Codex has yet to send a hook heartbeat, ask the user to run `/hooks` in Codex,
-   trust the hooks once, and send a message. For another client awaiting a heartbeat, ask the user to
-   send a message there. Re-run `agent-kit setup --json` after the user acts.
+2. Use the client the user is in for setup and for each new window, unless they ask for another client.
+   If the data directory or the current client's hooks need installing, follow the install steps in the
+   agent-kit skill. If the current client has yet to send a hook heartbeat, ask the user to send a
+   message there. In Codex, have them trust the hooks once with `/hooks` first. Re-run
+   `agent-kit setup --json` after the user acts.
 3. At Tier 0, offer these three choices. Use the user's language.
 
    - **1 level · Single-window use** (**1 级 · 单窗口**), recommended to start. Each window keeps its memory and to-dos. Go to the final check.
@@ -27,33 +28,37 @@ description: Check the installation and guide the user through setup one choice 
 
    1. **Set up a memory-review window (recommended).** It reads the daily logs, gives the user a short
       brief, updates stale or conflicting memory, and sends short proposals for changes to norms and
-      rules to the governance window. It can start a fresh conversation every day because its work is
-      recorded in files.
+      rules to the governance window. Its work is recorded in files.
    2. **Skip for now.** The governance window handles daily review.
 
    If the user picks the first option, ask what to call the review window. Suggest “CEO Assistant” or
    “Memory Review” (“CEO 助理” or “记忆巡检窗口” in Chinese). Any custom name works, such as “整理助手”.
    Register it from the governance window. Omit `--name` if they keep the existing name.
 
+   - **Antigravity.** Open a dedicated sidebar conversation in the current workspace. If
+     `ConversationService/CreateConversation` is available and the user agrees, create the conversation
+     with the chosen title, pin it, and use the returned `conversationId`. From governance, run
+     `agent-kit seat new ceo-assistant --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal --session <conversation-id>`.
+     For an already registered named seat, use `agent-kit seat admit name:<slug> --session <conversation-id>`.
    - **Claude Code or Codex.** For an existing window, run
      `agent-kit seat admit <window> --name "<chosen name>" --duty "Daily memory review" --tags journal`.
      For a new window, run
      `agent-kit seat new memory-review --name "<chosen name>" --duty "Daily memory review" --tags journal`
      and give the user the printed launch command. Add `--harness codex` for Codex.
-   - **Antigravity.** Use a dedicated conversation in the sidebar. Admit an existing one or help the
-     user open one and send a first message. Use the conversation’s agent-kit window ID or its project
-     path as `<window>` in the same `seat admit` command. If conversations in the same project share a
-     window ID, use a separate workspace for memory review.
 
    Any window can keep its existing name or get a display name. To change just the display name later,
    use `agent-kit seat admit <window-id> --name "<new display name>"` from the governance window.
 5. If the user chose 3 levels or wants to add a domain, ask which business line and lead to register.
-   From governance, use `agent-kit seat new ranklist-lead --lead --name "榜单主管"` or
-   `agent-kit seat admit <window> --lead --name "<chosen name>"` for an existing window. Offer an optional
-   `--scope <directories>` to limit writes for the lead and its children. For a directory with multiple
-   sessions, select the lead's session with `--session <id>`. Use `agent-kit seat new <work> --parent <lead>`
-   for a new work window, or `agent-kit seat move <work> --parent <lead>` from governance for a registered one.
-   Check the result with `agent-kit seat list --tree`.
+   In Antigravity, open a dedicated sidebar conversation as above. From governance, run
+   `agent-kit seat new ranklist-lead --lead --name "榜单主管" --session <conversation-id>`.
+   In Claude Code or Codex, run `agent-kit seat new ranklist-lead --lead --name "榜单主管"` and use
+   the printed launch command. Add `--harness codex` for Codex. To appoint an existing window, use
+   `agent-kit seat admit <window> --lead --name "<chosen name>"`. Add `--session <id>` to bind a named
+   seat or to select a session for a directory lead when several share the directory.
+   Offer an optional `--scope <directories>` to limit writes for the lead and its children. Register a work
+   window with `agent-kit seat new <work> --parent <lead>` and add `--session <conversation-id>` for a sidebar
+   conversation. For an already registered work window, use `agent-kit seat move <work> --parent <lead>` from
+   governance. Check the result with `agent-kit seat list --tree`.
 6. Run `agent-kit doctor` and check the data directory, hook heartbeats, and any issues it reports.
    Tell the user what passed and what still needs attention. When the chosen setup checks out, run
    `agent-kit setup --done`. The user can revisit the checklist at any time with `agent-kit setup` or
@@ -68,7 +73,7 @@ as structured data. Use the preview to identify the windows and commands for the
 | Switch | What to run |
 | --- | --- |
 | 1 → 2 | In the chosen governance window, run `agent-kit seat governance --quote "..."` with the user's exact words. Recommend one global window tagged `journal` for memory review. |
-| 2 → 3 | From governance, run `agent-kit seat new <lead> --lead --adopt <work1,work2>`, or use `seat admit` for an existing lead candidate. Use `seat new <work> --parent <lead>` for a new work window. |
+| 2 → 3 | From governance, run `agent-kit seat new <lead> --lead --adopt <work1,work2>`, or use `seat admit` for an existing lead candidate. Use the current client's instructions above to open or bind each window. |
 | 3 → 2 | From governance, run `agent-kit seat flatten`. To demote only one lead, run `agent-kit seat demote <lead>`. |
 | 2 → 1 or 3 → 1 | From governance, run `agent-kit seat governance --clear --quote "..."` with the user's exact request. Level 3 domains are retired in the same registry update. The preview identifies any `policy.json` settings that block the return to Tier 0. |
 

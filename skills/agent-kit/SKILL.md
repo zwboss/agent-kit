@@ -184,7 +184,8 @@ first; each closes by naming what it left behind (`--left memory:<file> | norm:<
   root cause and land it at the right layer; a mistake that recurs moves up a layer (text → remind → block).
 - **proposal**: land it, or close it with the reason.
 - **admit / admit-review**: register a window's duty and scope (`agent-kit seat admit <window> --duty "…" [--scope <dirs>]`);
-  open a new window with its duty set first: `agent-kit seat new <name> --duty "…"` prints the command to start it.
+  `agent-kit seat new <name> --duty "…"` prints a launch command. Add `--session <id>` to bind it to a
+  conversation that already exists, such as a new Antigravity sidebar conversation.
 - **unapproved**: ask the user to approve the listed verify commands. **confirm**: a new rule waits for the
   user. **digest**: relay the weekly digest.
 - Loosening the governance window's own constraints needs the user's words first: `agent-kit grant "<…>"`.
@@ -197,6 +198,8 @@ keep what matters, after the user picks), `/agent-kit:todo`, `/agent-kit:review`
 `/agent-kit-pane` (background pane). In Codex and Antigravity, follow the same steps when the user asks.
 
 ## Setting agent-kit up for a user
+
+Use the current client for setup and for new windows unless the user asks for another client.
 
 1. `agent-kit init --plan` (with `--profile DIR` when the user keeps one) prints what it will do and the
    questions (JSON): at most two, none when the profile answers them. It installs only the harness you run in.
@@ -220,27 +223,34 @@ keep what matters, after the user picks), `/agent-kit:todo`, `/agent-kit:review`
 
    1. **Set up a memory-review window (recommended).** It reads daily logs, gives the user a short brief,
       updates stale or conflicting memory, and sends short norm and rule proposals to governance. Its
-      files carry the work forward, so its conversation can be cleared daily.
+      files carry the work forward.
    2. **Skip for now.** The governance window does the daily review.
 
    If the user wants a review window, ask for its display name. Suggest “CEO Assistant” or “Memory Review”
    (“CEO 助理” or “记忆巡检窗口” in Chinese). Any custom name works, including “整理助手”. Register
-   the window from governance. Omit `--name` if they keep the existing name. In **Claude Code or Codex**, run
-   `agent-kit seat admit <window> --name "<chosen name>" --duty "Daily memory review" --tags journal` for
-   an existing window. For a new window, run
-   `agent-kit seat new memory-review --name "<chosen name>" --duty "Daily memory review" --tags journal`
-   (add `--harness codex` for Codex) and give the user the printed launch command.
-   In **Antigravity**, use a dedicated sidebar conversation. Admit one that already exists or help the
-   user open one and send a first message. Use its agent-kit window ID or project path in the same
-   `seat admit` command. If conversations in the same project share a window ID, use a separate workspace
-   for memory review.
+   the window from governance. Omit `--name` if they keep the existing name.
+
+   - **Antigravity.** Open a dedicated sidebar conversation in the current workspace. If
+     `ConversationService/CreateConversation` is available and the user agrees, create the conversation
+     with the chosen title, pin it, and use the returned `conversationId`. Run
+     `agent-kit seat new ceo-assistant --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal --session <conversation-id>`.
+     For an already registered named seat, use `agent-kit seat admit name:<slug> --session <conversation-id>`.
+   - **Claude Code or Codex.** For an existing window, run
+     `agent-kit seat admit <window> --name "<chosen name>" --duty "Daily memory review" --tags journal`.
+     For a new window, run
+     `agent-kit seat new memory-review --name "<chosen name>" --duty "Daily memory review" --tags journal`
+     (add `--harness codex` for Codex) and give the user the printed launch command.
 
    A display name applies to any registered window. Change it with
    `agent-kit seat admit <window-id> --name "<new display name>"`. Keep using the window ID in commands.
 
-   For 3 levels, appoint a lead from governance with `agent-kit seat new ranklist-lead --lead --name "榜单主管"`
-   or `agent-kit seat admit <window> --lead --name "Agent 主管"`. Offer `--scope <directories>` as an
-   optional write limit. Register a work window below the lead with `seat new <work> --parent <lead>`.
+   For 3 levels, appoint a lead from governance. In Antigravity, open a dedicated sidebar conversation
+   as above and run `agent-kit seat new ranklist-lead --lead --name "榜单主管" --session <conversation-id>`.
+   In Claude Code or Codex, run `agent-kit seat new ranklist-lead --lead --name "榜单主管"` and use the
+   printed launch command. Add `--harness codex` for Codex. Appoint an existing window with
+   `agent-kit seat admit <window> --lead --name "Agent 主管"`. Offer `--scope <directories>` as an optional
+   write limit. Register a work window below the lead with `seat new <work> --parent <lead>`. Add
+   `--session <conversation-id>` for a sidebar conversation.
    Governance can move a registered window with `seat move <work> --parent <lead|governance>`.
    Use `seat list --tree` to check the hierarchy. One global `journal` window serves all domains.
 
@@ -257,7 +267,8 @@ appropriate window.
 - **1 → 2.** In the chosen governance window, run `agent-kit seat governance --quote "..."` with
   the user's exact words. Recommend one global `journal` window for memory review.
 - **2 → 3.** From governance, run `agent-kit seat new <lead> --lead --adopt <work1,work2>`.
-  Use `seat admit` to appoint an existing window. Choose direct work seats within the lead's scope.
+  Use `seat admit` to appoint an existing window. Follow the current client's instructions above to open
+  or bind the lead's conversation. Choose direct work seats within the lead's scope.
 - **3 → 2.** From governance, use `agent-kit seat flatten` for all domains or
   `agent-kit seat demote <lead>` for one. A demoted lead and its work seats become direct work seats.
 - **2 → 1 or 3 → 1.** From governance, run `agent-kit seat governance --clear --quote "..."` with

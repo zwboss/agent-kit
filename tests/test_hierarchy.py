@@ -283,6 +283,198 @@ class LevelSwitches(Home):
         self.appoint_governance()
 
 
+class SessionBindings(Home):
+    def setUp(self):
+        super().setUp()
+        self.directory = f'dir:{self.project.resolve()}'
+        quote = 'Make this the governance window'
+        self.prompt('cid-ceo', quote)
+        self.ok('cid-ceo', 'seat', 'governance', '--name', 'CEO', '--quote', quote)
+
+    def prompt(self, sid, text='Continue in this conversation'):
+        out, err, code = self.run_hook('antigravity', {
+            'hookEventName': 'PreInvocation', 'conversationId': sid, 'cwd': str(self.project),
+            'lastUserInput': text, 'invocationNum': 0,
+        })
+        self.assertEqual(code, 0, out + err)
+        return out
+
+    def command(self, sid, *args):
+        return self.cli(*args, env={'ANTIGRAVITY_CONVERSATION_ID': sid})
+
+    def ok(self, sid, *args):
+        code, out, err = self.command(sid, *args)
+        self.assertEqual(code, 0, out + err)
+        return out
+
+    def denied(self, sid, *args):
+        code, out, err = self.command(sid, *args)
+        self.assertEqual(code, 1, out + err)
+        return err
+
+    def snapshot(self):
+        return {p.relative_to(self.home()): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in self.home().rglob('*')}
+
+    def test_shared_cwd_conversations_have_separate_roles_and_inboxes(self):
+        assistant = 'name:ceo-assistant'
+        lead = 'name:ranklist-lead'
+        out = self.ok('cid-ceo', 'seat', 'new', 'ceo-assistant', '--name', 'CEO 助理',
+                      '--duty', 'Review shared memory', '--tags', 'journal', '--session', 'cid-assistant')
+        self.assertIn('bound to session cid-assistant', out)
+        self.assertNotIn('AGENT_KIT_SEAT', out)
+        self.ok('cid-ceo', 'seat', 'new', 'ranklist-lead', '--lead', '--name', '榜单主管',
+                '--session', 'cid-ranklist')
+        self.ok('cid-ceo', 'seat', 'new', 'agent-lead', '--lead', '--session', 'cid-agent')
+        reg = seats.registry()
+        self.assertEqual(reg['governance_sessions'], ['cid-ceo'])
+        self.assertEqual(reg['seats'][assistant]['bound_sessions'], ['cid-assistant'])
+        self.assertEqual(reg['seats'][assistant]['sessions'], ['cid-assistant'])
+        self.assertEqual(reg['seats'][lead]['bound_sessions'], ['cid-ranklist'])
+        item = govern.add('daily-review', 'Review marker for the assistant', dedupe='daily-review')
+        for sid, seat in (('cid-ceo', self.directory), ('cid-other', self.directory),
+                          ('cid-assistant', assistant), ('cid-ranklist', lead)):
+            with self.subTest(sid=sid):
+                if sid == 'cid-assistant':
+                    with mock.patch.dict(os.environ, {'AGENT_KIT_SEAT': 'ranklist-lead'}):
+                        out = self.prompt(sid)
+                else:
+                    out = self.prompt(sid)
+                self.assertEqual(item in out, sid == 'cid-assistant')
+                state = store.read_json(session._file(sid))
+                self.assertEqual((state['seat'], state['cwd']), (seat, str(self.project)))
+                self.assertEqual(seats.authorize(seat, sid, 'hierarchy'), sid == 'cid-ceo')
+                self.assertEqual(seats.authorize(seat, sid, 'review'), sid == 'cid-assistant')
+                self.assertEqual(bool(seats.lead_domain(seat, sid)), sid == 'cid-ranklist')
+
+        rank_domain = seats.lead_domain(lead, 'cid-ranklist')
+        agent_domain = seats.lead_domain('name:agent-lead', 'cid-agent')
+        self.assertTrue(seats.authorize(lead, 'cid-ranklist', 'domain_write', rank_domain))
+        self.assertFalse(seats.authorize(lead, 'cid-ranklist', 'domain_read', agent_domain))
+        self.assertFalse(seats.authorize(lead, 'cid-ranklist', 'domain_write', agent_domain))
+        self.assertIn(item, self.ok('cid-assistant', 'inbox'))
+        self.assertNotIn(item, self.ok('cid-other', 'inbox'))
+        self.denied('cid-other', 'seat', 'new', 'other-work', '--session', 'cid-new')
+
+        before = self.snapshot()
+        report = json.loads(self.ok('cid-ceo', 'setup', '--json'))
+        self.assertEqual(report['depth'], 2)
+        self.assertEqual(len(report['domains']), 2)
+        self.assertEqual(report['journal'], ['CEO 助理 (ceo-assistant)'])
+        diagnostics = self.ok('cid-ceo', 'doctor')
+        self.assertIn('CEO 助理', diagnostics)
+        self.assertNotRegex(diagnostics, r'(?m)^\s*!! ')
+        self.assertEqual(before, self.snapshot())
+
+    def test_binds_an_existing_conversation_before_its_next_hook(self):
+        self.prompt('cid-existing', 'Original directory-seat message')
+        path = session._file('cid-existing')
+        self.assertEqual(store.read_json(path)['seat'], self.directory)
+        self.ok('cid-ceo', 'seat', 'new', 'ceo-assistant', '--tags', 'journal',
+                '--duty', 'Review shared memory', '--session', 'cid-existing')
+        saved = store.read_json(path)
+        self.assertEqual(saved['seat'], 'name:ceo-assistant')
+        self.assertEqual(saved['prompt'], 'Original directory-seat message')
+        self.assertIn('Review shared memory', self.prompt('cid-existing', 'Next message'))
+        self.assertEqual(session.load('cid-existing')['seat'], 'name:ceo-assistant')
+
+    def test_collision_and_domain_authority_checks(self):
+        for slug, sid, opts in (('rank', 'cid-rank', ('--lead',)), ('agent', 'cid-agent', ('--lead',)),
+                                ('review', 'cid-review', ('--tags', 'journal'))):
+            self.ok('cid-ceo', 'seat', 'new', slug, *opts, '--session', sid)
+            self.prompt(sid)
+        self.ok('cid-agent', 'seat', 'new', 'agent-child', '--session', 'cid-agent-child')
+        self.prompt('cid-existing')
+        self.assertIn('bound to governance', self.denied('cid-ceo', 'seat', 'new', 'collision',
+                                                         '--session', 'cid-ceo'))
+        self.assertIn('already bound', self.denied('cid-ceo', 'seat', 'new', 'collision',
+                                                   '--session', 'cid-rank'))
+        other = self.tmp / 'directory-lead'
+        other.mkdir()
+        self.run_hook('antigravity', {'hookEventName': 'SessionStart', 'conversationId': 'cid-dir-lead',
+                                      'cwd': str(other)})
+        self.ok('cid-ceo', 'seat', 'admit', str(other), '--lead', '--session', 'cid-dir-lead')
+        self.assertIn('lead seat', self.denied('cid-ceo', 'seat', 'new', 'collision', '--session', 'cid-dir-lead'))
+        self.ok('cid-rank', 'seat', 'new', 'rank-child')
+        before = store.read_json(store.path(seats.REGISTRY))
+        for target, sid in (('name:review', 'cid-free'), ('name:agent-child', 'cid-free'),
+                            (self.directory, 'cid-ceo'), ('name:rank-child', 'cid-agent-child'),
+                            ('name:rank-child', 'cid-existing')):
+            with self.subTest(target=target, sid=sid):
+                self.denied('cid-rank', 'seat', 'admit', target, '--session', sid)
+        self.denied('cid-rank', 'seat', 'new', 'extra-review', '--tags', 'journal', '--session', 'cid-free')
+        self.denied('cid-rank', 'seat', 'new', 'extra-lead', '--lead', '--session', 'cid-free')
+        self.assertEqual(store.read_json(store.path(seats.REGISTRY)), before)
+        self.assertIn('bound to session', self.ok('cid-rank', 'seat', 'admit', 'name:rank-child',
+                                                 '--session', 'cid-free'))
+        self.prompt('cid-free')
+        entry = seats.registry()['seats']['name:rank-child']
+        self.assertEqual(entry['parent_domain'], seats.lead_domain('name:rank', 'cid-rank'))
+        self.assertEqual(session.load('cid-free')['seat'], 'name:rank-child')
+
+    def test_rename_keeps_binding_and_drop_releases_it(self):
+        self.ok('cid-ceo', 'seat', 'new', 'review', '--tags', 'journal', '--session', 'cid-review')
+        self.prompt('cid-review')
+        self.ok('cid-ceo', 'seat', 'rename', 'review', '--to', 'assistant')
+        self.assertEqual(seats.registry()['seats']['name:assistant']['bound_sessions'], ['cid-review'])
+        self.assertEqual(store.read_json(session._file('cid-review'))['seat'], 'name:assistant')
+        self.ok('cid-ceo', 'seat', 'drop', 'name:assistant')
+        self.assertEqual(store.read_json(session._file('cid-review'))['seat'], self.directory)
+        self.prompt('cid-review')
+        self.assertFalse(seats.authorize(self.directory, 'cid-review', 'review'))
+        self.assertFalse(seats.is_governance(self.directory, 'cid-review'))
+        self.ok('cid-ceo', 'seat', 'admit', 'name:work', '--session', 'cid-review')
+        self.assertEqual(store.read_json(session._file('cid-review'))['seat'], 'name:work')
+
+    def test_registry_rejects_invalid_or_conflicting_bindings(self):
+        self.ok('cid-ceo', 'seat', 'new', 'work', '--session', 'cid-work')
+        path = store.path(seats.REGISTRY)
+        for seat, value in ((self.directory, ['cid-other']), ('name:other', ['cid-work']),
+                            ('name:other', ['cid-ceo']), ('name:other', ['cid-other', 'cid-other']),
+                            ('name:other', ['']), ('name:other', ['../escape']), ('name:other', 'cid-other')):
+            with self.subTest(seat=seat, value=value):
+                raw = store.read_json(path)
+                raw['seats'].setdefault(seat, {})['bound_sessions'] = value
+                with self.assertRaisesRegex(ValueError, r'bound_sessions|bound to'):
+                    seats._validate(raw)
+        self.denied('cid-ceo', 'seat', 'new', 'invalid', '--session', '../escape')
+
+    def test_binding_waits_for_an_in_progress_hook_save(self):
+        sid = 'cid-existing'
+        self.prompt(sid)
+        saving, binding, release = (threading.Event() for _ in range(3))
+        save, lock = session.save, session.lock
+
+        def pause_first_save(key, state):
+            if not saving.is_set():
+                saving.set()
+                if not release.wait(10):
+                    raise TimeoutError('test hook was not released')
+            return save(key, state)
+
+        def watch_binding_lock(key):
+            if saving.is_set():
+                binding.set()
+            return lock(key)
+
+        with mock.patch.object(session, 'save', side_effect=pause_first_save), \
+                mock.patch.object(session, 'lock', side_effect=watch_binding_lock), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            running = pool.submit(self.prompt, sid, 'Message from the running hook')
+            try:
+                self.assertTrue(saving.wait(5))
+                mutate = pool.submit(seats.admit, 'name:work', session_id=sid, actor=(self.directory, 'cid-ceo'))
+                self.assertTrue(binding.wait(5))
+                self.assertFalse(mutate.done())
+            finally:
+                release.set()
+            running.result(timeout=10)
+            mutate.result(timeout=10)
+        saved = store.read_json(session._file(sid))
+        self.assertEqual(saved['seat'], 'name:work')
+        self.assertEqual(saved['prompt'], 'Message from the running hook')
+
+
 class Hierarchy(Home):
     def setUp(self):
         super().setUp()
