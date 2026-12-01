@@ -589,7 +589,7 @@ json.dump(d, open(f, 'w'), indent=2)
         self.assertEqual(settings.read_bytes(), before)                  # exactly as before, plugins and all
         self.assertFalse((Path(self.tmp / 'home') / 'codex-called').exists())  # a shell it never installed is not touched
 
-    def test_reinit_adds_question_failure_and_subagent_hooks_to_an_existing_install(self):
+    def test_reinit_updates_tool_and_subagent_hooks_on_an_existing_install(self):
         from unittest.mock import patch
         from agentkit import install, store
 
@@ -601,17 +601,21 @@ json.dump(d, open(f, 'w'), indent=2)
         before = settings.read_bytes()
 
         lifecycle = ('SubagentStart', 'SubagentStop')
-        old_events = tuple(entry for entry in install.HOOK_EVENTS if entry[0] not in ('PostToolUseFailure', *lifecycle))
+        old_events = tuple((event, matcher.replace('|Monitor', '') if event == 'PostToolUse' else matcher, timeout)
+                           for event, matcher, timeout in install.HOOK_EVENTS
+                           if event not in ('PostToolUseFailure', *lifecycle))
         with patch.object(install, 'HOOK_EVENTS', old_events):
             install.apply(harnesses=['claude'], manage=False, daily='none')
         self.assertEqual(json.loads(settings.read_text())['hooks']['PostToolUseFailure'], [custom])
+        self.assertNotIn('Monitor', json.loads(settings.read_text())['hooks']['PostToolUse'][0]['matcher'])
 
         for _ in range(2):
             code, out, err = self.cli('init', '--yes', '--harness', 'claude', '--no-manage', '--daily', 'none')
             self.assertEqual(code, 0, out + err)
             hooks = json.loads(settings.read_text())['hooks']
             command = {'type': 'command', 'command': install.hook_command(), 'timeout': 15}
-            self.assertEqual(hooks['PostToolUseFailure'], [custom, {'matcher': 'AskUserQuestion', 'hooks': [command]}])
+            self.assertEqual(hooks['PostToolUseFailure'], [custom, {'matcher': 'AskUserQuestion|Bash', 'hooks': [command]}])
+            self.assertIn('Monitor', hooks['PostToolUse'][0]['matcher'].split('|'))
             for event in lifecycle:
                 self.assertEqual(hooks[event], [{'matcher': '*', 'hooks': [command]}])
             self.assertEqual(store.state('claude-settings.before').read_bytes(), before)
@@ -619,6 +623,80 @@ json.dump(d, open(f, 'w'), indent=2)
         code, out, err = self.cli('uninstall')
         self.assertEqual(code, 0, out + err)
         self.assertEqual(settings.read_bytes(), before)
+
+    def test_doctor_detects_old_claude_hook_matchers_without_writing(self):
+        from agentkit import config, install, store
+
+        self.fake_claude()
+        config.set_config(harnesses=['claude'])
+        store.write_json(store.state('heartbeat.json'), {'claude': {'turn_stop': {'at': '2025-01-01', 'ms': 3}}})
+        settings = install.settings_file()
+        command = {'type': 'command', 'command': install.hook_command()}
+        other = {'type': 'command', 'command': '~/bin/other-hook'}
+        for post, failure, missing in (
+                ([{'matcher': 'Edit|Bash', 'hooks': [command]}, {'matcher': 'Monitor', 'hooks': [other]}],
+                 [{'matcher': 'AskUserQuestion', 'hooks': [command]}], ('PostToolUse/Monitor', 'PostToolUseFailure/Bash')),
+                ([{'matcher': 'Edit|Monitor', 'hooks': [command]}],
+                 [{'matcher': 'AskUserQuestion', 'hooks': [command]}], ('PostToolUseFailure/Bash',)),
+                ([{'matcher': '*', 'hooks': [command]}],
+                 [{'matcher': 'AskUserQuestion', 'hooks': [command]}, {'matcher': 'Bash', 'hooks': [command]}], ()),
+                ([{'matcher': '^Mon', 'hooks': [command]}],
+                 [{'matcher': 'AskUserQuestion, Bash', 'hooks': [command]}], ())):
+            with self.subTest(missing=missing):
+                settings.write_text(json.dumps({'hooks': {'PostToolUse': post, 'PostToolUseFailure': failure}}))
+                before = settings.read_bytes()
+                code, out, err = self.cli('doctor')
+                self.assertEqual(code, 0, err)
+                self.assertIn('OK claude', out)
+                self.assertEqual('agent-kit refresh-claude-hooks' in out, bool(missing))
+                self.assertNotIn('agent-kit init --harness claude', out)
+                for subscription in ('PostToolUse/Monitor', 'PostToolUseFailure/Bash'):
+                    self.assertEqual(subscription in out, subscription in missing)
+                self.assertEqual(settings.read_bytes(), before)
+
+    def test_refresh_claude_hooks_preserves_other_installations_and_user_settings(self):
+        from agentkit import config, doctor, install, store
+
+        self.fake_claude()
+        settings = install.settings_file()
+        ours = {'type': 'command', 'command': install.hook_command()}
+        custom = {'type': 'command', 'command': '~/bin/other-hook'}
+        old_settings = {'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [dict(ours, timeout=90, **{'if': 'Bash(git *)'})]}],
+                                  'PostToolUse': [{'matcher': 'Bash', 'hooks': [ours, custom]}],
+                                  'PostToolUseFailure': [{'matcher': 'AskUserQuestion', 'hooks': [ours]}]},
+                        'theme': 'dark', 'enabledPlugins': {'another-plugin': True}}
+        self.policy(adopt={'hooks': ['other-hook']})
+        backup = store.state('claude-settings.before')
+        store.write_text(backup, '{"theme":"dark"}\n')
+        saved = backup.read_bytes()
+        for changed_since_install in (False, True):
+            with self.subTest(changed_since_install=changed_since_install):
+                settings.write_text(json.dumps(old_settings))
+                config.set_config(harnesses=['claude', 'codex', 'antigravity'], daily='07:50', installed='2025-01-01',
+                                  legacy_hooks=[['Stop', {'hooks': [custom]}]], claude_settings_after=install.settings_digest())
+                before = config.config()
+                if changed_since_install:
+                    settings.write_text(json.dumps(dict(old_settings, model='example-model')))
+                code, out, err = self.cli('refresh-claude-hooks')
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(doctor.missing_claude_work_hooks(), [])
+                if not changed_since_install:
+                    before['claude_settings_after'] = install.settings_digest()
+                self.assertEqual(config.config(), before)
+                result = json.loads(settings.read_text())
+                for event, entries in old_settings['hooks'].items():
+                    self.assertEqual(result['hooks'][event][:len(entries)], entries)
+                self.assertEqual(result['hooks']['PreToolUse'], old_settings['hooks']['PreToolUse'])
+                self.assertEqual([entry['matcher'] for entry in result['hooks']['PostToolUse']], ['Bash', 'Monitor'])
+                self.assertEqual([entry['matcher'] for entry in result['hooks']['PostToolUseFailure']],
+                                 ['AskUserQuestion', 'Bash'])
+                self.assertEqual(result['theme'], 'dark')
+                self.assertEqual(result['enabledPlugins'], old_settings['enabledPlugins'])
+                self.assertEqual(result.get('model'), 'example-model' if changed_since_install else None)
+                self.assertEqual(backup.read_bytes(), saved)
+                refreshed = settings.read_bytes()
+                self.assertEqual(self.cli('refresh-claude-hooks')[0], 0)
+                self.assertEqual(settings.read_bytes(), refreshed)
 
     def test_a_settings_file_changed_since_gets_only_agent_kits_part_undone(self):
         from agentkit import install

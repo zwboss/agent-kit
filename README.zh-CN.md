@@ -32,7 +32,7 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 
 - **Claude Code** 的钩子写进 `~/.claude/settings.json`，运行中的会话会重新读这个文件：已经开着的窗口下一次动作就用上 agent-kit，不用重启。插件里只放技能、命令和面板。
 - **Codex** 会请你信任一次插件的 hook（"Hooks need review" → 信任，或者输入 `/hooks`）。
-- `agent-kit doctor` 列出各家 hook 的情况和耗时、每条规则在各家怎么生效、最近每个会话拿到了什么、各项大小上限用了多少。
+- `agent-kit doctor` 列出各家 hook 的情况和耗时、每条规则在各家怎么生效、最近每个会话拿到了什么、各项大小上限用了多少。Claude Code 缺少 Monitor 完成事件或 Bash 失败事件订阅时会提示用 `agent-kit refresh-claude-hooks` 补齐。此命令保留现有 hook 设置、各家安装登记和每日任务配置。
 
 运行 `agent-kit setup` 可以查看钩子心跳，并按需要配置最多三级席位。
 
@@ -102,7 +102,11 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 
 **声明式规则存放在全局记忆或领域记忆里。** 每条规则用一个 Markdown 文件，包含 `when`（事件与正则、条件或路径）、`action`（`remind` 或 `block`）、`fields` 和 `examples`。正文是触发时给 agent 的话。领域规则只约束本域主管和工作窗口，内置规则与全局规则同时生效。总控可用 `action: off`，或在策略的 `rule_overrides` 中按 `<领域ID>:<规则名>` 停用某条领域规则。
 
-内置规则 `AK-promise-todo` 检查回复中的承诺是否记进待办。`AK-dangling-question` 检查回复最后一段是否把决定留给用户，且本轮没有调用提问工具。每轮最多触发一次，Tier 0 发提醒，Tier 1 起打回回复。可以在 `policy.json` 中用 `patterns.dangling_question` 覆盖匹配模式。
+- `AK-promise-todo` 提醒 agent 对能开始的承诺本轮就动手，等结果时挂后台等待，由工具通知本会话。现在做不了才写进待办并写明依赖。本轮工具事件显示已动手或已挂后台等待时即可放行。只读查询和帮助命令仍照常检查。等待工具名和命令可用 `patterns.background_wait_tools` 和 `patterns.background_wait_commands` 配置。
+- `AK-dangling-question` 检查回复最后一段是否把决定留给用户，且本轮没有调用提问工具。匹配模式可用 `patterns.dangling_question` 覆盖。
+- `AK-run-it-yourself` 检查回复是否让用户运行行内代码或命令代码块中的命令，跳过单纯展示的示例和已执行的命令。`patterns.user_only_commands` 列出需要用户亲自运行的命令，默认包含 `gh auth login` 等交互登录命令。
+
+以上规则每轮各触发一次，Tier 0 发提醒，Tier 1 起打回回复。匹配模式在 `policy.json` 中配置。
 
 规则加载失败时，agent-kit 跳过该规则并发提醒，其余规则照常运行。`before_tool` 阶段的 `block` 规则执行失败时，agent-kit 拦截这次工具调用，并报出规则 ID 和错误。其他事件或其他力度的规则执行失败时只发提醒。工具调用后的规则命中作为提醒投递，试运行命中照常记录。策略正则无效时逐项提醒并回退到内置默认值，格式无效的 `rule_overrides` 条目逐项跳过。
 
@@ -110,7 +114,7 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 
 规则可用 `norm: 不要强推` 关联规范，`agent-kit norms list` 会列出执行力度。每日任务自测规则示例。打开 `"confirm_new_rules": true` 后，新规则和修改过的规则先试运行，等你确认当前版本才生效。复杂的全局检查可以写在 `~/.agent-kit/rules/` 下。可选的场景包包括 `coding`、`research` 和 `ops`。
 
-`coding` 包的 `AK-push-ci` 在推送成功后记录更新的分支和完整 SHA，轮尾限时查询目标仓库的 GitHub Actions。从推送开始的那一秒起匹配分支和 SHA，并排除推送前已见过的同秒运行。至少有一次匹配且所有已出现的匹配运行都成功才算确认。运行还没出现时提示稍等后用 `gh run list --commit <sha>` 查询，运行中提示用 `gh run watch <id> --exit-status` 等待，失败时要求如实报告。查询不可用时，工具输出须能把结论关联到同一个 SHA。没配置 CI 的仓库免查。钩子会列出更新的标签供手动确认，批量推送也可能需要手动确认。推送到 fork 时可自动查 fork 自己的 GitHub Actions，上游 PR 检查及目标仓库 GitHub Actions 之外的 CI 需要手动确认。
+`coding` 包的 `AK-push-ci` 在推送成功后记录更新的分支和完整 SHA，轮尾限时查询目标仓库的 GitHub Actions。从推送开始的那一秒起匹配分支和 SHA，并排除推送前已见过的同秒运行。至少有一次匹配且所有已出现的匹配运行都成功才算确认。运行还没出现时提示稍等后用 `gh run list --commit <sha>` 查询，运行中提示用 `gh run watch <id> --exit-status` 等待，失败时要求如实报告。查询不可用时，目标已知的推送仍须用工具输出核对同一个 SHA。目标不明的推送只由推送后完成的阻塞等待确认，命令集合由 `patterns.ci_wait_commands` 配置。列表和快照供查找对应运行。工具事件省略输出字段时，成功完成事件可确认等待。有输出时，`gh run watch` 取最后一帧，至少要有一条明确成功的结果，且所有报告的检查都须成功。没配置 CI 的仓库免查。钩子会列出更新的标签供手动确认，批量推送也可能需要手动确认。推送到 fork 时可自动查 fork 自己的 GitHub Actions，上游 PR 检查及目标仓库 GitHub Actions 之外的 CI 需要手动确认。
 
 **窗口在什么时候拿到什么。** 默认窗口会长期开着。开场：全量（职责、记忆索引、待办、通知；规范只在各家不会自己加载时才给）。每次压缩后：各家不会自己恢复的（职责、记忆索引、一句待办指向）。每条消息前：只给变了的。每个会话自己记着上次看到的样子（规范、每条全局和本窗口记忆、待办、职责），和文件一比就知道变了什么，所以不管是谁、用什么方式改的（别的窗口、shell 命令、编辑器、每日任务）都能收到；自己写的不会再报给自己。开场或压缩那一下漏了（hook 失败，或者那一家没有这个事件），下一条消息时补上。
 

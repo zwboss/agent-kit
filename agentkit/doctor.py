@@ -10,6 +10,12 @@ from . import config, govern, memory, norms, onboarding, rules, seats, store, to
 from .i18n import t
 
 
+def missing_claude_work_hooks():
+    from . import install
+
+    return [f'{event}/{tool}' for event, tool in install.missing_claude_hook_matchers(install.claude_settings())]
+
+
 def structural_issues(reg, actor=None):
     issues = list(getattr(reg, 'import_issues', ()))
     entries = reg['seats']
@@ -58,6 +64,8 @@ def lines(cwd=None, registry=None, issues=None, *, actor=None):
         timing = ', '.join(f"{k}={v['ms']}ms" for k, v in sorted(events.items()) if v.get('ms') is not None)
         if timing:
             out.append(f'   {t("doctor.timing")}: {timing}')
+        if name == 'claude' and (missing := missing_claude_work_hooks()):
+            out.append('!! ' + t('doctor.claude-work-hooks', hooks=', '.join(missing)))
     daily = store.read_json(store.state('daily.json'), {})
     out.append(('OK' if daily.get('checked') else '..') + ' ' + t('doctor.daily', at=cfg.get('daily', 'none'), last=daily.get('checked', '-')))
     errs = store.state('hook-errors.log')

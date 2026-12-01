@@ -1,4 +1,5 @@
 """Track commits pushed this turn and look up their CI verdicts at Stop."""
+import hashlib
 import json
 import os
 import re
@@ -7,11 +8,18 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from . import adapters, shell
+from . import adapters, config, shell
 
 SHA = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
 RUN_LIMIT = 1000
 QUERY_TIMEOUT = 2
+PUSH_REJECTED = re.compile(r'(?m)^\s*!\t|^\s*!\s+\[(?:remote )?(?:rejected|failure)\]|^error: failed to push some refs')
+CI_SUCCESS = {'success', 'pass', 'passed', '✓'}
+CI_FAILURE = {'failure', 'fail', 'failed', 'cancel', 'cancelled', 'timed_out', 'action_required', '✗'}
+CI_WAITING = {'queued', 'pending', 'in_progress', 'running', 'waiting', 'requested'}
+RUN_WATCH_HEADER = re.compile(r'(?m)^[✓✔✗✕×X*-] .+ · \d+(?: \(Attempt #\d+\))?[ \t]*$')
+PR_WATCH_HEADER = re.compile(r'(?m)^(?:All checks were successful|Some checks were not successful)[ \t]*$')
+PR_CHECK_COUNTS = re.compile(r'(\d+) cancelled, (\d+) failing, (\d+) successful, (\d+) skipped, and (\d+) pending checks')
 
 
 def _run(argv, root, timeout, env=None):
@@ -196,43 +204,52 @@ def _branch_pushes(root, args, reported, unchanged):
         yield dict(root=root, remote=remote, ref=ref, repo=repo, sha=sha if confirmed and SHA.fullmatch(sha) else '')
 
 
-def successful_pushes(command, cwd, exit_code, response):
-    """Only the status of a simple push or a shell chain known to have executed it is sufficient."""
-    if exit_code != 0 or not shell.pushes(command):
-        return [], {}, set()
+def observed_pushes(command, cwd, exit_code, response):
+    """Keep possible updates while reserving exact targets for successful, attributable pushes."""
     walked = shell.walk(command, cwd)
-    for i, (cmd, _) in enumerate(walked):
-        if cmd.opaque or (cmd.sep != '&&' and i < len(walked) - 1 and cmd.name not in ('cd', 'pushd')):
-            return [], {}, set()  # later commands could mask failure or a skipped push
-        if cmd.sep not in ('&&', ';') or cmd.name in ('exit', 'return', 'if', 'then', 'else', 'for', 'while', 'case'):
-            return [], {}, set()
+    pushes = list(shell.push_commands(walked))
+    if not pushes:
+        return [], {}, set(), False
     output = _text(response)
     if isinstance(response, dict) and isinstance(response.get('stderr'), str):
         output += '\n' + response['stderr']
-    if re.search(r'(?m)^\s*!\t|^\s*!\s+\[(?:remote )?(?:rejected|failure)\]|^error: failed to push some refs', output):
-        return [], {}, set()
-    pushes = list(shell.push_commands(walked))
-    reported, unchanged = _reported_refs(output) if len(pushes) == 1 else ({}, set())
+    reported, unchanged = _reported_refs(output)
+    rejected = PUSH_REJECTED.search(output)
+    if len(pushes) == 1 and not reported and rejected:
+        return [], {}, set(), False
     if len(pushes) == 1 and not reported and (unchanged or any(line.strip() == 'Everything up-to-date'
                                                              for line in output.splitlines())):
-        return [], {}, set()
-    return pushes, reported, unchanged
+        return [], {}, set(), False
+    exact = exit_code == 0 and not rejected and all(
+        not cmd.opaque and cmd.sep in ('&&', ';')
+        and cmd.name not in ('exit', 'return', 'if', 'then', 'else', 'for', 'while', 'case')
+        and (cmd.sep == '&&' or i == len(walked) - 1 or cmd.name in ('cd', 'pushd'))
+        for i, (cmd, _) in enumerate(walked))
+    return pushes, reported if len(pushes) == 1 else {}, unchanged if len(pushes) == 1 else set(), exact
 
 
-def record_pushes(state, pushes, reported, unchanged, before):
+def unknown_target(push):
+    return not push['ref'].startswith('refs/tags/') and not (push['repo'] and push['ref'] and push['sha'])
+
+
+def record_pushes(state, pushes, reported, unchanged, before, *, exact):
     changed = False
+    completed = time.time()
     if isinstance(before, (int, float)):
         before = {'at': before}  # a pending PreToolUse recorded by the previous version
     for cmd, root, opts, args in pushes:
         if not shell.has_ci(root):
             continue
         entries = []
-        if root and not cmd.opaque and len(opts) % 2 == 0 and all(opt == '-C' for opt in opts[::2]):
+        if exact and root and not cmd.opaque and len(opts) % 2 == 0 and all(opt == '-C' for opt in opts[::2]):
             entries = list(_branch_pushes(root, args, reported, unchanged))
         for push in entries or [dict(root=root, remote='', ref='', repo='', sha='')]:
             # A newer push to this branch supersedes the earlier head. Other branches still need a verdict.
             key = json.dumps([push['repo'].lower() or [push['root'], push['remote']], push['ref']])
+            if not push['ref']:
+                key = hashlib.sha256(json.dumps([root, cmd.remote, opts, args]).encode()).hexdigest()
             push['started'] = before.get('at')
+            push['completed'] = completed
             push['before_run_ids'] = [run_id for repo, run_id in before.get('runs', []) if repo == push['repo'].lower()]
             state['ci_pushes'][key] = push
         changed = True
@@ -346,13 +363,131 @@ def _cli_status(output, sha):
         if sha_token.search(line):
             match = verdict.fullmatch(line.strip())
             statuses.add('_'.join(match[1].lower().split()) if match else '')
-    if statuses & {'failure', 'fail', 'failed', 'cancelled', 'timed_out', 'action_required', '✗'}:
+    return _status_verdict(statuses) if statuses else None
+
+
+def _status_verdict(statuses):
+    if statuses & CI_FAILURE:
         return 'failed', None
-    if statuses & {'queued', 'pending', 'in_progress', 'running', 'waiting'}:
+    if statuses & CI_WAITING:
         return 'pending', None
-    if statuses and statuses <= {'success', 'pass', 'passed', '✓'}:
+    if statuses and statuses <= CI_SUCCESS:
         return 'success', None
-    return ('', None) if statuses else None
+    return '', None
+
+
+def _status_word(value):
+    return '_'.join(value.lower().split()) if isinstance(value, str) else ''
+
+
+def _ci_check_kind(cmd, wait_patterns):
+    args = cmd.argv[1:]
+    options = args[:args.index('--')] if '--' in args else args
+    if cmd.opaque or {'-h', '--help'}.intersection(options):
+        return ''
+    if cmd.name == 'gh' and args[:1] == ['run'] and args[1:2] in (['list'], ['view']):
+        return 'snapshot'
+    if any(re.search(p, ' '.join([cmd.name, *options]), re.I) for p in wait_patterns):
+        return 'wait'
+    if cmd.name == 'ci-status' or cmd.name == 'gh' and args[:2] in (['pr', 'checks'], ['run', 'watch']):
+        return 'snapshot'
+    return ''
+
+
+def checks(command):
+    wait_patterns = config.policy().get('patterns', {}).get('ci_wait_commands', [])
+    return any(_ci_check_kind(cmd, wait_patterns) for cmd in shell.commands(command))
+
+
+def _check_after_push(command, wait_patterns):
+    """A combined tool result is usable only for an unambiguous push-then-check chain."""
+    commands = shell.commands(command, descend=False)
+    for _ in range(3):
+        if len(commands) != 1 or commands[0].opaque:
+            break
+        wrapper = commands[0]
+        script = shell.ssh_command(wrapper.argv) if wrapper.name == 'ssh' else shell.shell_script_arg(wrapper)
+        if not script:
+            break
+        commands = shell.commands(script, descend=False)
+    if any(c.opaque or c.name in shell.SHELLS | {'ssh', 'eval'} for c in commands):
+        return False
+    checks = [i for i, c in enumerate(commands) if _ci_check_kind(c, wait_patterns)]
+    pushes = [i for i, c in enumerate(commands) if shell.is_push(c)]
+    return bool(pushes and len(checks) == 1 and max(pushes) < checks[0]
+                and all(c.sep == '&&' for c in commands[max(pushes):checks[0]]))
+
+
+def _last_watch_snapshot(output, header):
+    # A terminal watch restores the normal screen before emitting the final snapshot.
+    output = re.split(r'\x1b\[\?1049l|\x1b\[(?:2)?J', output)[-1]
+    output = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', output)
+    headers = list(header.finditer(output))
+    return output[headers[-1].start():] if headers else output
+
+
+def _unknown_ci_verdict(output, cmd, *, combined):
+    """Check explicit status rows when the destination SHA cannot be resolved."""
+    pr_checks = cmd.name == 'gh' and cmd.argv[1:3] == ['pr', 'checks']
+    if cmd.name == 'gh' and cmd.argv[1:3] == ['run', 'watch']:
+        output = _last_watch_snapshot(output, RUN_WATCH_HEADER)
+    elif pr_checks:
+        output = _last_watch_snapshot(output, PR_WATCH_HEADER)
+    else:
+        output = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', output)
+    rows = _json(output)
+    if isinstance(rows, dict):
+        jobs = rows.get('jobs')
+        if not isinstance(jobs, list):
+            rows = [rows]
+        elif 'status' in rows or 'conclusion' in rows:
+            rows = [rows, *jobs]
+        else:
+            rows = jobs
+    if isinstance(rows, list):
+        statuses = {_status_word(row.get('conclusion') or row.get('bucket') or row.get('state') or row.get('status'))
+                    if isinstance(row, dict) else '' for row in rows}
+        statuses.update(_status_word(row.get('status')) for row in rows
+                        if isinstance(row, dict) and _status_word(row.get('status')) in CI_WAITING)
+        return _status_verdict(statuses)
+
+    statuses = set()
+    for line in output.splitlines():
+        if not (line := line.strip()):
+            continue
+        if combined and (line == 'Done' or line.startswith(('To ', "branch '")) or any(_reported_refs(line))):
+            continue
+        if cmd.name == 'gh' and (line in ('JOBS', 'ANNOTATIONS') or line.startswith((
+                'Refreshing run status ', 'Triggered via ', 'View this run on GitHub: ',
+                'For more information about the job, try: gh run view ',
+                'For more information about a job, try: gh run view ',
+                'To see the full job log, try: gh run view '))):
+            continue
+        if line.startswith('https://') and not re.search(r'\s', line):
+            continue
+        if pr_checks:
+            if PR_WATCH_HEADER.fullmatch(line) or re.fullmatch(r'NAME\s+DESCRIPTION\s+ELAPSED\s+URL', line):
+                continue
+            if counts := PR_CHECK_COUNTS.fullmatch(line):
+                statuses.update(status for count, status in zip(counts.groups(),
+                                ('cancelled', 'failed', 'success', 'skipped', 'pending')) if int(count))
+                continue
+        fields = line.split('\t')
+        if cmd.name == 'gh' and len(fields) >= 2:
+            status = fields[1] if pr_checks or fields[0].lower() == 'completed' else fields[0]
+        elif run := re.fullmatch(r"Run .+ \(\d+\) (?:has already )?completed with '([a-z_]+)'", line, re.I):
+            status = run[1]
+        elif glyph := re.match(r'^([✓✔✗✕×X*-])\s+', line):
+            status = {'✓': 'success', '✔': 'success', '*': 'pending', '-': 'skipped'}.get(glyph[1], 'failed')
+        elif row := re.fullmatch(r'(?:[0-9a-f]{7,64}\s+.+?|CI|checks?|status):\s*([\w -]+|[✓✗])'
+                                 r'(?:\s+https?://\S+)?', line, re.I):
+            status = row[1]
+        elif re.fullmatch(r'all (?:CI )?(?:checks|jobs|runs) (?:passed|succeeded)\.?', line, re.I):
+            status = 'success'
+        else:
+            status = line
+        statuses.add(_status_word(status))
+    return _status_verdict(statuses)
 
 
 def _gh_repo_arg(args):
@@ -395,21 +530,30 @@ def _unfiltered_list(args, rows, push):
     return len(rows) < min(limit, RUN_LIMIT)
 
 
-def record_check(state, command, cwd, response):
+def record_check(state, command, cwd, response, *, exit_code=None, started=None, pushed_now=False,
+                 allow_missing_output=False):
     """Keep fallback evidence for a push, or return a standalone CI verdict for the journal."""
-    if not (output := _text(response)):
+    output = _text(response)
+    stderr = response.get('stderr') if isinstance(response, dict) else None
+    combined_output = '\n'.join(part for part in (output, stderr) if isinstance(part, str) and part.strip())
+    if not combined_output and not (allow_missing_output and state.get('pushed')):
         return
-    for cmd, here in shell.walk(command, cwd):
-        if cmd.remote or cmd.opaque:
+    wait_patterns = config.policy().get('patterns', {}).get('ci_wait_commands', [])
+    if pushed_now and not _check_after_push(command, wait_patterns):
+        return
+    walked = shell.walk(command, cwd)
+    check_kinds = {c: kind for c, _ in walked if (kind := _ci_check_kind(c, wait_patterns))}
+    isolated_check = len(check_kinds) == 1 and all(
+        not c.opaque and (c in check_kinds or shell.is_push(c) or c.name in shell.SHELLS | {'ssh', 'cd', 'sleep'})
+        for c, _ in walked)
+    for cmd, here in walked:
+        if cmd not in check_kinds:
             continue
         args = cmd.argv[1:]
-        is_gh = cmd.name == 'gh' and (args[:2] == ['pr', 'checks'] or args[:1] == ['run'] and
-                                     args[1:2] in (['list'], ['view'], ['watch']))
-        if cmd.name != 'ci-status' and not is_gh:
-            continue
-        root = shell.repo_of(shell.absolute('.', here))
+        is_gh = cmd.name == 'gh'
+        root = shell.repo_of(shell.absolute('.', here)) if not cmd.remote else ''
         rows, target = None, ''
-        if is_gh and not re.search(r'\bGH_(?:HOST|REPO)=', command):
+        if is_gh and not cmd.remote and not re.search(r'\bGH_(?:HOST|REPO)=', command):
             rows = _json(output)
             if isinstance(rows, (list, dict)):
                 target = _check_repo(root, args)
@@ -423,8 +567,24 @@ def record_check(state, command, cwd, response):
                 return True
             continue
         for push in state['ci_pushes'].values():
+            if unknown_target(push):
+                if check_kinds[cmd] != 'wait':
+                    continue
+                if not pushed_now and started is not None and started < push.get('completed', 0):
+                    continue
+                if allow_missing_output:
+                    status, run = 'success', None  # some harnesses report completion without a response field
+                else:
+                    status, run = _unknown_ci_verdict(combined_output, cmd, combined=pushed_now)
+                if status == 'success' and (not isolated_check or exit_code not in (None, 0) or cmd.sep in ('|', '|&')):
+                    status = ''
+                if status:
+                    push['wait_fallback'] = (status, run)
+                else:
+                    push.pop('wait_fallback', None)
+                continue
             sha, repo = push['sha'], push['repo']
-            if not sha or root != push['root'] or push.get('started') is None:
+            if cmd.remote or not sha or root != push['root'] or push.get('started') is None:
                 continue
             if is_gh:
                 if not target or target.lower() != repo.lower():
@@ -472,7 +632,10 @@ def refresh(state):
                     queried[key] = _run_rows(rows, push, complete=len(rows) < RUN_LIMIT)
                 else:
                     state['ci_query_failed'] = True
-        fallback = push.get('fallback', ('', None)) if started is not None else ('', None)
+        if unknown_target(push):
+            fallback = push.get('wait_fallback', ('', None))
+        else:
+            fallback = push.get('fallback', ('', None)) if started is not None else ('', None)
         status, run = queried[key] if queried[key] is not None else fallback
         statuses.append(status)
         if status == 'pending' and (not waiting or (run and not waiting['id'])):

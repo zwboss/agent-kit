@@ -16,7 +16,7 @@
 
 | 档 | 什么时候 | 用户感知到的 |
 |---|---|---|
-| 0 | 装上（默认） | 说一次就记住、犯一次就不再犯、待办每天核对、每天自检。没有治理窗口，每个窗口各管各的；回复结束时，承诺没记待办（`AK-promise-todo`）、结尾把决定留给用户（`AK-dangling-question`）、要求没落地和回复语言这几项检查每轮各提醒一次；安全拦截照常 |
+| 0 | 装上（默认） | 说一次就记住、犯一次就不再犯、待办每天核对、每天自检。没有治理窗口，每个窗口各管各的。回复结束时，承诺没着落（`AK-promise-todo`）、结尾把决定留给用户（`AK-dangling-question`）、把能自己跑的命令交给用户（`AK-run-it-yourself`）、要求没落地和回复语言各按既有力度提醒。安全拦截照常 |
 | 1 | 用户指定一个治理窗口（在那个窗口里说一声，带用户原话运行 `agent-kit seat governance`） | 规范、全局记忆和巡检由治理窗口负责；新窗口自动纳入，第一次交代完事后请用户确认一次职责；回复结束时的检查照常拦 |
 | 2 | 用户在策略里打开 `strict` | 纳入前只读（提问、发消息、搜索不受影响）、指名窗口才有的权限（如运维）、工作标记（如研究） |
 
@@ -69,11 +69,11 @@ agent-kit/                      仓库根目录同时是三家的插件根
 
 ## 统一事件
 
-`session_start(reason)`、`user_turn(prompt)`、`before_tool(tool)`、`after_tool(tool)`、`turn_stop(reply, stop_active)`，另有 Antigravity 的 `step` 和 Claude Code 的 `tool_failure`（记录 `AskUserQuestion` 调用）。`tool` 统一成 `{name, kind: shell|write|read|other, command, paths, text, response}`；路径按会话的工作目录补全成绝对路径（Codex 的补丁是相对路径）。
+`session_start(reason)`、`user_turn(prompt)`、`before_tool(tool)`、`after_tool(tool)`、`turn_stop(reply, stop_active)`，另有 Antigravity 的 `step` 和 Claude Code 的 `tool_failure`（记录 `AskUserQuestion` 调用或返回退出码的 Bash 失败事件）。`tool` 统一成 `{name, kind: shell|write|read|other, command, paths, text, response}`。路径按会话的工作目录补全成绝对路径（Codex 的补丁是相对路径）。
 
 同一会话的事件在会话锁下串行处理，三家并行调用工具时，"本轮写过待办""本轮推送过"这类状态不会互相覆盖。回复结束时的检查不解析各家的会话记录，由核心自己记本轮状态；只有 Antigravity 的 Stop 不带回复文字，从它的对话记录末尾取最后一条 PLANNER_RESPONSE（只读末尾，长会话也不慢），取不到就放行。
 
-Codex 用 `turn_id` 判断轮次。同一 ID 的补充消息沿用本轮的工具调用记录和 Stop 去重状态。Codex 和 Claude Code 的子代理按 `agent_id` 保存提问和 Stop 状态。`SubagentStart` 记录派发时的父轮，子代理通过写后检查的待办变更记到该父轮。`SubagentStop` 归档子代理日志，两家的子代理状态文件都随会话状态在 14 天后清理。
+Codex 用 `turn_id` 判断轮次。同一 ID 的补充消息沿用本轮的工具调用记录和 Stop 去重状态。Codex 和 Claude Code 的子代理按 `agent_id` 保存提问和 Stop 状态。`SubagentStart` 记录派发时的父轮，子代理确认的工作、后台等待和通过写后检查的待办变更记到仍在进行的同一父轮。`SubagentStop` 归档子代理日志，两家的子代理状态文件都随会话状态在 14 天后清理。
 
 ## 通用机制和个人策略
 
@@ -81,7 +81,9 @@ Codex 用 `turn_id` 判断轮次。同一 ID 的补充消息沿用本轮的工�
 - 进策略：路径和主机规则、严格档、指名窗口的权限、关键词、大小上限、临时会话的标记（`ephemeral_env`、`ephemeral_paths`）、范围外允许写的目录、要不要先确认新规则。
 - 规则写成带触发条件的全局记忆，每条附"应该拦"和"不该拦"的例子，核心自动跑。表达不了的写成用户自己的规则脚本，同样配例子。非内置规则在时限内运行（写坏的正则卡不住每次 hook），脚本里的 print 到不了各家的回复。
 - 临时会话（别的工具起的工人、只读快照）只受安全规则约束，不建工位、不写记忆、不走回复结束时的检查。
-- `AK-dangling-question` 在 `turn_stop` 检查最后一个正文段落，列表收尾时只看最后一项。检查跳过代码块、有来源标题的末尾链接附录、引语和紧接明确答案的问句。通过 PreToolUse 检查的提问调用当即记入本轮，PostToolUse 记录用户答案。中英文模式由策略的 `patterns.dangling_question` 提供，命中时沿用 `AK-promise-todo` 的每轮一次机制。
+- `AK-promise-todo` 在 `turn_stop` 检查承诺有没有着落。能开始就本轮动手，等结果就挂后台等待，现在做不了才记待办并写明依赖。工具完成事件记录本轮写文件、执行非只读命令和挂后台等待的证据。只读查询、帮助命令和启动前失败的工具调用仍照常检查。等待工具名和 shell 命令由 `patterns.background_wait_tools` 和 `patterns.background_wait_commands` 配置。Claude Code 在 PreToolUse 对带命令的 `Monitor` 运行 shell 检查，在 PostToolUse 记录已启动的等待。Bash 的后台参数或任务 ID 也可作为等待证据。
+- `AK-dangling-question` 在 `turn_stop` 检查最后一个正文段落，列表收尾时只看最后一项。检查跳过代码块、有来源标题的末尾链接附录、引语和紧接明确答案的问句。通过 PreToolUse 检查的提问调用当即记入本轮，PostToolUse 记录用户答案。中英文模式由策略的 `patterns.dangling_question` 提供。
+- `AK-run-it-yourself` 在 `turn_stop` 检查正文中让用户运行的行内命令和命令代码块，包括明确指令后紧随的命令列表和 Claude Code 的 `! ` 提示。沿用相同的引语、代码块边界和来源附录处理，也跳过示例段落和结果陈述。`patterns.user_only_commands` 是交给用户的命令名单，正则逐条匹配 shell 解析后的命令，包括同一代码片段里的多条命令。三条规则默认每轮各提醒一次，Tier 1 起每轮各打回一次。
 - 回复语言：中文环境下，回复结束时检查最终回复（中途的进度说明不查；去掉代码、命令、路径和 snake_case、file.ext 这类标识符后，英文字母超过 40 个且多于汉字的 4 倍算英文；各家自动生成的 API 报错文本不算；用户在这条消息里明确要英文时不查）。最终回复取各家 Stop 事件自带的回复文字，不读会话记录（记录可能还没写到最后一条）。重写后仍是英文再打回一次，之后放行，不会死循环。上下文压缩后提醒一次。
 - 窗口怎么开关、怎么推送给治理窗口，由用户自己的脚本接（策略 `notify_command`）。
 
@@ -99,7 +101,7 @@ Codex 用 `turn_id` 判断轮次。同一 ID 的补充消息沿用本轮的工�
 | 治理窗口读的对话记录 | 会话的 `.jsonl`（钩子事件给出路径） | `~/.codex/sessions/…/rollout-…-<线程>.jsonl`（钩子事件给出路径） | `…/brain/<会话>/.system_generated/logs/transcript_full.jsonl`（钩子事件给出路径） |
 | 回合结束给用户的一行提示 | `systemMessage` | `systemMessage` | 无 |
 
-`doctor` 输出每条规则在每家怎么生效、各家每类事件的 hook 耗时、最近每个会话最后一次拿到基础内容的时间。
+`doctor` 输出每条规则在每家怎么生效、各家每类事件的 hook 耗时、最近每个会话最后一次拿到基础内容的时间。对于已登记安装的 Claude Code，它只读检查 `Monitor` 的 PostToolUse 和 Bash 的 PostToolUseFailure 订阅，缺项时提示用 `agent-kit refresh-claude-hooks` 追加缺少的 matcher。该命令保留现有 hook 的 matcher、条件和超时，以及各家安装登记和每日任务配置。
 
 ## 上下文：什么时候给什么
 
@@ -245,10 +247,10 @@ Codex 用 `turn_id` 判断轮次。同一 ID 的补充消息沿用本轮的工�
   - 输入目录（登记表里的 `read_scope`，`agent-kit seat new|duty --read-scope`）：范围外、别的窗口产出的目录，本窗口的程序要拿来当输入。参数含义不认识的程序（包括解释器跑脚本文件）在命令行上指到那里的路径不算写入；确定的写入照旧拦：重定向、`cp`/`mv`/`rm`/`tee`/`dd` 等已知写命令的目标、`tar`/`unzip` 解到那里、Python 代码里的写调用、写文件工具。不认识的程序自己往输入目录里写，查不出来，这是登记输入目录时接受的余量。`seat list`、`doctor` 和会话开头的职责说明都列出这一项。
   - 在别的机器上执行的（`ssh` 的远端命令，以及策略 `remote_commands` 里的运行器）不按本机范围判。
 - 治理窗口的范围：治理窗口定方向、派活（`agent-kit todo assign`、`tell`），自己只改规范、规则、登记表和策略。它没登记范围时哪里都能写（旧行为）；登记了范围（通常是 agent-kit 数据目录和放规则的地方），就和别的窗口一样被 `AK-seat-scope` 管住，工具开发、项目和运维的活做不了，只能派给对应的窗口。
-- 推送后查 CI（`AK-push-ci`）仅适用于配了 CI 的仓库，例如工作树里有 `.github/workflows/*.yml` 或 `.gitlab-ci.yml`。`git -C` 和 `cd` 按实际推送的仓库解析，无法确定的仓库按配了 CI 算。只有能确认 `git push` 退出码为 0 的调用才登记。优先解析 Git 已有输出中的目标分支头，支持普通更新行和 `--porcelain`，用户命令保持原样。Git 报告为 up to date 的引用不登记，已有记录的开始时间也保留。输出缺少提交号时，只有本地源与对应的远端跟踪引用吻合才记录 SHA。跟踪引用只是本地观测，可能缺失或因后续操作改变，此时结论保留为待确认。同一分支再次更新时以最新记录为准。
+- 推送后查 CI（`AK-push-ci`）仅适用于配了 CI 的仓库，例如工作树里有 `.github/workflows/*.yml` 或 `.gitlab-ci.yml`。`git -C` 和 `cd` 按实际推送的仓库解析，无法确定的仓库按配了 CI 算。SSH 推送和缺少退出状态的工具完成事件登记为待确认推送。整条命令非零退出且没有更新回执时也登记为待确认。Git 明确拒绝单次推送且未更新引用时跳过，报告 up to date 的引用也跳过。能确认目标和成功状态时，优先解析 Git 已有输出中的目标分支头，支持普通更新行和 `--porcelain`。输出缺少提交号时，只有本地源与对应的远端跟踪引用吻合才记录 SHA。同一分支再次更新时以最新记录为准。
   - 轮尾按当前策略和窗口范围判定规则是否生效，生效时在两秒预算内查询目标仓库的 GitHub Actions。结构化结果核对完整 SHA 和目标分支 `headBranch`，并要求 `createdAt` 截到秒后大于或等于 `PreToolUse` 开始时间所在的秒。推送开始前本会话已从结构化输出或钩子查询中见过的运行 ID 用来排除同秒旧运行。缺少对应的推送前时间时保持待确认。
   - 至少有一次匹配运行且所有可见的匹配运行都成功才算确认。查询只覆盖当时已出现的运行。如果部分工作流先出现并全部成功，稍后才出现的运行不在该次判断内。运行还没出现时提示稍等后用 `gh run list --commit <sha>` 查询，运行中提示 `gh run watch <id> --exit-status`。同一轮等待提示最多打回一次，首次确认失败时可以再打回一次并要求如实说明。
-  - 查询失败或超时后本轮停止自动查询，降级只采信能关联同一 SHA 的工具输出。结构化列表须匹配仓库、分支和时间，且列表完整。无论是结构化列表还是按 SHA 列全检查的 `ci-status` 输出，只要该 SHA 有任何一行无法确认成功，降级就保留为待确认。单个运行的结果可以提示进行中或失败。自动查询只覆盖目标仓库的 GitHub Actions，包括作为推送目标的 fork。上游 PR 检查和批量推送可能需要手动确认。Git 报告为已更新的标签（包括 `--follow-tags` 带上的标签）保持待确认，并在提示中列出。
+  - 查询失败或超时后本轮停止自动查询，目标已知时只采信能关联同一 SHA 的工具输出。结构化列表须匹配仓库、分支和时间，且列表完整。目标不明时只接受推送后完成的阻塞等待，命令集合由 `patterns.ci_wait_commands` 配置。列表和快照供查找对应运行。工具事件省略输出字段时，成功完成事件可确认等待。有输出时，`gh run watch` 取最后一帧，至少要有一条明确成功的结果，且所有报告的状态行都须成功。单个运行的结果可以提示进行中或失败。自动查询只覆盖目标仓库的 GitHub Actions，包括作为推送目标的 fork。上游 PR 检查和批量推送可能需要手动确认。Git 报告为已更新的标签（包括 `--follow-tags` 带上的标签）保持待确认，并在提示中列出。
   - `agent-kit`、`agy-ask` 只写自己的状态目录；`codex-task` 只有发起可写的工作任务时按它的 `--cwd` 判。
 - 和工作窗口的交互要无感，不打断人在这个窗口里工作：
   - 不进对话框：只有治理窗口接收主动推送，工作窗口的通知只放进 agent 的上下文；

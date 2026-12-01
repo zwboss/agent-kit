@@ -37,9 +37,10 @@ CLAUDE_SETTINGS = ('.claude', 'settings.json')
 CALLER_ENV = (('claude', ('CLAUDECODE', 'CLAUDE_CODE_SESSION_ID')), ('codex', ('CODEX_THREAD_ID', 'CODEX_SESSION_ID')),
               ('antigravity', ('ANTIGRAVITY_AGENT',)))
 HOOK_EVENTS = (('SessionStart', None, 20), ('UserPromptSubmit', None, 15), ('PreToolUse', '*', 15),
-               ('PostToolUse', 'Write|Edit|MultiEdit|NotebookEdit|Bash|AskUserQuestion', 30),
-               ('PostToolUseFailure', 'AskUserQuestion', 15), ('Stop', None, 15),
+               ('PostToolUse', 'Write|Edit|MultiEdit|NotebookEdit|Bash|Monitor|AskUserQuestion', 30),
+               ('PostToolUseFailure', 'AskUserQuestion|Bash', 15), ('Stop', None, 15),
                ('SubagentStart', '*', 15), ('SubagentStop', '*', 15))
+CLAUDE_WORK_MATCHERS = (('PostToolUse', 'Monitor'), ('PostToolUseFailure', 'Bash'))
 PLUGIN_KEYS = ('agent-kit@agent-kit', 'agent-kit-pane@agent-kit')
 
 
@@ -171,6 +172,47 @@ def is_ours(command):
     return 'agent-kit' in command and 'hook --harness claude' in command
 
 
+def _claude_matcher_matches(matcher, tool):
+    if not isinstance(matcher, str):
+        return False
+    if matcher in ('', '*'):
+        return True
+    if re.fullmatch(r'[a-zA-Z0-9_,| -]+', matcher):
+        return tool in {part.strip() for part in re.split(r'[,|]', matcher)}
+    try:
+        return bool(re.search(matcher, tool))
+    except re.error:
+        return False
+
+
+def missing_claude_hook_matchers(settings):
+    """Check the agent-kit subscriptions that installations may need to add."""
+    hooks = settings.get('hooks') if isinstance(settings, dict) else None
+    hooks = hooks if isinstance(hooks, dict) else {}
+
+    def subscribed(entries, tool):
+        return isinstance(entries, list) and any(
+            isinstance(entry, dict) and _claude_matcher_matches(entry.get('matcher', ''), tool)
+            and isinstance(entry.get('hooks'), list) and any(
+                isinstance(h, dict) and h.get('type') == 'command' and is_ours(str(h.get('command', '')))
+                for h in entry['hooks'])
+            for entry in entries)
+
+    return [(event, tool) for event, tool in CLAUDE_WORK_MATCHERS if not subscribed(hooks.get(event), tool)]
+
+
+def _add_missing_claude_hook_matchers(settings):
+    missing = missing_claude_hook_matchers(settings)
+    if not missing:
+        return False
+    hooks = settings.setdefault('hooks', {})
+    timeouts = {event: timeout for event, _, timeout in HOOK_EVENTS}
+    for event, tool in missing:
+        command = {'type': 'command', 'command': hook_command(), 'timeout': timeouts[event]}
+        hooks.setdefault(event, []).append({'matcher': tool, 'hooks': [command]})
+    return True
+
+
 def with_hooks(settings, legacy):
     """agent-kit's hooks in, the adopted ones (a command containing one of `legacy`) out. Returns what came out."""
     hooks = settings.setdefault('hooks', {})
@@ -195,7 +237,7 @@ def with_hooks(settings, legacy):
     return removed
 
 
-def edit_settings(change):
+def edit_settings(change, *, refresh_digest=False):
     """Apply change(dict) to ~/.claude/settings.json under a lock, written whole and renamed into place (a half
     written file would switch off every setting in it). The bytes from before agent-kit's first change are kept."""
     f = settings_file()
@@ -205,6 +247,10 @@ def edit_settings(change):
             cur = json.loads(raw) if raw else {}
         except ValueError:
             return False  # the user's file, broken or being edited: left alone
+        if not isinstance(cur, dict):
+            return False
+        if change(cur) is False:
+            return True
         backup = store.state('claude-settings.before')
         if not backup.exists() and not config.config().get('claude_settings_absent'):
             if raw is None:
@@ -212,8 +258,14 @@ def edit_settings(change):
             else:
                 backup.parent.mkdir(parents=True, exist_ok=True)
                 backup.write_bytes(raw)
-        change(cur)
-        store.write_text(f, json.dumps(cur, ensure_ascii=False, indent=2) + '\n')
+        text = json.dumps(cur, ensure_ascii=False, indent=2) + '\n'
+        store.write_text(f, text)
+        before = hashlib.sha1(raw).hexdigest() if refresh_digest and raw is not None else ''
+        if before and config.config().get('claude_settings_after') == before:
+            with store.update_json(store.path('config.json')) as cfg:
+                # Keep selective uninstall if the user edited settings since the last install.
+                if cfg.get('claude_settings_after') == before:
+                    cfg['claude_settings_after'] = hashlib.sha1(text.encode()).hexdigest()
     return True
 
 
@@ -224,7 +276,8 @@ def settings_digest():
 
 def install_claude_hooks():
     removed = []
-    ok = edit_settings(lambda cur: removed.extend(with_hooks(cur, adopt.spec().get('hooks') or [])))
+    legacy = adopt.spec().get('hooks') or []
+    ok = edit_settings(lambda cur: removed.extend(with_hooks(cur, legacy)))
     if not ok:
         return False, t('init.claude-settings-broken', f=settings_file())
     if removed:
@@ -232,6 +285,14 @@ def install_claude_hooks():
         config.set_config(legacy_hooks=kept + [r for r in removed if r not in kept])
     return True, t('init.claude-hooks', f=settings_file()) + (
         ' ' + t('init.claude-hooks-replaced', n=sum(len(r[1]['hooks']) for r in removed)) if removed else '')
+
+
+def refresh_claude_hooks():
+    if 'claude' not in (config.config().get('harnesses') or []):
+        return False, t('refresh-claude-hooks.not-installed')
+    if not edit_settings(_add_missing_claude_hook_matchers, refresh_digest=True):
+        return False, t('refresh-claude-hooks.settings-broken', f=settings_file())
+    return True, t('init.claude-hooks', f=settings_file())
 
 
 def restore_claude_settings(unchanged):

@@ -89,9 +89,17 @@ def parse(data):
         e.update(event='before_tool' if name == 'PreToolUse' else 'after_tool', tool=to_tool(data.get('toolCall')))
         e['tool_use_id'] = data.get('toolUseId') or (data.get('toolCall') or {}).get('id')
         if name == 'PostToolUse':
-            e['tool']['response'] = data.get('toolResponse') or data.get('toolResult') or data.get('result')
-            if e['tool']['kind'] == 'shell':
-                e['tool']['exit_code'] = shell_exit_code(e['tool']['response'])
+            tl = e['tool']
+            if any(key in data for key in ('toolResponse', 'toolResult', 'result')):
+                tl['response'] = data.get('toolResponse') or data.get('toolResult') or data.get('result')
+            error = data.get('error')
+            if tl['kind'] == 'shell':
+                tl['exit_code'] = shell_exit_code(tl.get('response'))
+                if tl['exit_code'] is None and isinstance(error, str):
+                    if status := re.match(r'exit status (-?\d{1,5})[ \t]*(?:\r?\n|$)', error.strip()):
+                        tl['exit_code'] = int(status[1])
+            if error and tl.get('exit_code') is None:
+                tl['execution_unconfirmed'] = True
     elif name == 'Stop':
         e.update(event='turn_stop', reply=last_reply(e['transcript']),
                  stop_active=bool(data.get('continuationActive')),

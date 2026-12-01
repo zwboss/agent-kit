@@ -17,8 +17,8 @@ Codex and Antigravity, with one shared memory.
   back on uninstall), so there is one memory, not two.
 - **To-dos** say how to tell they are done (a command you approved, a date, or "waiting for the user") and
   are checked every day. If `due:` is later than the day after tomorrow, use `after: <dependency>` or
-  `waiting: user` to say what the item is waiting for. A promise in a reply ("after the build I'll check…")
-  does not end the turn unrecorded.
+  `waiting: user` to say what the item is waiting for. Start promised work this turn when possible and
+  set up a background wait for pending results. Record a to-do when the work has to be deferred.
 - **Mistakes feed back.** Corrections, blocks, retractions, reverts and repeated work are recorded; a
   governance window finds the root cause, lands a rule with tests, and escalates a mistake that recurs
   (text → reminder → block).
@@ -59,7 +59,9 @@ Then:
   window uses agent-kit from its next action, no restart. The plugin carries the skill, the commands and the pane.
 - **Codex** asks you once to trust the plugin's hooks ("Hooks need review" → trust, or `/hooks`).
 - `agent-kit doctor` shows each harness's hooks and how long they take, every rule and how it takes effect,
-  what each recent session was given, and how much of each size budget is used.
+  what each recent session was given, and how much of each size budget is used. It also reports missing
+  Claude Code hook subscriptions for background monitors and failed Bash commands.
+  `agent-kit refresh-claude-hooks` adds the missing subscriptions and preserves existing hook settings, the installation record and the daily schedule.
 
 Run `agent-kit setup` to check hook heartbeats and choose up to three levels.
 
@@ -164,11 +166,21 @@ built-in and global rules. Governance can turn off a domain rule with `action: o
 so `agent-kit norms list` shows each norm's real strength without ids cluttering the norms. Built-in rules
 hold for anyone (never skip commit hooks, never force-push, never print private keys, never hide a test's
 exit code behind a pipe, never edit a running shell script in place, agent-kit's own state changes only
-through its commands, promises become to-dos with `AK-promise-todo`, standing instructions get written
-down, and the final reply is in the user's language). `AK-dangling-question` checks the last paragraph
-of the reply for decisions left to the user without a question-tool call in that turn. It reminds once
-at Tier 0 and sends the reply back once per turn at Tier 1 or higher. Override its phrases with
-`patterns.dangling_question` in `policy.json`. Complex checks are
+through its commands, standing instructions get written down, and the final reply is in the user's language).
+
+- `AK-promise-todo` asks the agent to start promised work this turn when possible. For a pending result,
+  set up a background wait that notifies the session. When work has to be deferred, record a to-do
+  and its dependency. A tool event showing work started or a background wait was set up satisfies the check.
+  Read-only queries and help output leave the check active.
+  Configure wait tool names and commands in `patterns.background_wait_tools` and `patterns.background_wait_commands`.
+- `AK-dangling-question` checks the last paragraph for decisions left to the user without a question-tool
+  call in that turn. Override its phrases with `patterns.dangling_question`.
+- `AK-run-it-yourself` asks the agent to run commands it gives the user in inline code or shell code blocks.
+  Command examples and reports of commands already run are skipped. Set `patterns.user_only_commands` to
+  exempt commands that require the user's participation. The defaults cover interactive logins such as `gh auth login`.
+
+Each check reminds once per turn at Tier 0 and sends the reply back once per turn at Tier 1 or higher.
+Set the patterns in your `policy.json`. Complex checks are
 Python scripts in `~/.agent-kit/rules/`; the daily run self-tests every example. Every command check goes
 through one shell parser (pipes, `&&`, `bash -c`, `ssh host '…'`, `env`/`sudo`/`timeout` wrappers, heredocs).
 Rules that fail to load are skipped with a reminder, and the other rules still run.
@@ -184,12 +196,19 @@ staged secrets, no `curl | sh`, confirm CI after pushing), `"research"` (raw dat
 claims name their result files), `"ops"` (production commands only from the window holding the ops permission).
 
 The coding pack's `AK-push-ci` records updated branches and their head SHAs after a successful push.
+Push calls with incomplete tool results or unresolved targets, including pushes over SSH, remain pending.
 At the end of the turn it queries the destination repository's GitHub Actions for that branch and SHA,
 starting with the second in which the push began. It excludes same-second runs already seen before the
 push. It confirms CI when at least one run matches and every visible matching run has completed
 successfully. An empty result prompts a later `gh run list --commit <sha>` check. Running checks prompt
 `gh run watch <id> --exit-status`, and failures must be reported. If the lookup is unavailable, tool output
-must tie the verdict to the same SHA. Repositories without CI configuration are exempt. The hook lists
+must tie the verdict to the same SHA when it is known. For unresolved targets, CI confirmation requires
+a blocking wait after the push, configured through `patterns.ci_wait_commands`. Use lists and snapshots
+to find the corresponding run. A successful completion event can confirm a wait when it has no response
+field. When the field is present, the last `gh run watch` snapshot or the other wait's output must show
+at least one successful check and every reported check must be successful. A nonzero exit from a compound
+push command with no ref-update output still leaves CI pending unless Git explicitly rejected the push.
+Repositories without CI configuration are exempt. The hook lists
 updated tags for manual confirmation. Bulk pushes may also require manual confirmation. For a push to a
 fork, automatic lookup covers the fork's own GitHub Actions. Confirm upstream pull request checks and CI
 outside the destination repository's GitHub Actions manually.

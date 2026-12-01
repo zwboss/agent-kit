@@ -667,7 +667,7 @@ def prompt_flags(s, ctx, said):
     return flags
 
 
-def push_tool_key(e):
+def ci_tool_key(e):
     tool = e['tool']
     return e.get('tool_use_id') or hashlib.sha256((e['cwd'] + '\0' + tool['command']).encode()).hexdigest()
 
@@ -679,10 +679,12 @@ def on_before_tool(e, s, ctx):
     if pol.exists() and (any(store.rel(p) == 'policy.json' for p in tl.get('paths', [])) or 'policy.json' in tl.get('command', '')):
         s['policy_before'] = pol.read_text(errors='replace')
     blocks, reminders, trials = rules.run(e, ctx)
-    if not blocks and tl.get('kind') == 'shell':
+    if not blocks and tl.get('kind') == 'shell' and tl.get('name') != 'Monitor':
         from . import shell
         if shell.pushes(tl.get('command', '')):
-            s['push_started'][push_tool_key(e)] = {'at': s['tool_started'], 'runs': s.get('ci_seen_runs', [])}
+            s['push_started'][ci_tool_key(e)] = {'at': s['tool_started'], 'runs': s.get('ci_seen_runs', [])}
+        elif ci.checks(tl.get('command', '')):
+            s['ci_check_started'][ci_tool_key(e)] = s['tool_started']
     for rule, msg in blocks:
         rules.log_block(e, ctx, rule, 'block', msg)
     for rule, msg in reminders:
@@ -768,8 +770,88 @@ def changed_since(since, ctx):
     return out
 
 
+def help_requested(command):
+    for arg in command.argv[1:]:
+        if arg == '--':
+            break
+        if arg in ('-h', '--help'):
+            return True
+    return False
+
+
+GH_QUERIES = {('run', 'view'), ('run', 'list'), ('pr', 'view'), ('pr', 'list'), ('pr', 'checks'), ('pr', 'status')}
+
+
+def gh_query(command):
+    if command.name != 'gh':
+        return False
+    args = command.argv[1:]
+    while args:
+        if args[0] in ('-R', '--repo'):
+            args = args[2:]
+        elif args[0].startswith(('-R=', '--repo=')):
+            args = args[1:]
+        else:
+            break
+    return tuple(args[:2]) in GH_QUERIES
+
+
+def work_command(command, extra_reads):
+    """Apply the turn-stop evidence threshold without changing shell permission checks."""
+    from . import shell
+    if shell.simple_read_only(command, extra_reads):
+        return False
+    if any(shell.redirects_to_file(op, target) for op, target in command.redirects):
+        return True
+    return not (help_requested(command) or gh_query(command) or shell.shell_script_arg(command) is not None)
+
+
+def background_wait(tl):
+    from . import shell
+    if tl.get('exit_code') not in (None, 0):
+        return False
+    pats = config.policy().get('patterns', {})
+    command = tl.get('command', '')
+    commands = [c for c in shell.commands(command)
+                if c.name and not help_requested(c) and shell.shell_script_arg(c) is None]
+    if (command or tl.get('kind') == 'shell') and not commands:
+        return False
+    if tl.get('run_in_background') or any(re.search(p, tl.get('name', ''), re.I)
+                                          for p in pats.get('background_wait_tools', [])):
+        return True
+    return any(re.search(p, ' '.join([c.name, *c.argv[1:]]), re.I)
+               for c in commands for p in pats.get('background_wait_commands', []))
+
+
+def record_turn_progress(s, ctx, field):
+    s[field] = True
+    ctx.setdefault('turn_progress', set()).add(field)
+
+
+def record_ci_tool(e, s, ctx):
+    tl = e['tool']
+    command, exit_code = tl['command'], tl.get('exit_code')
+    ctx['response'] = tl.get('response')
+    ctx['shell_cwd'] = tl.get('workdir') or ctx['cwd']
+    pushes, updated, unchanged, exact = ci.observed_pushes(command, ctx['shell_cwd'], exit_code, ctx['response'])
+    ctx['pushed_repos'] = [root for _, root, _, _ in pushes]
+    key = ci_tool_key(e)
+    before = s['push_started'].pop(key, {})
+    pushed_now = ci.record_pushes(s, pushes, updated, unchanged, before, exact=exact)
+    if pushed_now and s.get('j'):
+        s['j']['ci'] = ''
+    allow_missing_output = e['event'] == 'after_tool' and 'response' not in tl and not tl.get('execution_unconfirmed')
+    verdict = ci.record_check(s, command, ctx['shell_cwd'], ctx['response'], exit_code=exit_code,
+                              started=s['ci_check_started'].pop(key, None), pushed_now=pushed_now,
+                              allow_missing_output=allow_missing_output)
+    if verdict is not None:
+        jot(journal.ci, s, ctx, verdict)
+    return pushed_now
+
+
 def on_after_tool(e, s, ctx):
     tl = e.get('tool') or {}
+    execution_confirmed = not tl.get('execution_unconfirmed')
     feedback = []
     me = who(ctx)
     name = tl.get('name')
@@ -781,18 +863,21 @@ def on_after_tool(e, s, ctx):
             if len(s.get('answers', [])) > before:
                 jot(journal.answered, s, ctx, s['answers'][-1]['text'])
     paths = list(tl.get('paths', [])) if tl.get('kind') == 'write' else []
-    if tl.get('kind') == 'shell' and not rules.read_only(tl.get('command', '')):
+    from . import shell
+    walked = shell.walk(tl['command'], e.get('cwd', '')) if tl.get('kind') == 'shell' else []
+    ran = [c for c, _ in walked]
+    extra_reads = builtin.extra_reads()
+    shell_work = any(not shell.simple_read_only(c, extra_reads) for c in ran)
+    work_observed = execution_confirmed and (tl.get('kind') == 'write' or any(work_command(c, extra_reads) for c in ran))
+    if shell_work:
         ctx['command'] = tl.get('command', '').replace('~', str(Path.home())).replace('$AGENT_KIT_HOME', str(store.home()))
-        from . import shell as _shell
-        walked = list(_shell.walk(tl.get('command', ''), e.get('cwd', '')))
-        ran = [c for c, _ in walked]
         ctx['by_agent_kit'] = bool(ran) and all(c.name == 'agent-kit' and not c.opaque and not c.redirects or
-                                                _shell.simple_read_only(c) for c in ran) and \
+                                                shell.simple_read_only(c) for c in ran) and \
             any(c.name == 'agent-kit' for c in ran)
         paths += [p for p in changed_since(s.get('tool_started') or time.time(), ctx) if p not in paths]
         for command, cwd in walked:
             # Moving a rule can preserve its mtime, so inspect named writes even when no timestamp changed.
-            for path in _shell.touched(command, cwd)[0]:
+            for path in shell.touched(command, cwd)[0]:
                 if Path(path).suffix == '.md' and memory.rule_domain(path) and path not in paths:
                     paths.append(path)
     rejected_paths = set()
@@ -802,22 +887,22 @@ def on_after_tool(e, s, ctx):
             feedback.append(t('rule.governance-files', path=p))
             rejected_paths.add(os.path.realpath(p))
             continue
-        problems = after_write(p, s, ctx, me, tl)
+        problems = after_write(p, s, ctx, me, tl, work_observed=work_observed)
         if problems:
             rejected_paths.add(os.path.realpath(p))
             feedback.extend(problems)
+        elif work_observed:
+            record_turn_progress(s, ctx, 'did_work')
         saw_own_write(s, ctx, p)
         jot(journal.wrote, s, ctx, p)
+    if execution_confirmed and (not s['background_wait'] or e.get('agent_id')) and background_wait(tl):
+        record_turn_progress(s, ctx, 'background_wait')
+    if tl.get('kind') == 'shell' and work_observed and not rejected_paths:
+        record_turn_progress(s, ctx, 'did_work')
     if tl.get('kind') == 'shell':
-        ctx['response'] = tl.get('response')
-        ctx['shell_cwd'] = tl.get('workdir') or ctx['cwd']
-        pushes, updated, unchanged = ci.successful_pushes(tl.get('command', ''), ctx['shell_cwd'], tl.get('exit_code'), ctx['response'])
-        ctx['pushed_repos'] = [root for _, root, _, _ in pushes]
-        before = s['push_started'].pop(push_tool_key(e), {})
-        if ci.record_pushes(s, pushes, updated, unchanged, before) and s.get('j'):
-            s['j']['ci'] = ''
-        shell_effects(tl.get('command', ''), s, ctx, rejected_paths)
-        if not rules.read_only(tl.get('command', '')):
+        record_ci_tool(e, s, ctx)
+        shell_effects(tl['command'], s, ctx, rejected_paths, execution_confirmed=execution_confirmed)
+        if shell_work:
             jot(journal.ran, s, ctx, tl.get('command', ''), tl.get('response'))
     blocks, reminders, trials = rules.run(e, ctx)
     for rule, msg in blocks + reminders:
@@ -837,7 +922,7 @@ def on_after_tool(e, s, ctx):
     return {'feedback': feedback, 'inject': delivery.parts}
 
 
-def after_write(p, s, ctx, me, tl):
+def after_write(p, s, ctx, me, tl, *, work_observed):
     out = []
     is_todo = todo.is_todo_file(p)
     if config.extra_match(p, 'durable_paths_extra'):
@@ -890,9 +975,8 @@ def after_write(p, s, ctx, me, tl):
         elif (store.rel(p) or '').startswith('rules/'):
             s['touched_durable'] = True
             keep(ctx, p, f'rules: {Path(p).name}')
-    if not out and (is_todo or config.extra_match(p, 'todo_files_extra')):
-        s['touched_todo'] = True
-        ctx['todo_written'] = True
+    if work_observed and not out and (is_todo or config.extra_match(p, 'todo_files_extra')):
+        record_turn_progress(s, ctx, 'touched_todo')
     if tl.get('kind') == 'write':
         s['edits'][p] = s['edits'].get(p, 0) + 1
         if s['edits'][p] == 4 and ctx['seat']:
@@ -901,27 +985,23 @@ def after_write(p, s, ctx, me, tl):
     return out
 
 
-def shell_effects(cmd, s, ctx, rejected_paths):
+def shell_effects(cmd, s, ctx, rejected_paths, *, execution_confirmed):
     from . import shell
     pats = config.policy().get('patterns', {})
     cwd = ctx.get('shell_cwd') or ctx.get('cwd', '')
-    verdict = ci.record_check(s, cmd, cwd, ctx.get('response'))
-    if verdict is not None:
-        jot(journal.ci, s, ctx, verdict)
+    extra_reads = builtin.extra_reads()
     for c, here in shell.walk(cmd, cwd):
+        if help_requested(c) or not work_command(c, extra_reads):
+            continue
         sub = [a for a in c.argv[1:] if not a.startswith('-')][:2] if c.name == 'agent-kit' else []
-        if sub and shell.simple_read_only(c):
-            continue  # listing or checking writes nothing
-        if sub[:1] == ['todo']:
+        if execution_confirmed and sub[:1] == ['todo']:
             s['touched_todo'] = True
         if sub[:1] in (['propose'], ['memory'], ['norms'], ['rules'], ['seat'], ['error']):
             s['touched_durable'] = True
             if sub[:1] == ['propose'] or sub == ['seat', 'propose-duty']:
                 s['proposed'] = True
-        if shell.simple_read_only(c, tuple(config.policy().get('read_commands_extra') or [])):
-            continue
         for w in shell.mentioned_paths(c, here):
-            if config.extra_match(w, 'todo_files_extra') and os.path.realpath(w) not in rejected_paths:
+            if execution_confirmed and config.extra_match(w, 'todo_files_extra') and os.path.realpath(w) not in rejected_paths:
                 s['touched_todo'] = True
             if config.extra_match(w, 'durable_paths_extra'):
                 s['touched_durable'] = True
@@ -1026,7 +1106,16 @@ def on_step(e, s, ctx):
 
 
 def on_tool_failure(e, s, ctx):
-    s['asked_user'] = True  # only Claude's failed AskUserQuestion is mapped to this event
+    tl = e['tool']
+    if tl['name'] in adapters.QUESTION_TOOLS[e['harness']]:
+        s['asked_user'] = True
+    elif tl['kind'] == 'shell':
+        from . import shell
+        extra_reads = builtin.extra_reads()
+        if any(work_command(c, extra_reads) for c in shell.commands(tl['command'])):
+            record_turn_progress(s, ctx, 'did_work')
+        if (shell.pushes(tl['command']) or ci.checks(tl['command'])) and record_ci_tool(e, s, ctx):
+            jot(journal.ran, s, ctx, tl['command'], tl.get('response'))
     return {}
 
 
@@ -1220,10 +1309,11 @@ def run_event(harness, ad, e, started):
             session.save_state(state_key, s)
         else:
             session.save(state_key, s)
-        if (agent_id and ctx.get('todo_written') and parent_turn and s.get('parent_turn') == parent_turn
-                and not parent['touched_todo']):
-            parent['touched_todo'] = True
-            session.save(sid, parent)
+        if agent_id and parent_turn and s.get('parent_turn') == parent_turn:
+            progress = {field: True for field in ctx.get('turn_progress', ()) if not parent[field]}
+            if progress:
+                parent.update(progress)
+                session.save(sid, parent)
         if ctx['commit']:
             msgs = list(dict.fromkeys(m for _, m in ctx['commit']))
             store.commit('; '.join(msgs)[:200], who(ctx), [p for p, _ in ctx['commit']])

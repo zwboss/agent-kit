@@ -274,7 +274,7 @@ GOVERNANCE_CMDS = {('seat', 'admit'), ('seat', 'drop'), ('seat', 'rename'), ('se
                    ('inbox', 'close'), ('inbox', 'escalate'), ('grant',), ('norms', 'render'), ('error', 'classify'),
                    ('import-memory',), ('tell',), ('transcript',), ('memory', 'promote'), ('memory', 'confirm'),
                    ('memory', 'reject'), ('todo', 'assign'), ('todo', 'approve'), ('todo', 'revoke'), ('rules', 'try'), ('init',),
-                   ('uninstall',), ('daily',)}
+                   ('uninstall',), ('refresh-claude-hooks',), ('daily',)}
 WORK_CMDS = {('propose',), ('error', 'report'), ('seat', 'propose-duty'), ('status',), ('doctor',),
              ('activity',), ('watch',), ('journal',)}
 
@@ -646,24 +646,31 @@ def is_question(sentence):
 
 RECORDED = re.compile(r'(?:记在|记进|记入|写进)了?(?:我的|本窗口的|这个窗口的)?待办|在(?:我的|本窗口的|这个窗口的)?待办(?:里|中)|'
                       r'\b(?:is|are|stays?|already) (?:in|on) (?:the|my|this window\'s) to-?dos?\b', re.I)
+USER_WAIT_REQUEST = re.compile(r'^(?:(?:[-+*]|\d+[.)])[ \t]+)?(?:\*\*|__)?(?:请|麻烦)(?:你|您)?[ \t]*'
+                               r'(?:先[ \t]*)?(?:稍等|等待|等)')
+AFTER_WAIT_FIRST_PERSON = re.compile(r'(?:(?:后|完|完成|结束|出来)[ \t]*[，,]?|[，,；;])[ \t]*'
+                                    r'(?:(?:然后|随后|接着)[ \t]*)?我(?:会|再|就|来|去|按|把|将)')
 
 
 def promise_todo(e, ctx):
     st = ctx.get('state') or {}
     reply = e.get('reply', '')
-    if st.get('touched_todo') or 'agent-kit todo' in reply or re.search(r'不用记进|no to-do needed', reply, re.I):
+    if st.get('touched_todo') or st.get('background_wait') or st.get('did_work'):
+        return None
+    if re.search(r'不用记进|no to-do needed', reply, re.I):
         return None
     if RECORDED.search(reply) and ctx.get('seat'):  # a promise of an earlier turn, said again: it is in the to-dos already
         from . import todo
         if todo.parse(todo.file_of(ctx['seat'])):
             return None
-    pats = config.policy().get('patterns', {})
-    auto = re.compile(pats.get('auto_followup') or r'$^', re.I)
+    policy = store.read_json(config.DEFAULT_POLICY, {}) if ctx.get('self_test') else config.policy()
     clean = clean_reply(reply)
-    for p in pats.get('promise', []):
+    for p in policy.get('patterns', {}).get('promise', []):
         for m in re.finditer(p, clean, re.I):
-            if not auto.search(sentence_at(clean, m.start(), m.end())):
-                return t('rule.promise-todo', phrase=m.group(0)[:40])
+            sentence = sentence_at(clean, m.start(), m.end())
+            if USER_WAIT_REQUEST.match(sentence) and not AFTER_WAIT_FIRST_PERSON.search(sentence):
+                continue
+            return t('rule.promise-todo', phrase=m.group(0)[:40])
 
 
 REPLY_FENCE = re.compile(r'(`{3,}(?=[^`]*$)|~{3,})')
@@ -672,7 +679,10 @@ SOURCE_HEADING = re.compile(r'(?:#{1,6}[ \t]+)?(?:\*\*|__)?(?:sources?|reference
                             r'(?:\*\*|__)?[ \t]*[:：]?(?:\*\*|__)?(?:[ \t]+#+)?', re.I)
 SOURCE_LINK = re.compile(r'(?:(?:[-+*]|\d+[.)])[ \t]+)?(?:\[[^]]+\](?:\(.+\)|\[[^]]*\]|:[ \t]+\S)|<?https?://\S+)')
 PARAGRAPH_BREAK = re.compile(r'\n[ \t]*\n')
-REPLY_QUOTE = re.compile(r'(?m)^[ \t]*>[^\n]*|`+[^`\n]*`+|"[^"]*"|(?<![A-Za-z0-9])\'[^\n]*?\'(?![A-Za-z0-9])|'
+SHELL_FENCES = {'', 'sh', 'bash', 'zsh', 'fish', 'shell', 'shellscript', 'console', 'terminal', 'powershell', 'pwsh', 'cmd',
+                'text', 'plaintext'}
+REPLY_QUOTE = re.compile(r'(?m)^[ \t]*>[^\n]*|(?<!`)(?P<ticks>`+)(?!`)(?P<code>.+?)(?P=ticks)(?!`)|'
+                         r'"[^"]*"|(?<![A-Za-z0-9])\'[^\n]*?\'(?![A-Za-z0-9])|'
                          r'“[^”]*”|‘[^\n]*?’(?![A-Za-z0-9])|「[^」]*」|『[^』]*』')
 ANSWERED_QUESTION = re.compile(r'(?:[^.!?。！？\n]|\.(?!\s|$))*[?？](?:\*\*|__)?\s*(?:\*\*|__)?'
                                r'(?:(?:yes|no|是的?|不(?:是|用|需要)?|对的?|可以)'
@@ -681,10 +691,10 @@ ANSWERED_QUESTION = re.compile(r'(?:[^.!?。！？\n]|\.(?!\s|$))*[?？](?:\*\*|
                                r'[^,，.。!?！？:：;；\n]*)(?:\*\*|__)?(?=\s*(?:[,，.。!！:：;；]|$))', re.I)
 
 
-def reply_without_fences(reply):
-    """Remove fenced blocks and record the content at each list-item boundary."""
+def reply_body(reply):
+    """Separate fences and list items from the prose and trim a trailing source appendix."""
     lines, list_indents = [], []
-    items = {}
+    items, fences = {}, {}
     fence, fence_base = '', 0
     for line in reply.expandtabs(4).splitlines():
         content = line.lstrip(' ')
@@ -694,6 +704,8 @@ def reply_without_fences(reply):
                 end = content.rstrip()
                 if indent <= fence_base + 3 and end.startswith(fence) and not end.strip(fence[0]):
                     fence = ''
+                else:
+                    body.append(line[fence_base:])
                 continue
             fence = ''  # dedenting out of a list also ends its fence
         if not content:
@@ -710,37 +722,47 @@ def reply_without_fences(reply):
             list_indents.append(base)
         if indent <= base + 3 and (opening := REPLY_FENCE.match(content)):
             fence, fence_base = opening[0], base
+            info = content[opening.end():].strip().lower().split()
+            body = []
+            fences[len(lines)] = (info[0] if info else '', body)
             lines.extend(('', ''))
         else:
             if indent > item_start:
                 items[len(lines)] = content
             lines.append(line[container:])
-    return lines, items
-
-
-def last_reply_paragraph(reply):
-    """The last paragraph before trailing code or a labelled source appendix."""
-    lines, items = reply_without_fences(reply)
     for i in range(len(lines) - 1, -1, -1):
         if SOURCE_HEADING.fullmatch(lines[i].strip()):
             appendix = PARAGRAPH_BREAK.split('\n'.join(lines[i + 1:]))
             if all(not part.strip() or SOURCE_LINK.match(part.lstrip()) for part in appendix):
                 lines = lines[:i]
             break
+    return lines, items, fences
+
+
+def reply_blocks(reply):
+    lines, items, fences = reply_body(reply)
     prose = []
-    for i, line in enumerate(lines):
-        if i in items:
-            prose.extend(('', items[i]))
-        else:
-            prose.append(line)
-    for paragraph in reversed(PARAGRAPH_BREAK.split('\n'.join(prose))):
-        paragraph = paragraph.strip('\n')
-        if not paragraph.strip():
-            continue
-        if all(line.startswith('    ') for line in paragraph.splitlines()):
-            continue  # indented code block
-        return paragraph
-    return ''
+    item = False
+    for i, line in enumerate([*lines, '']):
+        if i in items or not line.strip():
+            if prose:
+                if all(part.startswith('    ') for part in prose):
+                    yield 'code', '\n'.join(part[4:] for part in prose)
+                else:
+                    yield 'item' if item else 'prose', '\n'.join(prose)
+                prose.clear()
+        if i < len(lines) and i in fences:
+            language, body = fences[i]
+            yield 'code' if language in SHELL_FENCES else 'example', '\n'.join(body)
+        if line.strip():
+            if not prose:
+                item = i in items
+            prose.append(items.get(i, line))
+
+
+def last_reply_paragraph(reply):
+    """The last paragraph before trailing code or a labelled source appendix."""
+    return next((text for kind, text in reversed(list(reply_blocks(reply))) if kind in ('prose', 'item')), '')
 
 
 def dangling_question(e, ctx):
@@ -760,6 +782,121 @@ def dangling_question(e, ctx):
             harness = e.get('harness', 'claude')
             tools = QUESTION_TOOLS[harness]
             return t('rule.dangling-question', phrase=phrase[:80], tool=' / '.join(tools) if harness == 'codex' else tools[0])
+
+
+COMMAND_LOCATION = r'(?:in|from|at) (?:your|the|a) (?:terminal|shell|command prompt|(?:repository|project) (?:root|directory))'
+OPEN_TERMINAL = r'open (?:(?:a|your|the) )?(?:new )?(?:terminal|shell|command prompt)(?:[ \t]+and(?:[ \t]+then)?|,[ \t]*then)'
+COMMAND_LOCATION_ZH = r'在(?:(?:你的|您的)?(?:本机|终端|命令行|shell)|(?:当前|这个)?(?:仓库|项目)的?(?:根目录|目录))(?:里|中|上|下)?'
+OPEN_TERMINAL_ZH = r'打开(?:你的|您的)?(?:终端|命令行|shell)[，, \t]*(?:后[，, \t]*再?|并|然后|再)?'
+COMMAND_DIRECTIVE = re.compile(
+    r'(?:^|[.!?。！？;；:：，,\n])[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*|__)?(?:'
+    r'(?:(?:next|then|please),?[ \t]+)*'
+    r"(?:(?:you (?:can|should|must|need to|will need to)|you['’]ll need to|(?:can|could|would) you)[ \t]+)?"
+    rf'(?:(?:{COMMAND_LOCATION}[,:]?|{OPEN_TERMINAL})[ \t]+)?(?:run|execute|enter|type|paste)\b'
+    rf'(?:[ \t]+(?:(?:(?:the )?following|this|these)(?: (?:shell )?commands?)?|the (?:shell )?commands?)(?: below)?)?'
+    rf'(?:[ \t]+{COMMAND_LOCATION})?'
+    rf'|(?:(?:接下来|然后|最后|首先|先|再|并|请|你|您|可以|需要|务必|必须|直接|手动|亲自|{COMMAND_LOCATION_ZH})[ \t]*)*'
+    rf'(?:{OPEN_TERMINAL_ZH}[ \t]*)?'
+    rf'(?:运行|执行|输入|粘贴)(?:一下)?(?:[ \t]*(?:(?:以下|下列|下面的?|这[条些])(?:命令)?|命令))?(?:[ \t]*{COMMAND_LOCATION_ZH})?'
+    r')[ \t:：,*_]*(?:\x00[ \t]*(?:[,，、]|and\b|or\b|和|或|再运行|再执行)[ \t]*(?:then\b[ \t]*)?)*$', re.I)
+COMMAND_BANG = re.compile(r'(?m)^[ \t]*![ \t]+')
+CLAUDE_BANG_DIRECTIVE = re.compile(
+    r"(?:^|[.!?。！？;；:：，,\n])[ \t]*(?:(?:please[ \t]+)?use[ \t]+Claude Code['’]s|"
+    r"(?:请[ \t]*)?(?:使用|用)[ \t]*Claude Code[ \t]*的)[ \t]*$", re.I)
+CLAUDE_BANG_ACTION = re.compile(r'^[ \t]*(?:to[ \t]+(?:run|execute)\b|(?:来)?(?:运行|执行)(?!后))', re.I)
+CLAUDE_BANG_INPUT = re.compile(r'(?:^|[.!?。！？;；:：，,\n])[ \t]*(?:请[ \t]*)?在[ \t]*Claude Code[ \t]*(?:中|里)'
+                               r'[ \t]*(?:输入|键入|粘贴)[ \t:：]*$', re.I)
+COMMAND_PREFIX = re.compile(r'(?m)^[ \t]*[!$][ \t]+')
+REPORTED_COMMAND = re.compile(r"\b(?:i|we) (?:already )?(?:ran|executed|used|typed)\b|(?:我|我们)(?:已|已经)?(?:运行|执行|用)了?", re.I)
+COMMAND_RESULT = re.compile(
+    r'^[ \t]*(?:的(?:结果|输出)|已(?:经)?执行|(?:passed|failed|completed|succeeded)\b|'
+    r'(?:之后|以后|后)[ \t]*[，,]?[ \t]*(?:发现|看到|观察到)|'
+    r'(?:(?:之后|以后|后)[ \t]*[，,]?[ \t]*)?'
+    r'(?:(?:全部|所有|各项|测试|用例|构建|检查|校验|验证)[ \t]*){0,4}(?:(?:都|均|已|已经)[ \t]*){0,2}'
+    r'(?:完成|通过|失败|成功|结束)(?:了)?(?=[ \t]*(?:[。！？;；,.!?]|\n|$)))', re.I)
+EXAMPLE_LABEL = re.compile(r'^[ \t]*(?:(?P<heading>#{1,6})[ \t]+)?(?:\*\*|__)?'
+                           r'(?:usage(?: examples?)?|examples?|(?:(?:下面|以下)(?:是|为)?[ \t]*)?(?:用法示例|用法|示例))'
+                           r'(?:\*\*|__)?[ \t]*(?:[:：](?:\*\*|__)?|(?=[ \t]*$))',
+                           re.I | re.M)
+REPLY_HEADING = re.compile(r'(?m)^[ \t]*(#{1,6})[ \t]+')
+COMMAND_ITEM = re.compile(r'[\x00\s*_,，、;；]+')
+BLOCK_QUOTE = re.compile(r'(?m)^[ \t]*>')
+
+
+def without_command_examples(blocks):
+    """Ignore a labelled example's body and keep explicit Markdown sections scoped to their heading."""
+    heading_level = 0
+    example_body = ''
+    for kind, text in blocks:
+        if heading_level:
+            heading = REPLY_HEADING.match(text) if kind == 'prose' else None
+            if not heading or len(heading[1]) > heading_level:
+                continue
+            heading_level = 0
+        label = EXAMPLE_LABEL.search(text) if kind in ('prose', 'item') else None
+        if label:
+            if text[:label.start()].strip():
+                yield kind, text[:label.start()]
+            yield 'example', ''
+            heading_level = len(label['heading'] or '') if kind == 'prose' else 0
+            example_body = kind if text[label.end():].strip() else 'label'
+            continue
+        if example_body and (kind != 'prose' or example_body == 'label' and not REPLY_HEADING.match(text)):
+            example_body = kind
+            continue
+        example_body = ''
+        yield kind, text
+
+
+def command_handoffs(reply):
+    """Yield the code attached to a user directive, including Claude Code's ! prompt."""
+    preceding = ''
+    list_directive = False
+    for kind, text in without_command_examples(reply_blocks(reply)):
+        if kind == 'code':
+            if COMMAND_DIRECTIVE.search(preceding.rstrip()):
+                yield COMMAND_PREFIX.sub('', text)
+            elif not REPORTED_COMMAND.search(preceding):
+                for line in text.splitlines():
+                    if COMMAND_BANG.match(line):
+                        yield COMMAND_BANG.sub('', line)
+        if kind not in ('prose', 'item'):
+            preceding = ''
+            list_directive = False
+            continue
+        text = BLOCK_QUOTE.split(text, maxsplit=1)[0]
+        matches = list(REPLY_QUOTE.finditer(text))
+        prose = list(text)
+        for match in matches:
+            prose[match.start():match.end()] = re.sub(r'[^\n]', ' ', match[0])
+            if match['code'] is not None:
+                prose[match.start()] = '\0'
+        preceding = ''.join(prose)
+        in_command_list = (list_directive and kind == 'item' and '\0' in preceding
+                           and COMMAND_ITEM.fullmatch(preceding))
+        for match in matches:
+            if match['code'] is None or COMMAND_RESULT.match(text[match.end():]):
+                continue
+            prefix = preceding[:match.start()]
+            line = prefix.rsplit('\n', 1)[-1]
+            code = match['code'].strip()
+            bang_directive = COMMAND_BANG.match(code) and (
+                not line.strip() or CLAUDE_BANG_INPUT.search(prefix) or (
+                    CLAUDE_BANG_DIRECTIVE.search(prefix) and CLAUDE_BANG_ACTION.match(text[match.end():])))
+            if (in_command_list or COMMAND_DIRECTIVE.search(prefix.rstrip()) or COMMAND_BANG.fullmatch(line) or
+                    bang_directive):
+                yield COMMAND_PREFIX.sub('', code)
+        list_directive = bool(in_command_list or COMMAND_DIRECTIVE.search(preceding.rstrip()))
+
+
+def run_it_yourself(e, ctx):
+    policy = store.read_json(config.DEFAULT_POLICY, {}) if ctx.get('self_test') else config.policy()
+    user_only = [re.compile(p, re.I) for p in policy.get('patterns', {}).get('user_only_commands', [])]
+    for snippet in command_handoffs(e.get('reply') or ''):
+        for cmd in shell.commands(snippet):
+            command = ' '.join(cmd.original)
+            if command and not any(pattern.search(command) for pattern in user_only):
+                return t('rule.run-it-yourself', command=command[:80])
 
 
 def standing_instruction(said):
@@ -810,6 +947,8 @@ def reply_language(e, ctx):
 
 
 def push_ci(e, ctx):
+    from .ci import unknown_target
+
     st = ctx.get('state') or {}
     if st.get('pushed') and not st.get('ci_checked'):
         pushes = list((st.get('ci_pushes') or {}).values())
@@ -828,6 +967,8 @@ def push_ci(e, ctx):
                 message = t('rule.push-ci-watch', run=run['id'], sha=run['sha'][:12], repo=run['repo'])
             else:
                 message = t('rule.push-ci-pending')
+        elif any(unknown_target(push) for push in pushes):
+            message = t('rule.push-ci-unknown')
         else:
             message = t('rule.push-ci')
         return f'{message} {tags}' if tags else message
@@ -836,7 +977,8 @@ def push_ci(e, ctx):
 # ------------------------------------------------------------ the catalogue
 
 F = dict  # registry fields
-SOFT_AT_TIER0 = ('AK-promise-todo', 'AK-dangling-question', 'AK-rule-landed', 'AK-reply-language')  # remind once
+SOFT_AT_TIER0 = ('AK-promise-todo', 'AK-dangling-question', 'AK-run-it-yourself', 'AK-rule-landed',
+                 'AK-reply-language')  # remind once
 
 RULES = [
     Rule('AK-hook-bypass', ['before_tool'], hook_bypass, fields=F(
@@ -884,9 +1026,13 @@ RULES = [
         examples=[]),
     Rule('AK-promise-todo', ['turn_stop'], promise_todo, fields=F(
         reversible='yes, but the promise is lost when the window closes', evidence='promises in replies were never done',
-        detect='first-person promise phrases in the reply, no to-do written this turn'),
+        detect='first-person promise without work, a background wait, or a to-do this turn'),
         examples=[({'event': 'turn_stop', 'reply': '跑完后我会再核对结果。'}, 'block'),
                   ({'event': 'turn_stop', 'reply': "Once the build finishes, I'll check the logs."}, 'block'),
+                  ({'event': 'turn_stop', 'reply': '结果出来后接着核对。'}, 'block'),
+                  ({'event': 'turn_stop', 'reply': 'I’ll check the logs after CI finishes.'}, 'block'),
+                  ({'event': 'turn_stop', 'reply': '跑完后我会再核对结果。', 'state': {'background_wait': True}}, 'pass'),
+                  ({'event': 'turn_stop', 'reply': '跑完后我会再核对结果。', 'state': {'did_work': True}}, 'pass'),
                   ({'event': 'turn_stop', 'reply': '已经做完了。'}, 'pass')]),
     Rule('AK-dangling-question', ['turn_stop'], dangling_question, fields=F(
         reversible='yes, but the next step is left waiting for the user',
@@ -896,6 +1042,18 @@ RULES = [
                   ({'event': 'turn_stop', 'reply': 'Would you like me to review the logs?'}, 'block'),
                   ({'event': 'turn_stop', 'reply': 'Want me to review the logs?', 'state': {'asked_user': True}}, 'pass'),
                   ({'event': 'turn_stop', 'reply': '要不要我再跑一次测试？\n\n测试已通过。'}, 'pass')]),
+    Rule('AK-run-it-yourself', ['turn_stop'], run_it_yourself, fields=F(
+        reversible='yes, but the user has to do work the agent can do',
+        evidence='replies tell the user to run commands the agent can run',
+        detect='command in reply code with a user directive, outside the user-only policy list'),
+        examples=[({'event': 'turn_stop', 'reply': '请运行 `make test`。'}, 'block'),
+                  ({'event': 'turn_stop', 'reply': '请执行以下命令：\n1. `make test`'}, 'block'),
+                  ({'event': 'turn_stop', 'reply': 'Run this command:\n\n```sh\nmake test\n```'}, 'block'),
+                  ({'event': 'turn_stop', 'reply': '`! make test`'}, 'block'),
+                  ({'event': 'turn_stop', 'reply': 'Run `gh auth login --web`.'}, 'pass'),
+                  ({'event': 'turn_stop', 'reply': 'Usage: Run `make test`.'}, 'pass'),
+                  ({'event': 'turn_stop', 'reply': 'I ran `make test`.'}, 'pass'),
+                  ({'event': 'turn_stop', 'reply': '> Run `make test`.'}, 'pass')]),
     Rule('AK-rule-landed', ['turn_stop'], rule_landed, norm='norm.seed-phrase', fields=F(
         reversible='yes, but the instruction lives only in this conversation', evidence='standing instructions forgotten after a restart',
         detect='standing-instruction words in a user sentence that is not a question, nothing durable written this turn'),
@@ -909,7 +1067,7 @@ RULES = [
         detect='share of CJK letters in the final reply, code, paths and identifiers left out'),
         examples=[]),
     Rule('AK-push-ci', ['turn_stop'], push_ci, action='off', fields=F(
-        reversible='yes', evidence='pushes reported as done while CI was red', detect='a pushed commit without all CI runs completed successfully'),
+        reversible='yes', evidence='pushes reported as done while CI was red', detect='an observed push without confirmed successful CI'),
         examples=[({'event': 'turn_stop', 'reply': 'pushed', 'state': {'pushed': True}}, 'block'),
                   ({'event': 'turn_stop', 'reply': 'pushed', 'state': {'pushed': True, 'ci_checked': True}}, 'pass')]),
 ]

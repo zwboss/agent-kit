@@ -2,6 +2,7 @@
 model is plain stdout (SessionStart, UserPromptSubmit) or hookSpecificOutput.additionalContext (PostToolUse)."""
 import json
 import os
+import re
 
 from . import QUESTION_TOOLS, shell_exit_code, tail_lines, text_of, tool
 
@@ -14,7 +15,10 @@ READ = ('Read', 'Glob', 'Grep', 'LS')
 def to_tool(name, inp, cwd=''):
     inp = inp or {}
     if name == 'Bash':
-        return tool(name, 'shell', command=str(inp.get('command', '')))
+        return dict(tool(name, 'shell', command=str(inp.get('command', ''))),
+                    run_in_background=inp.get('run_in_background') is True)
+    if name == 'Monitor':
+        return tool(name, 'other', command=str(inp.get('command') or ''))
     if name in WRITE:
         text = inp.get('content') or inp.get('new_string') or inp.get('new_source') or ''
         if name == 'MultiEdit':
@@ -55,8 +59,13 @@ def last_assistant_text(transcript):
 def parse(data):
     name = data.get('hook_event_name', '')
     ev = EVENTS.get(name)
-    if name == 'PostToolUseFailure' and data.get('tool_name') in QUESTION_TOOLS['claude']:
-        ev = 'tool_failure'
+    tool_name = data.get('tool_name', '')
+    bash_exit = None
+    if name == 'PostToolUseFailure':
+        if tool_name == 'Bash' and not data.get('is_interrupt'):
+            bash_exit = re.match(r'Exit code (-?\d+)[ \t]*(?:\r?\n|$)', str(data.get('error', '')))
+        if tool_name in QUESTION_TOOLS['claude'] or bash_exit:
+            ev = 'tool_failure'
     agent_id = data.get('agent_id')
     if ev in ('subagent_start', 'subagent_stop') and not agent_id:
         ev = None
@@ -67,13 +76,21 @@ def parse(data):
         e['reason'] = data.get('source', 'startup')
     elif ev == 'user_turn':
         e['prompt'] = data.get('prompt', '')
-    elif ev in ('before_tool', 'after_tool'):
-        e['tool'] = to_tool(data.get('tool_name', ''), data.get('tool_input'), e['cwd'])
+    elif ev in ('before_tool', 'after_tool', 'tool_failure'):
+        e['tool'] = to_tool(tool_name, data.get('tool_input'), e['cwd'])
+        if ev == 'before_tool' and tool_name == 'Monitor' and e['tool']['command']:
+            e['tool']['kind'] = 'shell'
         e['tool_use_id'] = data.get('tool_use_id')
-        if ev == 'after_tool':
-            e['tool']['response'] = data.get('tool_response')
+        if bash_exit:
+            e['tool'].update(exit_code=int(bash_exit[1]), response=data.get('error'))
+        elif ev == 'after_tool':
+            if 'tool_response' in data:
+                e['tool']['response'] = data['tool_response']
             if e['tool']['kind'] == 'shell':
-                e['tool']['exit_code'] = shell_exit_code(e['tool']['response'], claude_bash=True)
+                response = e['tool'].get('response')
+                e['tool']['exit_code'] = shell_exit_code(response, claude_bash=True)
+                if isinstance(response, dict) and (response.get('backgroundTaskId') or response.get('background_task_id')):
+                    e['tool']['run_in_background'] = True
     elif ev in ('turn_stop', 'subagent_stop'):
         e['reply'] = data.get('last_assistant_message') or last_assistant_text(e['transcript'])
         e['stop_active'] = bool(data.get('stop_hook_active'))

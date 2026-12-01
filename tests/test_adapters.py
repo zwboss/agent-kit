@@ -45,6 +45,36 @@ class Adapters(Home):
         self.assertEqual(e['reply'], '跑完后我会再核对结果。')
         self.assertEqual((e['turn_id'], e['agent_id'], e['transcript']), ('t-1', 'worker', 'worker.jsonl'))
 
+    def test_claude_monitor_runs_shell_checks_before_start(self):
+        from agentkit import session
+        from agentkit.adapters import claude
+
+        self.govern()
+        self.run_hook('claude', self.claude('UserPromptSubmit', prompt='Check the build'))
+        unsafe = self.claude('PreToolUse', tool_name='Monitor', tool_input={'command': 'make test | tail -20'})
+        _, err, code = self.run_hook('claude', unsafe)
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-test-exit', err)
+        self.policy(strict=True)
+        unknown = self.tmp / 'unknown'
+        unknown.mkdir()
+        refused = self.claude('PreToolUse', 'unregistered', cwd=unknown, tool_name='Monitor',
+                              tool_input={'command': 'touch build.log'})
+        _, err, code = self.run_hook('claude', refused)
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-strict-readonly', err)
+
+        websocket = self.claude('PreToolUse', tool_name='Monitor', tool_input={'ws': {'url': 'wss://example.com'}})
+        self.assertEqual(claude.parse(websocket)['tool']['kind'], 'other')
+        valid = self.claude('PreToolUse', tool_name='Monitor', tool_input={'command': 'tail -f build.log'})
+        self.assertEqual(self.run_hook('claude', valid), ('', '', 0))
+        self.assertFalse(session.load('s1')['background_wait'])
+        post = dict(valid, hook_event_name='PostToolUse')
+        self.assertEqual(claude.parse(post)['tool']['kind'], 'other')
+        self.assertEqual(self.run_hook('claude', post), ('', '', 0))
+        self.assertTrue(session.load('s1')['background_wait'])
+        self.assertFalse(session.load('s1')['did_work'])
+
     def test_shell_exit_status_comes_from_the_tool_result(self):
         from agentkit.adapters import antigravity, claude, codex
         payload = dict(hook_event_name='PostToolUse', tool_name='Bash', tool_input={'command': 'git push'})
@@ -67,6 +97,44 @@ class Adapters(Home):
         self.assertEqual(e['event'], 'pre_invocation')
         e = antigravity.parse({'hookEventName': 'PreToolUse', 'toolCall': {'name': 'write_to_file', 'args': {'TargetFile': '/x/y.md', 'CodeContent': 'z'}}})
         self.assertEqual((e['tool']['kind'], e['tool']['paths']), ('write', ['/x/y.md']))
+
+    def test_tool_response_field_is_optional_but_preserves_empty_responses(self):
+        from agentkit.adapters import antigravity, claude, codex
+
+        payload = dict(hook_event_name='PostToolUse', tool_name='Bash', tool_input={'command': 'ci-status'})
+        antigravity_payload = dict(hookEventName='PostToolUse',
+                                   toolCall={'name': 'run_command', 'args': {'CommandLine': 'ci-status'}})
+        for adapter, event, fields in ((claude, payload, ('tool_response',)),
+                                       (codex, payload, ('tool_response',)),
+                                       (antigravity, antigravity_payload, ('toolResponse', 'toolResult', 'result'))):
+            with self.subTest(harness=adapter.__name__):
+                self.assertNotIn('response', adapter.parse(event)['tool'])
+                for field in fields:
+                    for empty in ('', None, {}, []):
+                        self.assertIn('response', adapter.parse(dict(event, **{field: empty}))['tool'])
+
+    def test_antigravity_outputless_ci_requires_successful_tool_completion(self):
+        from agentkit import session
+
+        self.policy(packs=['coding'])
+        transcript = self.tmp / 'transcript.jsonl'
+        transcript.write_text(json.dumps({'type': 'PLANNER_RESPONSE', 'content': 'Pushed.'}) + '\n')
+        for i, (extra, checked) in enumerate((
+                ({}, True), ({'toolResult': ''}, False), ({'error': 'exit status 1'}, False),
+                ({'error': 'could not start process'}, False))):
+            with self.subTest(extra=extra):
+                sid = f'push-ci-{i}'
+                payload = dict(conversationId=sid, cwd=str(self.project), transcriptPath=str(transcript),
+                               lastUserInput='Push and check CI')
+                self.run_hook('antigravity', dict(payload, hookEventName='PreInvocation', invocationNum=0))
+                post = dict(payload, hookEventName='PostToolUse')
+                push = 'ssh build-host "cd repo && git push origin HEAD:main"'
+                self.run_hook('antigravity', dict(post, toolCall={'name': 'run_command', 'args': {'CommandLine': push}}))
+                check = {'name': 'run_command', 'args': {'CommandLine': 'ci-status --wait 30'}}
+                self.run_hook('antigravity', dict(post, toolCall=check, **extra))
+                out, _, _ = self.run_hook('antigravity', dict(payload, hookEventName='Stop'))
+                self.assertEqual('AK-push-ci' in out, not checked)
+                self.assertEqual(session.load(sid)['ci_checked'], checked)
 
     def test_antigravity_reply_from_transcript(self):
         """Measured shape of Antigravity's transcript_full.jsonl: the reply is the last PLANNER_RESPONSE content."""
@@ -132,6 +200,178 @@ class Adapters(Home):
         self.run_hook('antigravity', self.fix(dict(load('antigravity/pre_invocation.json'), invocationNum=0)))
         out, _, _ = self.run_hook('antigravity', self.fix(load('antigravity/stop.json')))
         self.assertEqual(json.loads(out)['decision'], 'continue')
+
+    def test_promise_background_waits_use_tool_events_in_each_harness(self):
+        from agentkit import session
+
+        self.govern()
+        self.policy(read_commands_extra=['codex-task', 'gh'])
+        reply = "Once the build finishes, I'll check the logs."
+        cases = (
+            ('claude', 'Bash', {'command': 'sleep 5', 'run_in_background': True}, None),
+            ('claude', 'Bash', {'command': 'sleep 5'}, {'backgroundTaskId': 'bg-1'}),
+            ('claude', 'Monitor', {'command': 'tail -f build.log'}, None),
+            ('codex', 'exec_command', {'cmd': ['bash', '-lc', 'codex-task wait job']}, None),
+            ('codex', 'exec_command', {'cmd': 'codex-task start job --watch'}, None),
+            ('antigravity', 'run_command', {'CommandLine': 'gh run watch 12'}, None),
+        )
+        for i, (harness, tool, args, response) in enumerate(cases):
+            with self.subTest(harness=harness, tool=tool, args=args):
+                sid = f'waiting-{i}'
+                if harness == 'antigravity':
+                    transcript = self.tmp / 'transcript.jsonl'
+                    transcript.write_text(json.dumps({'type': 'PLANNER_RESPONSE', 'content': reply}) + '\n')
+                    payload = dict(conversationId=sid, cwd=str(self.project), transcriptPath=str(transcript),
+                                   lastUserInput='Check the build')
+                    start = dict(payload, hookEventName='PreInvocation', invocationNum=0)
+                    post = dict(payload, hookEventName='PostToolUse', toolCall={'name': tool, 'args': args})
+                    stop = dict(payload, hookEventName='Stop')
+                else:
+                    turn = {'turn_id': 't-1'} if harness == 'codex' else {}
+                    start = self.claude('UserPromptSubmit', sid, prompt='Check the build', **turn)
+                    post = self.claude('PostToolUse', sid, tool_name=tool, tool_input=args, tool_response=response, **turn)
+                    stop = self.claude('Stop', sid, last_assistant_message=reply, **turn)
+
+                self.run_hook(harness, start)
+                self.run_hook(harness, post)
+                state = session.load(sid)
+                self.assertTrue(state['background_wait'])
+                self.assertFalse(state['did_work'])
+                out, err, code = self.run_hook(harness, stop)
+                self.assertEqual((out, err, code), ('{}' if harness == 'antigravity' else '', '', 0))
+                if harness == 'codex':
+                    start['turn_id'] = stop['turn_id'] = 't-2'
+                self.run_hook(harness, start)
+                out, err, _ = self.run_hook(harness, stop)
+                self.assertIn('AK-promise-todo', out + err)
+
+    def test_promise_background_wait_patterns_can_be_replaced_in_policy(self):
+        from agentkit import session
+
+        self.govern()
+        self.policy(patterns={'background_wait_tools': ['^sample_watch$'],
+                              'background_wait_commands': ['^example-cli follow$']},
+                    read_commands_extra=['example-cli'])
+        reply = "Once the build finishes, I'll check the logs."
+        for i, (tool, args, waits) in enumerate((
+                ('sample_watch', {}, True),
+                ('Monitor', {}, False),
+                ('exec_command', {'cmd': 'example-cli follow'}, True),
+                ('exec_command', {'cmd': 'example-cli status'}, False))):
+            with self.subTest(tool=tool, args=args):
+                sid = f'policy-wait-{i}'
+                self.run_hook('codex', self.claude('PostToolUse', sid, turn_id='t-1', tool_name=tool, tool_input=args))
+                self.assertEqual(session.load(sid)['background_wait'], waits)
+                out, err, code = self.run_hook('codex', self.claude('Stop', sid, turn_id='t-1', last_assistant_message=reply))
+                self.assertEqual((err, code), ('', 0))
+                self.assertEqual('AK-promise-todo' in out, not waits)
+
+    def test_antigravity_counts_only_tool_work_that_started(self):
+        from agentkit import session
+
+        self.govern()
+        transcript = self.tmp / 'transcript.jsonl'
+        transcript.write_text(json.dumps({'type': 'PLANNER_RESPONSE',
+                                          'content': "Once the build finishes, I'll check the logs."}) + '\n')
+        for i, (tool, args, status, worked) in enumerate((
+                ('run_command', {'CommandLine': 'gh run watch 12'}, {'error': 'could not start process'}, False),
+                ('write_to_file', {'TargetFile': str(self.project / 'notes.md')},
+                 {'error': 'permission denied'}, False),
+                ('run_command', {'CommandLine': 'npm test'}, {'error': 'exit status 1'}, True),
+                ('run_command', {'CommandLine': 'agent-kit todo assign other "Check the logs"'},
+                 {'error': 'unknown execution outcome'}, False),
+                ('run_command', {'CommandLine': 'make test'},
+                 {'error': 'command failed', 'toolResult': {'exitCode': 1}}, True))):
+            with self.subTest(tool=tool, status=status):
+                sid = f'tool-{i}'
+                payload = dict(conversationId=sid, cwd=str(self.project), transcriptPath=str(transcript),
+                               lastUserInput='Check the build')
+                self.run_hook('antigravity', dict(payload, hookEventName='PreInvocation', invocationNum=0))
+                post = dict(payload, hookEventName='PostToolUse', toolCall={'name': tool, 'args': args}, **status)
+                self.assertEqual(self.run_hook('antigravity', post), ('{}', '', 0))
+                state = session.load(sid)
+                self.assertEqual(state['did_work'], worked)
+                self.assertFalse(state['background_wait'])
+                self.assertFalse(state['touched_todo'])
+                out, err, code = self.run_hook('antigravity', dict(payload, hookEventName='Stop'))
+                self.assertEqual((err, code), ('', 0))
+                self.assertEqual('AK-promise-todo' in out, not worked)
+
+    def test_antigravity_post_tool_error_does_not_skip_write_checks_or_rules(self):
+        from unittest.mock import patch
+        from agentkit import rules, session, todo
+
+        self.govern()
+        path = todo.file_of(f'dir:{self.project.resolve()}')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for i, (tool, error) in enumerate((
+                ('run_command', 'exit status 1'), ('run_command', 'unknown execution outcome'),
+                ('write_to_file', 'permission denied'))):
+            with self.subTest(tool=tool, error=error):
+                sid = f'write-check-{i}'
+                payload = dict(conversationId=sid, cwd=str(self.project), lastUserInput='Check the build')
+                self.run_hook('antigravity', dict(payload, hookEventName='PreInvocation', invocationNum=0))
+                args = {'CommandLine': f'touch "{path}" && make test'} if tool == 'run_command' else {
+                    'TargetFile': str(path)}
+                call = dict(payload, hookEventName='PreToolUse', toolCall={'name': tool, 'args': args})
+                self.assertEqual(self.run_hook('antigravity', call), ('', '', 0))
+                path.write_text('- [ ] Check the logs\n  due:\n')
+                with patch.object(rules, 'run', return_value=([], [('example-rule', 'Inspect the result')], [])) as check:
+                    post = dict(call, hookEventName='PostToolUse', error=error)
+                    self.assertEqual(self.run_hook('antigravity', post), ('{}', '', 0))
+                    self.assertEqual(check.call_args.args[0]['event'], 'after_tool')
+                    self.assertEqual(check.call_args.args[0]['tool'].get('exit_code'), 1 if error == 'exit status 1' else None)
+                state = session.load(sid)
+                self.assertFalse(state['did_work'])
+                self.assertFalse(state['touched_todo'])
+                pending = '\n'.join(state['pending'])
+                self.assertIn('due must be a valid YYYY-MM-DD date', pending)
+                self.assertIn('[example-rule] Inspect the result', pending)
+
+    def test_subagent_work_and_wait_belong_to_the_parent_dispatch_turn(self):
+        from agentkit import session
+
+        self.govern()
+        path = self.project / 'notes.md'
+        path.write_text('Build notes')
+        reply = "Once the build finishes, I'll check the logs."
+        cases = (('claude', 'Write', {'file_path': str(path)}, 'did_work'),
+                 ('claude', 'Monitor', {'command': 'tail -f build.log'}, 'background_wait'),
+                 ('codex', 'apply_patch', {'input': f'*** Add File: {path}'}, 'did_work'),
+                 ('codex', 'exec_command', {'cmd': 'gh run watch 12'}, 'background_wait'))
+        for i, (harness, tool, args, flag) in enumerate(cases):
+            with self.subTest(harness=harness, tool=tool):
+                sid = f'subagent-work-{i}'
+                parent_turn = {'turn_id': 't-1'} if harness == 'codex' else {}
+                child_turn = {'turn_id': 'child-turn'} if harness == 'codex' else {}
+                start = self.claude('UserPromptSubmit', sid, prompt='Check the build', **parent_turn)
+                stop = self.claude('Stop', sid, last_assistant_message=reply, **parent_turn)
+                dispatch = self.claude('SubagentStart', sid, agent_id='worker', **parent_turn)
+                post = self.claude('PostToolUse', sid, agent_id='worker', tool_name=tool, tool_input=args, **child_turn)
+
+                self.run_hook(harness, start)
+                self.run_hook(harness, dispatch)
+                self.run_hook(harness, post)
+                self.assertTrue(session.load((sid, 'worker'))[flag])
+                self.assertTrue(session.load(sid)[flag])
+                self.assertEqual(self.run_hook(harness, stop), ('', '', 0))
+
+                self.run_hook(harness, dict(dispatch, agent_id='late-worker'))
+                if harness == 'codex':
+                    start['turn_id'] = stop['turn_id'] = 't-2'
+                self.run_hook(harness, start)
+                self.run_hook(harness, dict(post, agent_id='late-worker'))
+                self.assertTrue(session.load((sid, 'late-worker'))[flag])
+                self.assertFalse(session.load(sid)[flag])
+                out, err, _ = self.run_hook(harness, stop)
+                self.assertIn('AK-promise-todo', out + err)
+
+                if harness == 'codex':
+                    start['turn_id'] = dispatch['turn_id'] = 't-3'
+                self.run_hook(harness, start)
+                self.run_hook(harness, dispatch)
+                self.run_hook(harness, post)  # a worker can report new work after being dispatched again
+                self.assertTrue(session.load(sid)[flag])
 
     def test_codex_question_tools_survive_a_same_turn_followup(self):
         from agentkit import session
@@ -207,12 +447,12 @@ class Adapters(Home):
 
         self.govern()
         self.run_hook('codex', self.claude('UserPromptSubmit', turn_id='t-1', prompt='Check the build'))
-        reply = "Once the build finishes, I'll check the logs.\n\nWant me to check?"
+        reply = "Once the build finishes, I'll check the logs.\n\nRun `make test`.\n\nWant me to check?"
         stop = self.claude('Stop', turn_id='t-1', last_assistant_message=reply)
         out, err, code = self.run_hook('codex', stop)
         self.assertEqual(code, 0, err)
         first = json.loads(out)['reason']
-        for rule in ('AK-promise-todo', 'AK-dangling-question'):
+        for rule in ('AK-promise-todo', 'AK-dangling-question', 'AK-run-it-yourself'):
             self.assertIn(rule, first)
         start = session.load('s1')['turn_start']
 
@@ -284,13 +524,16 @@ class Adapters(Home):
             with self.subTest(harness=harness):
                 sid = f'{harness}-session'
                 self.run_hook(harness, self.claude('UserPromptSubmit', sid, turn_id='t-1', prompt='Check the build'))
-                parent = session.load(sid)
+                parent_journal = session.load(sid)['j']
                 self.run_hook(harness, self.claude('SubagentStart', sid, turn_id='t-1', agent_id='worker'))
                 path = self.project / 'output.txt'
                 path.write_text('Build passed.\n')
                 self.run_hook(harness, self.claude('PostToolUse', sid, turn_id='child-turn', agent_id='worker',
                                                   tool_name='Write', tool_input={'file_path': str(path)}))
                 self.assertIn('j', session.load((sid, 'worker')))
+                parent = session.load(sid)
+                self.assertTrue(parent['did_work'])
+                self.assertEqual(parent['j'], parent_journal)
 
                 stop = self.claude('SubagentStop', sid, turn_id='t-1', agent_id='worker', agent_transcript_path='worker.jsonl',
                                    last_assistant_message='Build passed. Want me to check?')

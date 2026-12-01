@@ -1005,6 +1005,127 @@ class Core(Home):
         _, _, code = self.stop("After the build finishes, I'll check the logs: that is in my to-dos.")
         self.assertEqual(code, 2)                                       # saying so with no to-do there does not pass
 
+    def test_promise_guidance_prioritizes_work_now_and_background_waits(self):
+        from agentkit import config
+        from agentkit.i18n import t
+
+        for language, phrases in (
+                ('en', ('Can you start now?', 'start this turn', 'background wait', 'this session is notified',
+                        'say what it is waiting for')),
+                ('zh', ('能不能现在就做', '本轮动手', '挂后台等待', '通知本会话', '写明在等什么'))):
+            with self.subTest(language=language):
+                config.set_config(language=language)
+                message = t('rule.promise-todo', phrase='Check the logs')
+                positions = [message.index(phrase) for phrase in phrases]
+                self.assertEqual(positions, sorted(positions))
+
+    def test_promise_rule_counts_work_this_turn_but_keeps_checking_reads(self):
+        self.start()
+        self.govern_here()
+        reply = "After the build finishes, I'll check the logs."
+        path = self.project / 'notes.md'
+        for tool, args, expected in (
+                ('Write', {'file_path': str(path), 'content': 'Build notes'}, 0),
+                ('Bash', {'command': 'make test'}, 0),
+                ('Read', {'file_path': str(path)}, 2),
+                ('Bash', {'command': 'cat notes.md'}, 2),
+                ('Bash', {'command': "echo 'gh run watch 12'"}, 2)):
+            with self.subTest(tool=tool, args=args):
+                self.prompt('check the build')
+                if tool == 'Write':
+                    path.write_text('Build notes')
+                self.run_hook('claude', self.claude('PostToolUse', tool_name=tool, tool_input=args))
+                _, err, code = self.stop(reply)
+                self.assertEqual(code, expected, err)
+                if expected:
+                    self.assertIn('AK-promise-todo', err)
+
+        self.prompt('check the build')
+        self.bash('make test')  # a before-tool event alone does not show that the command ran
+        _, err, code = self.stop("After the build finishes, I'll check the logs. You'll be notified automatically.")
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-promise-todo', err)
+        self.prompt('check another build')
+        self.assertEqual(self.stop(reply + ' No to-do needed, because this is a demonstration.'), ('', '', 0))
+
+    def test_promise_evidence_excludes_queries_and_help(self):
+        from agentkit import session
+
+        self.start()
+        self.govern_here()
+        for tool, args in (
+                ('Bash', {'command': 'gh run view 12'}),
+                ('Bash', {'command': 'gh run list && gh pr view 12'}),
+                ('Bash', {'command': "bash -lc 'gh pr view 12'"}),
+                ('Bash', {'command': 'gh --repo example/repo pr checks 12'}),
+                ('Bash', {'command': 'git log && git status && git diff && git show'}),
+                ('Bash', {'command': 'gh run watch --help'}),
+                ('Bash', {'command': "bash -c 'gh run watch --help'"}),
+                ('Bash', {'command': 'codex-task start job --watch -h'}),
+                ('Bash', {'command': 'agent-kit todo assign --help'}),
+                ('Bash', {'command': 'gh run watch -h', 'run_in_background': True}),
+                ('Bash', {'command': "sh -c 'gh run watch -h'", 'run_in_background': True}),
+                ('Monitor', {'command': 'gh run watch --help'})):
+            with self.subTest(tool=tool, args=args):
+                self.prompt('check the build')
+                self.run_hook('claude', self.claude('PostToolUse', tool_name=tool, tool_input=args))
+                state = session.load('s1')
+                self.assertFalse(state['did_work'])
+                self.assertFalse(state['background_wait'])
+                self.assertFalse(state['touched_todo'])
+                _, err, code = self.stop("After the build finishes, I'll check the logs.")
+                self.assertEqual(code, 2, err)
+                self.assertIn('AK-promise-todo', err)
+        self.prompt('check the build')
+        self.bash('gh run watch --help && make test', post=True)
+        state = session.load('s1')
+        self.assertTrue(state['did_work'])
+        self.assertFalse(state['background_wait'])
+
+    def test_promise_implicit_chinese_subject_and_trailing_english_time_clause(self):
+        self.start()
+        self.govern_here()
+        for reply in ('结果出来后接着核对。', 'I’ll check the logs after CI finishes.', 'CI 跑完我再看。',
+                      '结果出来后接着改。', 'I’ll check the result when it’s done.'):
+            with self.subTest(reply=reply):
+                self.prompt('check the build')
+                self.bash('git status', post=True)
+                _, err, code = self.stop(reply)
+                self.assertEqual(code, 2, err)
+                self.assertIn('AK-promise-todo', err)
+                self.prompt('check another build')
+                post = self.claude('PostToolUse', tool_name='Monitor', tool_input={'command': 'tail -f build.log'})
+                self.run_hook('claude', post)
+                self.assertEqual(self.stop(reply), ('', '', 0))
+
+        for reply in ('请等构建完成后再检查日志。', '请等我跑完后再检查日志。'):
+            self.prompt('check the build')
+            self.assertEqual(self.stop(reply), ('', '', 0))
+        for reply in ('请等构建完成后，我再检查日志。', '请等构建跑完我再看。',
+                      '请等构建完成后再检查日志，然后我会汇报结果。', '请等构建完成后再检查日志。我会汇报结果。'):
+            self.prompt('check the build')
+            _, err, code = self.stop(reply)
+            self.assertEqual(code, 2, err)
+            self.assertIn('AK-promise-todo', err)
+
+    def test_promise_rule_counts_claude_shell_failures_only_when_work_ran(self):
+        self.start()
+        self.govern_here()
+        reply = "After the build finishes, I'll check the logs."
+        for cmd, error, interrupted, expected in (
+                ('make test', 'Exit code 1\nAssertions failed', False, 0),
+                ('make test', 'Could not start the shell', False, 2),
+                ('make test', 'Exit code 1', True, 2),
+                ('cat notes.md', 'Exit code 1\nFile not found', False, 2)):
+            with self.subTest(cmd=cmd, error=error, interrupted=interrupted):
+                self.prompt('check the build')
+                self.run_hook('claude', self.claude('PostToolUseFailure', tool_name='Bash', tool_input={'command': cmd},
+                                                   error=error, is_interrupt=interrupted))
+                _, err, code = self.stop(reply)
+                self.assertEqual(code, expected, err)
+                if expected:
+                    self.assertIn('AK-promise-todo', err)
+
     def test_promise_rule_counts_only_todo_writes_that_pass_the_post_write_check(self):
         from agentkit import session, todo
 
@@ -1054,6 +1175,125 @@ class Core(Home):
         self.assertIn('AK-dangling-question', err)
         _, err, code = self.stop(reply, active=True)
         self.assertEqual(code, 0, err)
+
+    def test_run_it_yourself_reminds_or_blocks_once_per_turn(self):
+        self.start()
+        reply = '请运行 `make test`。'
+        self.prompt('check the build')
+        for active in (False, True):
+            self.assertEqual(self.stop(reply, active=active), ('', '', 0))
+        out, _, _ = self.prompt('check the logs')
+        self.assertEqual(out.count('AK-run-it-yourself'), 1)
+        self.assertIn('Run the command yourself this turn', out)
+
+        self.govern_here()
+        for prompt in ('check the build', 'check the logs'):
+            self.prompt(prompt)
+            _, err, code = self.stop(reply)
+            self.assertEqual(code, 2, err)
+            self.assertIn('AK-run-it-yourself', err)
+            self.assertIn('make test', err)
+            self.assertEqual(self.stop(reply, active=True), ('', '', 0))
+
+    def test_run_it_yourself_checks_commands_in_user_directives(self):
+        from agentkit import builtin, config
+
+        cases = (
+            ('请运行 `make test`。\n\n构建摘要。', 'make test'),
+            ('请运行命令 `make test`。', 'make test'),
+            ('打开终端并执行 `make test`。', 'make test'),
+            ('请在仓库根目录运行 `make test`。', 'make test'),
+            ('Please open a terminal and run `make test`.', 'make test'),
+            ('Please open a terminal, then run `make test`.', 'make test'),
+            ('使用 Claude Code 的 `! make test` 执行。', 'make test'),
+            ('请在 Claude Code 中输入 `! make test`。', 'make test'),
+            ('请在 Claude Code 中输入 `查看测试结果`。', None),
+            ('Use Claude Code’s `! make test` to run the checks.', 'make test'),
+            ('请运行 `make test` 后，查看测试结果。', 'make test'),
+            ('请执行以下命令：\n1. `gh auth login --web`\n2. `make test`', 'make test'),
+            ('请执行以下命令：\n- 安装说明\n- `make test`', None),
+            ('你在终端里执行 `make test`。', 'make test'),
+            ('Run `make test`.', 'make test'),
+            ('Could you execute `make test`?', 'make test'),
+            ('In your terminal, run `make test`.', 'make test'),
+            ('Run `gh auth login` and `make test`.', 'make test'),
+            ('Run `gh auth login`, then `make test`.', 'make test'),
+            ('请执行\n`make test`。', 'make test'),
+            ('Run `gh auth login && make test`.', 'make test'),
+            ('Run `sudo -n make test`.', 'sudo -n make test'),
+            ('Run ``echo "a `tick`"``.', 'echo a'),
+            ('Run the following command:\n\n```bash\n$ make test\n```', 'make test'),
+            ('接下来在终端里运行：\n\n    make test', 'make test'),
+            ('1. Next steps\n   - 请执行：\n     ~~~sh\n     make test\n     ~~~', 'make test'),
+            ('`! make test`', 'make test'),
+            ('! `make test`', 'make test'),
+            ('```text\n! make test\n```', 'make test'),
+            ('Run `gh auth login`.', None),
+            ('Run `gh auth login --web` and `gh auth login -w`.', None),
+            ('Run `gcloud auth login` and `sudo -v`.', None),
+            ('Run `gcloud auth login --no-launch-browser` and `gcloud auth login --no-browser`.', None),
+            ('Run `gh auth login -h github.com` and `gh auth login --hostname=github.example.com`.', None),
+            ('Run `gh auth login --hostname github.example.com --web`.', None),
+            ('Run `gh auth login -w -h github.example.com --clipboard`.', None),
+            ('Run `gh auth login --hostname github.example.com --web --with-token`.', '--with-token'),
+            ('Run `gcloud auth application-default login`.', None),
+            ('Run `gh auth login -h github.com --with-token < token.txt`.', 'gh auth login -h github.com --with-token'),
+            ('Run `gh auth login --with-token < token.txt`.', 'gh auth login --with-token'),
+            ('Run `gcloud auth login --cred-file=credentials.json`.', 'gcloud auth login --cred-file'),
+            ('Please run make test or ! make test.', None),
+            ('I ran `make test`.', None),
+            ('我运行了 `make test`。', None),
+            ('运行 `make test` 后，全部通过。', None),
+            ('运行 `make test` 后，全部用例通过。', None),
+            ('运行 `make test` 后，发现有两个失败。', None),
+            ('运行 `make test` 之后看到两个失败。', None),
+            ('在终端里 `Ctrl+C` 可以取消。', None),
+            ('In your terminal, `Ctrl+C` cancels the command.', None),
+            ('Claude Code 的 `! make test` 是一条示例。', None),
+            ('运行 `make test` 已通过。', None),
+            ('I ran the following:\n\n```sh\n! make test\n```', None),
+            ('Example:\n\n```sh\nmake test\n```', None),
+            ('Example:\n\n```sh\n# Example command\n! make test\n```', None),
+            ('Usage: run `make test`.', None),
+            ('**Usage:**\nRun `make test`.', None),
+            ('示例：\n\n- 请运行 `make test`。\n- 请执行 `make lint`。', None),
+            ('### Example\n\nRun `make test`.\n\nAnother paragraph.\n\nRun `make lint`.', None),
+            ('### Example\n\nRun `make test`.\n\n### Next steps\n\nRun `make lint`.', 'make lint'),
+            ('Usage:\n\nRun `make test`.\n\nPlease run `make lint` now.', 'make lint'),
+            ('下面是用法示例：\n\n运行 `make test`。', None),
+            ('下面是用法示例：\n\n运行 `make test`。\n\n请在仓库根目录运行 `make lint`。', 'make lint'),
+            ('The guide says “Run `make test`.”', None),
+            ('> The guide says to check the build.\nRun `make test`.', None),
+            ('> Run this:\n> ```sh\n> make test\n> ```', None),
+            ('Build checked.\n\nSources:\n- [Guide](https://example.com) — Run `make test`.', None),
+            ('Build checked.\n\nSources:\n- [Guide](https://example.com)\n  Run `make test`.', None),
+            ('Use this example:\n```prose\nRun `make test`.\n```', None),
+        )
+        for reply, command in cases:
+            with self.subTest(reply=reply):
+                result = builtin.run_it_yourself({'reply': reply}, {})
+                if command is None:
+                    self.assertIsNone(result)
+                else:
+                    self.assertIn(command, result)
+
+        config.set_config(language='zh')
+        result = builtin.run_it_yourself({'reply': '请运行 `make test`。'}, {})
+        for phrase in ('本轮自己跑', '亲自交互', '授权', '策略名单'):
+            self.assertIn(phrase, result)
+
+    def test_run_it_yourself_allowlist_can_be_replaced_in_policy(self):
+        from agentkit import rules
+
+        self.start()
+        self.govern_here()
+        self.policy(patterns={'user_only_commands': [r'^example-cli authorize$']})
+        self.assertEqual(rules.self_test(only={'AK-run-it-yourself'}), [])
+        self.prompt('check the build')
+        self.assertEqual(self.stop('Run `example-cli authorize`.'), ('', '', 0))
+        _, err, code = self.stop('Run `gh auth login`.')
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-run-it-yourself', err)
 
     def test_dangling_question_checks_the_last_paragraph_of_prose(self):
         self.start()
@@ -1356,6 +1596,171 @@ class Core(Home):
                    createdAt=datetime.fromtimestamp(time.time() + 300, timezone.utc).isoformat())
         return dict(run, **fields)
 
+    def test_unresolved_push_requires_a_ci_check_after_the_push(self):
+        from agentkit import ci, session
+
+        self.policy(packs=['coding'])
+        self.start()
+        workflows = self.project / '.github' / 'workflows'
+        workflows.mkdir(parents=True)
+        (workflows / 'test.yml').write_text('on: push\n')
+        remote = 'ssh build-host "cd repo && git push -q origin HEAD:main"'
+        wrapped = "bash -c 'cd repo && git push origin HEAD:main'"
+        check = 'ci-status --wait 30'
+        output = 'a' * 40 + ' tests: success'
+        for push in (remote, wrapped):
+            for before, after, checked in (
+                    (False, None, False), (True, None, False), (False, {}, True),
+                    (False, {'tool_response': ''}, False), (False, {'tool_response': None}, False),
+                    (False, {'tool_response': {'stdout': '', 'stderr': ''}}, False),
+                    (False, {'tool_response': output}, True)):
+                with self.subTest(push=push, before=before, after=after):
+                    self.prompt('Push and verify CI')
+                    if before:
+                        self.bash(check, post=True)
+                    self.bash(push)
+                    self.bash(push, post=True)
+                    target, = session.load('s1')['ci_pushes'].values()
+                    self.assertTrue(ci.unknown_target(target))
+                    if after is not None:
+                        self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash',
+                                                           tool_input={'command': check}, **after))
+                    with mock.patch.object(ci, '_run') as query:
+                        _, err, code = self.stop('已推送，CI 通过。')
+                    query.assert_not_called()
+                    self.assertEqual(code, 0 if checked else 2, err)
+                    self.assertEqual('AK-push-ci' in err, not checked)
+                    self.assertEqual(session.load('s1')['ci_checked'], checked)
+
+    def test_unresolved_push_only_accepts_successful_waits(self):
+        from agentkit import session
+
+        self.policy(packs=['coding'])
+        self.start()
+        push = 'ssh build-host "cd repo && git push origin HEAD:main"'
+        sha = 'a' * 40
+        first_snapshot = 'Refreshing run status every 3 seconds.\n\n* main CI · 12\nTriggered via push now\nJOBS\n* lint\n'
+        final_snapshot = '✓ main CI · 12\nTriggered via push now\nJOBS\n✓ lint\n'
+        for command, output, code, checked in (
+                ('ci-status HEAD', f'{sha} test: success', 0, False),
+                ('ci-status --wait 30 HEAD', f'{sha} test: success\n{sha} lint: unknown', 0, False),
+                ('ci-status --wait 30 HEAD', f'{sha} test: success\n{sha} lint: in progress', 0, False),
+                ('ci-status --wait 30 HEAD', f'{sha} test: success\n{sha} lint: failure', 1, False),
+                ('ci-status --wait 30 HEAD', f'{sha} test: success', 1, False),
+                ('gh run list --limit 1', 'completed\tsuccess\tTests', 0, False),
+                ('gh run list --status success', json.dumps([self.ci_run(sha)]), 0, False),
+                ('gh run view 12', json.dumps(self.ci_run(sha)), 0, False),
+                ('gh run view 12', final_snapshot, 0, False),
+                ('gh run watch 12', '✓ tests', 0, False),
+                ('gh run watch 12 --exit-status', "Run Tests (12) has already completed with 'success'", 0, True),
+                ('gh run watch 12 --exit-status', first_snapshot + final_snapshot, 0, True),
+                ('gh run watch 12 --exit-status', first_snapshot + '\x1b[?1049l' + final_snapshot, 0, True),
+                ('gh run watch 12 --exit-status', first_snapshot + final_snapshot + 'X tests\n', 0, False),
+                ('gh run watch 12 --exit-status', final_snapshot + first_snapshot, 0, False),
+                ('gh run watch 12 --exit-status=false', '✓ tests', 0, False),
+                ('gh run watch 12 --exit-status --exit-status=false', '✓ tests', 0, False),
+                ('gh run watch 12 -- --exit-status', '✓ tests', 0, False),
+                ('gh pr checks 12', 'lint\tpass\t10s', 0, False),
+                ('gh pr checks 12 --watch --web', 'lint\tpass\t10s', 0, False),
+                ('gh pr checks 12 --watch', 'lint\tpass\t10s', 0, True),
+                ('gh pr checks 12 --watch', 'lint\tpass\t10s\nBuild\tpending\t0s', 8, False),
+                ('gh pr checks 12 --watch --json bucket', '[{"bucket":"pass"}]', 0, False),
+                ('gh pr checks 12 --watch', 'Some checks were not successful\n* lint\n\x1b[?1049l'
+                 'All checks were successful\n0 cancelled, 0 failing, 1 successful, 0 skipped, and 0 pending checks\n'
+                 'NAME  DESCRIPTION  ELAPSED  URL\n✓ lint', 0, True),
+                ('gh pr checks 12 --watch', 'All checks were successful\n'
+                 '0 cancelled, 0 failing, 1 successful, 1 skipped, and 0 pending checks\n✓ lint', 0, False),
+                ('ssh build-host "ci-status --wait 30 HEAD"', f'{sha} test: success', 0, True)):
+            with self.subTest(command=command, output=output, code=code):
+                self.prompt('Push and verify CI')
+                self.bash(push, post=True)
+                self.post_ci_command(command, output, exit_code=code)
+                _, err, code = self.stop('Push complete.')
+                self.assertEqual(code, 0 if checked else 2, err)
+                self.assertEqual(session.load('s1')['ci_checked'], checked)
+
+    def test_unresolved_push_wait_patterns_can_be_configured(self):
+        from agentkit import session
+
+        self.policy(packs=['coding'], patterns={'ci_wait_commands': [r'^example-ci wait$', r'^gh run list$']})
+        self.start()
+        for command, expected in (('example-ci wait', 0), ('ci-status --wait 30', 2), ('gh run list', 2)):
+            with self.subTest(command=command):
+                self.prompt('Push and verify CI')
+                self.bash('ssh build-host "cd repo && git push origin HEAD:main"', post=True)
+                self.post_ci_command(command, 'CI: success')
+                _, err, code = self.stop('Push complete.')
+                self.assertEqual(code, expected, err)
+                if expected:
+                    self.assertIn('--exit-status', err)
+                    self.assertIn('blocking', err)
+        self.prompt('Push and verify CI')
+        self.bash('ssh build-host "cd repo && git push origin HEAD:main"', post=True)
+        state = session.load('s1')
+        target, = state['ci_pushes'].values()
+        target['fallback'] = ('success', None)  # earlier releases did not record the kind of check
+        session.save_state('s1', state)
+        self.assertEqual(self.stop('Push complete.')[2], 2)
+
+    def test_unresolved_push_orders_combined_and_overlapping_checks(self):
+        _, sha, _ = self.ci_repo()
+        push = 'git push origin HEAD:main'
+        check = 'ci-status --wait 30'
+        output = f'{sha} tests: success'
+        for command, response, expected in (
+                (f'{push} && {check}', {}, 0), (f'{check} && {push}', {}, 2),
+                (f'{push} && {check}', {'tool_response': ''}, 2),
+                (f'{push} && {check} --help', {}, 2),
+                (f"bash -c '{push} && {check}'", {'tool_response': output}, 0),
+                (f'''ssh build-host "{check} && {push}"''', {'tool_response': output}, 2)):
+            with self.subTest(command=command, response=response):
+                self.prompt('Push and verify CI')
+                self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash',
+                                                   tool_input={'command': command}, **response))
+                self.assertEqual(self.stop('Push complete.')[2], expected)
+        self.prompt('Push and verify CI')
+        self.bash(check)
+        self.bash(push, post=True)
+        self.bash(check, post=True)
+        self.assertEqual(self.stop('Push complete.')[2], 2)
+
+    def test_failed_remote_push_is_pending_unless_git_rejected_it_without_updates(self):
+        from agentkit import ci, session
+
+        self.policy(packs=['coding'])
+        self.start()
+        push = 'ssh build-host "cd repo && git push --porcelain origin HEAD:main HEAD:other"'
+        rejected = '!\tHEAD:refs/heads/other\t[rejected] (non-fast-forward)'
+        for event in ('PostToolUse', 'PostToolUseFailure'):
+            for output, expected in ((rejected, False), ('', True),
+                                     (' \tHEAD:refs/heads/main\taaaaaaa..bbbbbbb\n' + rejected, True)):
+                with self.subTest(event=event, partial=expected):
+                    self.prompt('Push the changes')
+                    if event == 'PostToolUse':
+                        self.post_ci_command(push, output, exit_code=1)
+                    else:
+                        self.run_hook('claude', self.claude(event, tool_name='Bash', tool_input={'command': push},
+                                                           error=f'Exit code 1\n{output}'))
+                    state = session.load('s1')
+                    self.assertEqual(state['pushed'], expected)
+                    if expected:
+                        target, = state['ci_pushes'].values()
+                        self.assertTrue(ci.unknown_target(target))
+                    self.assertEqual(self.stop('Push attempt complete.')[2], 2 if expected else 0)
+
+    def test_quiet_push_is_recorded_when_the_following_ci_check_fails(self):
+        from agentkit import session
+
+        self.policy(packs=['coding'])
+        self.start()
+        self.prompt('Push the changes')
+        push = 'ssh build-host "cd repo && git push -q origin HEAD:main && gh pr checks 12 --watch"'
+        self.post_ci_command(push, 'lint\tfail\t10s', exit_code=1)
+        _, err, code = self.stop('Push attempt complete.')
+        self.assertEqual(code, 2, err)
+        self.assertIn('CI failed', err)
+        self.assertTrue(session.load('s1')['pushed'])
+
     def test_push_ci_uses_the_pushed_sha_and_all_its_runs(self):
         from agentkit import ci, session
         git, sha, old = self.ci_repo()
@@ -1523,7 +1928,6 @@ class Core(Home):
         self.post_ci_command(f'git push origin {old}:main', failed.stdout, stderr=failed.stderr,
                              exit_code=failed.returncode)
         self.post_ci_command(f'git push origin {old}:main || true', failed.stdout, stderr=failed.stderr)
-        self.bash('git push origin HEAD:main', post=True)  # no completion status
         self.assertFalse(session.load('s1')['pushed'])
         self.assertEqual(session.load('s1')['ci_pushes'], {})
         self.assertFalse(journal.turns(store.today())[0]['pushed'])

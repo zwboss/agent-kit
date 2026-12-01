@@ -325,7 +325,15 @@ def _unwrap(argv):
     return argv
 
 
-def commands(cmd, depth=0, *, piped_input=False):
+def shell_script_arg(c):
+    if c.name in SHELLS:
+        flag = next((i for i, arg in enumerate(c.argv[1:], 1) if re.fullmatch(r'-\w*c\w*', arg)), None)
+        if flag is not None and flag + 1 < len(c.argv):
+            return c.argv[flag + 1]
+    return None
+
+
+def commands(cmd, depth=0, *, piped_input=False, descend=True):
     """[Cmd] for a command line; bash -c scripts and eval add the commands they run."""
     text = cmd or ''
     try:
@@ -370,14 +378,14 @@ def commands(cmd, depth=0, *, piped_input=False):
             previous_word = None
         i += 1
     flush(';')
-    if depth < 3:
+    if descend and depth < 3:
         for body in substitutions:
             out += commands(body, depth + 1)
         for c in list(out):
             if c.name in SHELLS:
-                j = next((k for k, a in enumerate(c.argv) if k and re.fullmatch(r'-\w*c\w*', a)), None)
-                if j is not None and j + 1 < len(c.argv):
-                    out += commands(c.argv[j + 1], depth + 1, piped_input=has_stdin_source(c))
+                script = shell_script_arg(c)
+                if script is not None:
+                    out += commands(script, depth + 1, piped_input=has_stdin_source(c))
                 elif len(c.argv) == 1 or c.argv[1:] == ['-s']:
                     for body in c.stdin_scripts():
                         out += commands(body, depth + 1)
@@ -782,14 +790,14 @@ def git_subcommand(c):
     return git_parts(c.argv)[1] if c.name == 'git' else ''
 
 
+def is_push(c):
+    return git_subcommand(c) == 'push' and not any(
+        a in ('--dry-run', '-n') or re.fullmatch(r'-[a-zA-Z]*n[a-zA-Z]*', a) for a in git_parts(c.argv)[2])
+
+
 def pushes(cmd):
     """The command runs `git push` (not a dry run)."""
-    for c in commands(cmd):
-        if git_subcommand(c) == 'push':
-            args = git_parts(c.argv)[2]
-            if not any(a in ('--dry-run', '-n') or re.fullmatch(r'-[a-zA-Z]*n[a-zA-Z]*', a) for a in args):
-                return True
-    return False
+    return any(is_push(c) for c in commands(cmd))
 
 
 CI_FILES = ('.github/workflows/*.yml', '.github/workflows/*.yaml', '.gitlab-ci.yml', '.circleci/config.yml',
@@ -816,11 +824,9 @@ def has_ci(root):
 def push_commands(walked):
     """Non-dry-run pushes and their working trees ('' when the tree cannot be told)."""
     for c, here in walked:
-        if git_subcommand(c) != 'push':
+        if not is_push(c):
             continue
         opts, _, args = git_parts(c.argv)
-        if any(a in ('--dry-run', '-n') or re.fullmatch(r'-[a-zA-Z]*n[a-zA-Z]*', a) for a in args):
-            continue
         where = git_locations(c, here) if not c.remote else []
         yield c, repo_of(where[0]) if where else '', opts, args
 

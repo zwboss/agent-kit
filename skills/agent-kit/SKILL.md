@@ -108,8 +108,11 @@ Every item says how to tell it is done: `verify:` (+ `open-if:`), `due:`, or `wa
 on measured time and use today's date if the work can finish today. For a `due:` later than the day after
 tomorrow, name the actual dependency in `after:` or use `waiting: user` for a user decision. If the work
 is queued in a window, name the task ahead of it in `after:`. Delete done items.
-A promise in your reply ("after X I'll…") becomes a to-do in the same turn, or say "no to-do needed,
-because …". The daily run executes a `verify:` command only after the user approved it
+For work you promise in your reply, start this turn when possible. If you are waiting for a result,
+set up a background wait that notifies this session. When you have to defer the work, add a to-do
+and name what it is waiting for. If you have a reason to skip the to-do, say "no to-do needed,
+because …". Run commands you can execute in this session before you reply. Leave commands that
+require the user to interact or authorize the action for the user. The daily run executes a `verify:` command only after the user approved it
 (`agent-kit todo approve "<command>" --quote "<their words>"`; for all of them, show the list `agent-kit todo pending`
 prints and approve exactly it: `--pending <list id>`. One quote approves once; `agent-kit todo revoke "<command>"`
 takes an approval back).

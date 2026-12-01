@@ -45,9 +45,10 @@ def parse(data):
     if e['event'] in ('before_tool', 'after_tool'):
         e['tool'] = to_tool(data.get('tool_name', ''), data.get('tool_input'), e['cwd'])
         if e['event'] == 'after_tool':
-            e['tool']['response'] = data.get('tool_response')
+            if 'tool_response' in data:
+                e['tool']['response'] = data['tool_response']
             if e['tool']['kind'] == 'shell':
-                e['tool']['exit_code'] = shell_exit_code(e['tool']['response'])
+                e['tool']['exit_code'] = shell_exit_code(e['tool'].get('response'))
     if e['event'] in ('turn_stop', 'subagent_stop'):
         e['reply'] = data.get('last_assistant_message') or ''
     if e['event'] == 'session_start' and e.get('reason') == 'fork':

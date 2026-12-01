@@ -878,6 +878,7 @@ def run(argv=None):
     p.add_argument('--daily')
     p.add_argument('--dry-run', action='store_true')
     p.add_argument('--profile', help='a directory with policy.json, config.json and rules/ to install with')
+    sub.add_parser('refresh-claude-hooks', help=t('refresh-claude-hooks.help'))
     p = sub.add_parser('setup', description=t('setup.description'), help=t('setup.description'))
     p.add_argument('--json', action='store_true', help=t('setup.json-help'))
     setup = p.add_mutually_exclusive_group()
@@ -1005,10 +1006,11 @@ def run(argv=None):
             return cmd_off(a, on=a.cmd == 'on', terminal=True)
     reading = {'doctor': None, 'status': None, 'rules': None, 'norms': ('list', 'check'), 'memory': ('list', 'lint'),
                'todo': ('list', 'lint', 'check'), 'inbox': (None, 'list', 'show'), 'error': (None, 'list'), 'seat': (None, 'list'),
-               'activity': None, 'watch': None, 'journal': None, 'transcript': None, 'init': None, 'setup': None, 'uninstall': None}
-    preview = a.cmd == 'setup' or (a.cmd == 'init' and (a.plan or a.dry_run))
+               'activity': None, 'watch': None, 'journal': None, 'transcript': None, 'init': None, 'setup': None,
+               'uninstall': None, 'refresh-claude-hooks': None}
+    cache_import = a.cmd not in ('setup', 'refresh-claude-hooks') and not (a.cmd == 'init' and (a.plan or a.dry_run))
     try:
-        reg = seats.registry(cache_import=not preview)
+        reg = seats.registry(cache_import=cache_import)
     except seats.RegistryError as exc:
         if a.cmd in ('off', 'on'):
             if a.all:
@@ -1030,7 +1032,8 @@ def run(argv=None):
         raise
     governed = bool(seats.governance_of(reg)) or seats.strict()
     reading_only = a.cmd in reading and (reading[a.cmd] is None or getattr(a, 'action', None) in reading[a.cmd])
-    needs_session = (not reading_only or a.cmd in ('daily', 'journal', 'activity', 'watch', 'transcript', 'uninstall')
+    needs_session = (not reading_only or a.cmd in ('daily', 'journal', 'activity', 'watch', 'transcript', 'uninstall',
+                                                  'refresh-claude-hooks')
                      or a.cmd in ('setup', 'todo', 'rules') and a.action in ('done', 'skipped', 'pending', 'check', 'test')
                      or a.cmd == 'init' and not (a.plan or a.dry_run))
     bootstrap = False
@@ -1041,7 +1044,7 @@ def run(argv=None):
             raise ValueError('no registered seat for this harness session')
     if a.cmd == 'daily' and harness_context():
         seats._require(caller(), 'hierarchy', reg=reg)
-    if a.cmd in ('init', 'uninstall') and needs_session and seats.governance_of(reg):
+    if a.cmd in ('init', 'uninstall', 'refresh-claude-hooks') and needs_session and seats.governance_of(reg):
         actor = caller()
         if harness_context():
             seats._require(actor, 'govern', reg=reg)
@@ -1049,6 +1052,11 @@ def run(argv=None):
         store.ensure_repo()  # only commands that write create the data directory
     if a.cmd == 'init':
         return cmd_init(a)
+    if a.cmd == 'refresh-claude-hooks':
+        from . import install
+        ok, msg = install.refresh_claude_hooks()
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return int(not ok)
     if a.cmd == 'setup':
         from . import onboarding
         return onboarding.main(a.action, a.json, a.level)
