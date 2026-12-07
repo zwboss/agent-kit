@@ -299,7 +299,10 @@
         setLiveState('stale', '未授权');
         return;
       }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const error = await res.json().catch(() => null);
+        throw new Error(error?.message || `HTTP ${res.status}`);
+      }
       const data = await res.json();
       if (data.unchanged) {
         setLiveState('live', '实时');
@@ -327,7 +330,7 @@
     } catch (err) {
       if (err.name === 'AbortError') return;
       state.backoffMs = Math.min(MAX_BACKOFF_MS, state.backoffMs * 2);
-      setLiveState('stale', '重连中');
+      setLiveState('stale', state.graph ? '重连中' : '加载失败');
       if (!state.graph) {
         showError('连接面板后端失败', err.message || '请确认 Sidecar 进程正在运行。');
       }
@@ -410,6 +413,7 @@
   // ---------- Rendering ----------
   function showError(title, body) {
     $('skeleton').classList.add('hidden');
+    $('summary-line').textContent = '暂时无法加载席位状态';
     $('panel-map').classList.remove('active');
     $('panel-flows').classList.remove('active');
     $('empty-state').classList.add('hidden');
@@ -1281,8 +1285,13 @@
     if (!seat.sessions?.some(s => s.sid === sid && s.canJump)) return;
     jumpToConversation(sid, seat.name);
   });
-  $('refresh-btn').addEventListener('click', () => fetchGraph({ force: true }));
-  $('retry-btn').addEventListener('click', () => fetchGraph({ force: true }));
+  function retryGraph() {
+    window.sidecar?.retryConnection?.();
+    if (!state.graph) setLiveState('stale', '重连中');
+    fetchGraph({ force: true });
+  }
+  $('refresh-btn').addEventListener('click', retryGraph);
+  $('retry-btn').addEventListener('click', retryGraph);
   $('reset-layout-btn').addEventListener('click', () => {
     state.customLayout = null;
     savePrefs();
@@ -1430,6 +1439,7 @@
   });
   window.addEventListener('focus', refreshIfVisible);
   window.addEventListener('pageshow', refreshIfVisible);
+  window.addEventListener('resize', handleVisibility);
   document.addEventListener('visibilitychange', handleVisibility);
   window.addEventListener('pagehide', () => {
     clearTimeout(state.pollTimer);

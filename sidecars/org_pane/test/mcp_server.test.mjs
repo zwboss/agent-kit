@@ -330,9 +330,10 @@ test('uses the existing read-only live conversation client', { timeout: 5000 }, 
   assert.equal(await readFile(registry, 'utf8'), JSON.stringify(data));
 });
 
-function mountBridge(html, onSend) {
+function mountBridge(html, onSend, { readyState = 'complete' } = {}) {
   const posted = [];
   let onMessage;
+  let onReady;
   const parent = { postMessage(message, origin) {
     assert.equal(origin, '*');
     const copy = structuredClone(message);
@@ -351,10 +352,26 @@ function mountBridge(html, onSend) {
     dataset: {},
     style: { setProperty: (key, value) => variables.set(key, value), removeProperty: key => variables.delete(key) },
   };
+  const document = {
+    readyState,
+    documentElement: root,
+    addEventListener(type, listener, options) {
+      assert.equal(type, 'DOMContentLoaded');
+      assert.equal(options.once, true);
+      onReady = listener;
+    },
+    getElementById(id) {
+      assert.equal(id, 'app');
+      return { offsetWidth: 960, offsetHeight: 640 };
+    },
+  };
   new Script(scriptSources(html)[0]).runInNewContext({
-    window, document: { documentElement: root }, Headers, URLSearchParams, setTimeout, clearTimeout, structuredClone, console,
+    window, document, Headers, URLSearchParams, setTimeout, clearTimeout, structuredClone, console,
   });
-  return { sidecar: window.sidecar, deliver, posted, root, variables };
+  return { sidecar: window.sidecar, deliver, posted, root, variables, domReady() {
+    document.readyState = 'interactive';
+    onReady();
+  } };
 }
 
 test('iframe bridge handshakes, applies theme, uses initial data and proxies read-only calls', { timeout: 5000 }, async t => {
@@ -378,8 +395,10 @@ test('iframe bridge handshakes, applies theme, uses initial data and proxies rea
     jsonrpc: '2.0', id: 1, method: 'ui/initialize',
     params: { protocolVersion: '2026-01-26', appInfo: APP_INFO, appCapabilities: {} },
   });
-  assert.deepEqual(posted[1], { jsonrpc: '2.0', method: 'ui/notifications/initialized' });
-  assert.equal(posted.length, 2);
+  assert.deepEqual(posted.slice(1), [
+    { jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} },
+    { jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { width: 960, height: 640 } },
+  ]);
   assert.equal(sidecar.isGlobalView, true);
   assert.deepEqual(sidecar.loadPrefs(), initial.prefs);
   assert.equal(root.dataset.theme, 'dark');
@@ -464,4 +483,64 @@ test('iframe bridge loads preferences, fetches past a summary and cancels supers
   const response = await next;
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { unchanged: true, etag: 'old' });
+});
+
+test('iframe bridge waits for DOM readiness and accepts late replies during initialization retries', { timeout: 5000 }, async t => {
+  const html = await start(t, sample(t)).html();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { sidecar, deliver, posted, domReady } = mountBridge(html, (message, send) => {
+    if (message.method === 'tools/call') send({ id: message.id, result: { structuredContent: { prefs: {} } } });
+  }, { readyState: 'loading' });
+  const tick = ms => t.mock.timers.tick(ms);
+  await setImmediate();
+  tick(500);
+  assert.deepEqual(posted, []);
+  domReady();
+  await setImmediate();
+  assert.deepEqual(posted.map(message => message.method), ['ui/initialize']);
+  tick(799);
+  assert.equal(posted.length, 1);
+  tick(1);
+  assert.equal(posted.length, 2);
+  assert.notEqual(posted[0].id, posted[1].id);
+  assert.deepEqual(posted[0].params, posted[1].params);
+
+  deliver({ id: posted[0].id, result: { protocolVersion: '2025-11-21' } });
+  await sidecar.prefsReady;
+  deliver({ id: posted[1].id, result: { protocolVersion: '2026-01-26' } });
+  tick(10_000);
+  assert.deepEqual(posted.map(message => message.method), [
+    'ui/initialize', 'ui/initialize', 'ui/notifications/initialized', 'ui/notifications/size-changed', 'tools/call',
+  ]);
+});
+
+test('iframe bridge stops after five retries and can reconnect on manual retry', { timeout: 5000 }, async t => {
+  const html = await start(t, sample(t)).html();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { sidecar, deliver, posted } = mountBridge(html, (message, send) => {
+    if (message.method === 'tools/call') send({ id: message.id, result: { structuredContent: { seats: [] } } });
+  });
+  await setImmediate();
+  const tick = ms => t.mock.timers.tick(ms);
+  for (const [attempt, wait] of [800, 1000, 1200, 1400, 1600, 1800].entries()) {
+    tick(wait - 1);
+    assert.equal(posted.length, attempt + 1);
+    tick(1);
+  }
+  await sidecar.prefsReady;
+  assert.equal(posted.length, 6);
+  assert.ok(posted.every(message => message.method === 'ui/initialize'));
+  assert.equal(new Set(posted.map(message => message.id)).size, 6);
+  const path = '/api/graph?window=24h';
+  await assert.rejects(sidecar.fetch(path), { message: '宿主未响应面板初始化请求。' });
+  tick(10_000);
+  assert.equal(posted.length, 6);
+
+  sidecar.retryConnection();
+  const graph = sidecar.fetch(path);
+  await setImmediate();
+  assert.equal(posted.length, 7);
+  assert.equal(posted[6].method, 'ui/initialize');
+  deliver({ id: posted[6].id, result: { protocolVersion: '2026-01-26' } });
+  assert.deepEqual(await (await graph).json(), { seats: [] });
 });

@@ -124,8 +124,13 @@ function connectApp(appInfo) {
   const host = window.parent;
   const send = message => host.postMessage({ jsonrpc: '2.0', ...message }, '*');
   const pending = new Map();
+  const domReady = document.readyState === 'loading'
+    ? new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, { once: true }))
+    : Promise.resolve();
+  const initializeTimeouts = [800, 1000, 1200, 1400, 1600, 1800];
   let nextId = 0;
   let connection;
+  let connectionFailed = false;
   let initialGraph;
   let initialPrefs;
   let graphRequested = false;
@@ -134,25 +139,36 @@ function connectApp(appInfo) {
   let queuedPrefs;
   let saving = false;
 
-  function request(method, params, signal) {
+  function request(method, params, { signal, timeouts = [10_000], timeoutMessage = '宿主未响应数据请求。' } = {}) {
     signal?.throwIfAborted();
-    const id = ++nextId;
     return new Promise((resolve, reject) => {
+      const ids = [];
+      let timer;
       function finish(error, result) {
         clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
-        pending.delete(id);
+        for (const id of ids) pending.delete(id);
         if (error) reject(error);
         else resolve(result);
       }
       function abort() {
         finish(signal.reason);
-        send({ method: 'notifications/cancelled', params: { requestId: id } });
+        send({ method: 'notifications/cancelled', params: { requestId: ids.at(-1) } });
       }
-      const timer = setTimeout(() => finish(new Error('MCP host request timed out')), 10_000);
-      pending.set(id, finish);
+      function attempt() {
+        const id = ++nextId;
+        const timeout = timeouts[ids.length];
+        ids.push(id);
+        // Accept a late reply to any attempt until the handshake settles.
+        pending.set(id, finish);
+        timer = setTimeout(() => {
+          if (ids.length < timeouts.length) attempt();
+          else finish(new Error(timeoutMessage));
+        }, timeout);
+        send({ id, method, params });
+      }
       signal?.addEventListener('abort', abort, { once: true });
-      send({ id, method, params });
+      attempt();
     });
   }
 
@@ -208,13 +224,16 @@ function connectApp(appInfo) {
   });
 
   function connect() {
-    connection ??= request('ui/initialize', {
+    connection ??= domReady.then(() => request('ui/initialize', {
       protocolVersion: '2026-01-26', appInfo, appCapabilities: {},
-    }).then(result => {
-      applyHostContext(result.hostContext);
-      send({ method: 'ui/notifications/initialized' });
+    }, { timeouts: initializeTimeouts, timeoutMessage: '宿主未响应面板初始化请求。' })).then(result => {
+      applyHostContext(result?.hostContext);
+      send({ method: 'ui/notifications/initialized', params: {} });
+      const app = document.getElementById('app');
+      send({ method: 'ui/notifications/size-changed', params: { width: app.offsetWidth, height: app.offsetHeight } });
     }).catch(error => {
-      connection = undefined;
+      // Keep the failure for the first graph fetch and wait for a manual retry.
+      connectionFailed = true;
       throw error;
     });
     return connection;
@@ -222,7 +241,7 @@ function connectApp(appInfo) {
 
   async function callTool(name, args, signal) {
     await connect();
-    return request('tools/call', { name, arguments: args }, signal);
+    return request('tools/call', { name, arguments: args }, { signal });
   }
 
   function response(status, data) {
@@ -233,6 +252,12 @@ function connectApp(appInfo) {
 
   window.sidecar = {
     isGlobalView: true,
+    retryConnection() {
+      if (connectionFailed) {
+        connection = undefined;
+        connectionFailed = false;
+      }
+    },
     prefsReady: connect().then(async () => {
       if (!initialPrefs) {
         const result = await callTool('org_pane_prefs', { action: 'get' });
@@ -283,7 +308,10 @@ function connectApp(appInfo) {
       initialGraph = undefined;
       if (!etag && cached?.window === graphWindow && Array.isArray(cached.seats)) return response(200, cached);
       const result = await callTool('org_pane_graph', { window: graphWindow, ...(etag ? { etag } : {}) }, signal);
-      if (result.isError) return response(400, { error: 'invalid_window' });
+      if (result.isError) {
+        const message = result.content?.find(block => block.type === 'text')?.text;
+        return response(400, { error: 'invalid_window', message });
+      }
       const data = result.structuredContent;
       return response(validator && data.unchanged ? 304 : 200, data);
     },
@@ -295,6 +323,12 @@ const DARK_FALLBACKS = ':root[data-theme="dark"] {' +
   '--secondary-foreground:#d9dde4;--muted-foreground:#a5adba;--placeholder:#818a99;' +
   '--border:#343a44;--card-border:#454d5a;--primary:#77b6ff;--primary-foreground:#10151c;--error:#f87171}';
 
+const MCP_APP_LAYOUT = `
+html, body { height: auto; min-height: 100vh; }
+body { overflow: auto; }
+.app { min-height: 320px; }
+`;
+
 function escapeEndTag(source, tag) {
   return source.replace(new RegExp('</' + tag, 'gi'), match => '<\\/' + match.slice(2));
 }
@@ -305,7 +339,7 @@ async function readApp() {
   const bridge = '(' + connectApp.toString() + ')(' + JSON.stringify(APP_INFO) + ');';
   return index
     .replace(/<script src="\/preload\.js"><\/script>/, () => '<script>\n' + escapeEndTag(bridge, 'script') + '\n</script>')
-    .replace(/<link rel="stylesheet" href="\/styles\.css">/, () => '<style>\n' + escapeEndTag(css + '\n' + DARK_FALLBACKS, 'style') + '\n</style>')
+    .replace(/<link rel="stylesheet" href="\/styles\.css">/, () => '<style>\n' + escapeEndTag(css + '\n' + DARK_FALLBACKS + MCP_APP_LAYOUT, 'style') + '\n</style>')
     .replace(/<script src="\/app\.js"><\/script>/, () => '<script>\n' + escapeEndTag(js, 'script') + '\n</script>');
 }
 
