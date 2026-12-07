@@ -1,0 +1,811 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import {
+  existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync,
+  symlinkSync, utimesSync, writeFileSync,
+} from 'node:fs';
+import { request } from 'node:http';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { BASIC_SEATS as ids, createBasicFixture, sessionFile } from '../fixtures.mjs';
+import { createSidecarServer } from '../main.mjs';
+import { OrgPaneStore, brainDirectory, parseTodos, seatKey } from '../store.mjs';
+
+const SIDE_CAR = fileURLToPath(new URL('../main.mjs', import.meta.url));
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+const now = Date.parse('2026-12-04T00:02:00Z');
+const iso = time => new Date(time).toISOString();
+const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+  !name.startsWith('ANTIGRAVITY_') && !['AGENT_KIT_HOME', 'NODE_OPTIONS'].includes(name)));
+
+function sample(t) {
+  const f = createBasicFixture({ now });
+  t.after(f.cleanup);
+  return f;
+}
+
+function store(f, clock = () => now) {
+  return new OrgPaneStore({ home: f.home, brainDir: f.brainDir, now: clock });
+}
+
+function findSeat(graph, id) {
+  const seat = graph.seats.find(candidate => candidate.id === id);
+  assert.ok(seat, id);
+  return seat;
+}
+
+function persisted(f, name) {
+  return JSON.parse(readFileSync(join(f.home, name), 'utf8'));
+}
+
+function imageOfTree(root) {
+  return readdirSync(root).sort().map(name => {
+    const path = join(root, name);
+    const stat = lstatSync(path);
+    const content = stat.isDirectory() ? imageOfTree(path) :
+      stat.isSymbolicLink() ? readlinkSync(path) : createHash('sha256').update(readFileSync(path)).digest('hex');
+    return [name, stat.mode, stat.ino, stat.size, stat.mtimeMs, content];
+  });
+}
+
+async function serve(t, options) {
+  const server = createSidecarServer(options);
+  t.after(() => new Promise(resolve => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return 'http://127.0.0.1:' + server.address().port;
+}
+
+async function runCli(t, args, env = cleanEnv) {
+  const child = spawn(process.execPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = once(child, 'exit');
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    await exited;
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  const startup = new Promise(resolve => {
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      stdout += chunk;
+      const port = /\[sidecar\] listening on 127\.0\.0\.1:(\d+)/.exec(stdout)?.[1];
+      if (port) resolve('http://127.0.0.1:' + port);
+    });
+  });
+  const url = await Promise.race([startup, exited.then(([code]) => {
+    throw new Error('Sidecar exited before listening (' + code + '): ' + stderr);
+  })]);
+  return { url, child, exited };
+}
+
+test('manifest and package declare a read-only host pane with no npm dependencies', () => {
+  const read = name => JSON.parse(readFileSync(new URL('../' + name, import.meta.url), 'utf8'));
+  assert.deepEqual(read('sidecar.json'), {
+    command: 'node', args: ['main.mjs'], restart_policy: 'always',
+    display_name: '窗口协作图', description: '查看 agent-kit 席位架构、协作关系并一键跳转 Antigravity 对话窗口',
+    has_web_ui: true, agent_permissions: { allows_user_interactions: false },
+    ui_config: {
+      display_name: '窗口协作图',
+      views: [{ path: '/', entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE', title: '窗口协作图' }],
+    },
+  });
+  assert.deepEqual(read('package.json'), {
+    name: 'agent-kit-org-pane', version: '1.0.0', type: 'module', private: true,
+  });
+});
+
+test('registry yields all roles, two domains and independent pending seats', t => {
+  const graph = store(sample(t)).graph();
+  assert.equal(graph.seats.length, 9);
+  assert.equal(graph.governanceSeatId, ids.governance);
+  assert.equal(graph.journalSeatId, ids.journal);
+  assert.equal(findSeat(graph, ids.orphan).role, 'orphan');
+  assert.equal(findSeat(graph, ids.direct).role, 'direct');
+  assert.equal(findSeat(graph, ids.backend).role, 'work');
+  assert.equal(findSeat(graph, ids.engineering).role, 'lead');
+  assert.equal(findSeat(graph, ids.journal).role, 'journal');
+  assert.equal(findSeat(graph, ids.governance).role, 'governance');
+  assert.deepEqual(graph.pendingSeats.map(seat => seat.id), ['name:数据']);
+  assert.deepEqual(graph.domains, [
+    { id: 'd-eng', leadSeatId: ids.engineering, childSeatIds: [ids.frontend, ids.backend] },
+    { id: 'd-product', leadSeatId: ids.product, childSeatIds: [ids.research] },
+  ]);
+  assert.equal(graph.structuralEdges.length, 7);
+  assert.deepEqual(new Set(graph.structuralEdges.map(e => e.kind)), new Set(['govern', 'domain', 'direct', 'review']));
+  assert.ok(graph.structuralEdges.every(edge => edge.from !== ids.orphan && edge.to !== ids.orphan));
+});
+
+test('policy override, deterministic reviewer, import warning and cyclic renames', t => {
+  const f = sample(t);
+  const raw = persisted(f, 'seats.json');
+  raw.seats['name:a-journal'] = { tags: ['journal'] };
+  raw.seats['name:b-journal'] = { tags: ['journal'] };
+  raw.renamed['name:cycle-a'] = 'name:cycle-b';
+  raw.renamed['name:cycle-b'] = 'name:cycle-a';
+  f.writeHome('seats.json', raw);
+  f.writeHome('policy.json', { governance_seat: '值班', seat_registry_import: { source: '/unavailable' } });
+  const graph = store(f).graph();
+  assert.equal(graph.governanceSeatId, ids.direct);
+  assert.equal(graph.journalSeatId, 'name:a-journal');
+  assert.equal(findSeat(graph, 'name:b-journal').role, 'direct');
+  assert.deepEqual(graph.warnings.sort(), ['cyclic_seat_rename', 'imported_registry_not_merged']);
+});
+
+test('a policy-only governance seat can route work while details require registration', t => {
+  const f = sample(t);
+  f.writeHome('policy.json', { governance_seat: '虚拟总控' });
+  const instance = store(f);
+  const graph = instance.graph();
+  const seat = findSeat(graph, 'name:虚拟总控');
+  assert.equal(seat.role, 'governance');
+  assert.equal(seat.registered, false);
+  assert.equal(graph.journalSeatId, ids.journal);
+  assert.ok(graph.structuralEdges.some(edge => edge.from === seat.id && edge.kind === 'review'));
+  assert.equal(instance.seat(seat.id), null);
+});
+
+test('missing or corrupt registry yields an empty graph and warning', t => {
+  const f = sample(t);
+  const instance = new OrgPaneStore({ home: join(f.root, 'missing'), brainDir: f.brainDir });
+  assert.deepEqual(instance.graph().warnings, ['seats_json_missing']);
+  assert.equal(existsSync(join(f.root, 'missing')), false);
+  f.writeHome('seats.json', '{ this is not JSON');
+  const graph = store(f).graph();
+  assert.deepEqual(graph.warnings, ['seats_json_invalid']);
+  assert.deepEqual(graph.seats, []);
+});
+
+test('seat keys, todo grammar, and brain directory option follow existing layouts', t => {
+  const f = sample(t);
+  const name = '模块 2.0/日报_β';
+  const digest = key => createHash('sha1').update(key).digest('hex');
+  assert.equal(seatKey('name:' + name), '模块-2-0-日报_β-' + digest(name).slice(0, 4));
+  assert.equal(seatKey('name:!!!'), 'seat-' + digest('!!!').slice(0, 4));
+  const alias = join(f.root, 'alias');
+  symlinkSync(f.home, alias);
+  assert.equal(seatKey('dir:' + alias), seatKey('dir:' + f.home));
+  const branch = join(f.root, 'sidecar_data', 'plugin', 'pane');
+  assert.equal(brainDirectory({ env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: branch } }), f.brainDir);
+  const missingBranch = join(f.root, 'missing', 'sidecar_data', 'plugin');
+  assert.equal(brainDirectory({ env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: missingBranch } }), join(f.root, 'missing', 'brain'));
+  assert.equal(brainDirectory({ brainDir: 'override', env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: branch } }), 'override');
+  const text = [
+    '- [ ] first ', '  verify: node --test', '  open-if: changes', '  due: 2026-12-04', '  waiting: result',
+    '  after: eventual', '', '- [x] completed', '  verify: ignored', '- [ ] second', 'line', '  due: ignored',
+  ].join('\r\n');
+  assert.deepEqual(parseTodos('todo.md', text), [
+    { title: 'first', line: 1, file: 'todo.md', verify: 'node --test', open_if: 'changes',
+      due: '2026-12-04', waiting: 'result', after: 'eventual' },
+    { title: 'second', line: 10, file: 'todo.md' },
+  ]);
+  assert.equal(store(f).seat(ids.backend).todos[0].file, 'seats/legacy-backend-folder/todo.md');
+});
+
+test('session ownership, skip filters, jumpability, current preference and stable sorting', t => {
+  const f = sample(t);
+  const raw = persisted(f, 'seats.json');
+  raw.seats[ids.backend].sessions.push('gov-main', 'eng-main', 'ephemeral', 'no-record',
+    'recent-z', 'recent-a', 'unknown-bound', 'with-logs', '../escape', 'own-native');
+  raw.seats[ids.backend].bound_sessions.push('unknown-bound', 'ephemeral');
+  f.writeHome('seats.json', raw);
+  f.writeSession('gov-main', ids.backend, { touched: (now - MINUTE) / 1000 });
+  f.writeSession('ephemeral', ids.backend, { ephemeral: true });
+  f.writeSession('recent-z', ids.backend, { harness: 'codex', touched: now / 1000 });
+  f.writeSession('recent-a', ids.backend, { harness: 'codex', touched: now / 1000 });
+  f.writeSession('with-logs', ids.backend);
+  f.writeSession('backend-history', ids.backend, { harness: 'codex', touched: (now - MINUTE) / 1000 });
+  f.writeTranscript('backend-history', [{ type: 'USER_INPUT' }], now);
+  f.writeTranscript('own-native', [{ type: 'PLANNER_RESPONSE' }], now);
+  mkdirSync(join(f.brainDir, 'with-logs', '.system_generated', 'logs'), { recursive: true });
+  f.writeHome('state/sessions/' + sessionFile('forged-name'), { sid: 'forged-sid', seat: ids.backend });
+  f.writeHome('state/sessions/agents/' + sessionFile('nested'), { sid: 'nested', seat: ids.backend });
+  const instance = store(f);
+  const graph = instance.graph({ currentConversationId: 'backend-history' });
+  const backend = findSeat(graph, ids.backend);
+  assert.equal(backend.isCurrent, true);
+  assert.equal(backend.sessions[0].sid, 'backend-history');
+  assert.equal(backend.sessions[0].canJump, false);
+  assert.equal(backend.primarySession.sid, 'backend-main');
+  assert.equal(backend.sessions.find(session => session.sid === 'unknown-bound').canJump, false);
+  assert.equal(backend.sessions.find(session => session.sid === 'no-record').harness, 'unknown');
+  assert.equal(backend.sessions.find(session => session.sid === 'with-logs').canJump, true);
+  assert.equal(backend.sessions.find(session => session.sid === 'own-native').harness, 'antigravity');
+  assert.deepEqual(backend.sessions.filter(s => s.sid.startsWith('recent-')).map(s => s.sid), ['recent-a', 'recent-z']);
+  for (const sid of ['gov-main', 'eng-main', 'ephemeral', 'forged-sid', 'nested', '../escape']) {
+    assert.ok(!backend.sessions.some(session => session.sid === sid), sid);
+  }
+  assert.equal(findSeat(graph, ids.governance).primarySession.sid, 'gov-main');
+  assert.equal(findSeat(graph, ids.engineering).primarySession.sid, 'eng-main');
+  assert.equal(findSeat(graph, ids.engineering).primarySession.canJump, true);
+  assert.equal(findSeat(instance.graph({ currentConversationId: 'backend' }), ids.backend).isCurrent, false);
+});
+
+test('joint status gives pause scope, explicit errors and no false working journal dot', t => {
+  const f = sample(t);
+  const instance = store(f);
+  const graph = instance.graph();
+  assert.equal(findSeat(graph, ids.backend).status, 'working');
+  assert.equal(findSeat(graph, ids.backend).statusDetail.pausedScope, 'partial');
+  assert.equal(findSeat(graph, ids.frontend).status, 'working');
+  assert.equal(findSeat(graph, ids.journal).status, 'waiting');
+  assert.equal(findSeat(graph, ids.research).status, 'error');
+  assert.equal(findSeat(graph, ids.product).status, 'paused');
+  assert.equal(findSeat(graph, ids.product).statusDetail.pausedScope, 'project');
+  assert.equal(findSeat(graph, ids.direct).status, 'waiting');
+  assert.equal(findSeat(graph, ids.orphan).status, 'unbound');
+  f.writeHome('state/paused.json', { all: true }, now + 10);
+  assert.equal(findSeat(instance.graph(), ids.backend).statusDetail.pausedScope, 'all');
+  assert.equal(findSeat(instance.graph(), ids.backend).status, 'paused');
+});
+
+test('transcript tail expands to find boundaries, stays bounded and matches the wait result', t => {
+  const f = sample(t);
+  const instance = store(f);
+  const backend = () => findSeat(instance.graph(), ids.backend);
+  const state = () => backend().status;
+  const call = { type: 'PLANNER_RESPONSE', tool_calls: [
+    { name: 'swarm_wait', id: 'wait' }, { name: 'unrelated', id: 'other' },
+  ] };
+  const unrelated = { type: 'GENERIC', tool_call_id: 'other', status: 'DONE' };
+  const result = { type: 'GENERIC', tool_call_id: 'wait', status: 'DONE',
+    updated_at: iso(now - 1000), created_at: iso(now - 2000) };
+  const system = { type: 'SYSTEM_MESSAGE', content: 'x'.repeat(700) };
+  const padding = n => Array.from({ length: n }, () => system);
+  f.writeTranscript('backend-main', [call, unrelated, ...padding(110)], now);
+  assert.equal(state(), 'working');
+  f.writeTranscript('backend-main', [call, unrelated, ...padding(110), result], now + 1);
+  assert.equal(state(), 'waiting');
+  assert.equal(backend().primarySession.lastReplyAt, result.updated_at);
+  assert.equal(backend().lastReplyAt, result.updated_at);
+  f.writeTranscript('backend-main', [call, ...padding(400), result], now + 2);
+  assert.equal(state(), 'working');
+  f.writeTranscript('backend-main', [call, result, { type: 'USER_INPUT' }], now + 3);
+  assert.equal(state(), 'working');
+  f.writeTranscript('backend-main', [call, result, { type: 'PLANNER_RESPONSE', tool_calls: '[]' }], now + 4);
+  assert.equal(state(), 'waiting');
+  f.writeTranscript('backend-main', [
+    { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'mcp__swarm__swarm_wait' }] },
+    { type: 'GENERIC', status: 'DONE' },
+  ], now + 5);
+  assert.equal(state(), 'waiting');
+  assert.equal(backend().primarySession.turnEnded, true);
+  assert.equal(backend().lastReplyAt, iso(now + 5));
+});
+
+test('graph and seat API expose reply completion and keep its timestamp during the next turn', async t => {
+  const f = sample(t);
+  const url = await serve(t, { standalone: true, requireToken: false, store: store(f) });
+  const reply = { type: 'PLANNER_RESPONSE', completed_at: iso(now - 1000),
+    updated_at: iso(now - 500), created_at: iso(now - 2000), timestamp: now };
+  const steps = [{ type: 'USER_INPUT' }, reply];
+  const assertReplyState = async (status, turnEnded) => {
+    const graphResponse = await fetch(url + '/api/graph');
+    assert.equal(graphResponse.status, 200);
+    const detailResponse = await fetch(url + '/api/seat?id=' + encodeURIComponent(ids.backend));
+    assert.equal(detailResponse.status, 200);
+    const graphSeat = findSeat(await graphResponse.json(), ids.backend);
+    const { seat: detailSeat } = await detailResponse.json();
+    for (const seat of [graphSeat, detailSeat]) {
+      const session = seat.sessions.find(item => item.sid === 'backend-main');
+      for (const view of [seat, session]) {
+        assert.equal(view.status, status);
+        assert.equal(view.turnEnded, turnEnded);
+        assert.equal(view.lastReplyAt, reply.completed_at);
+      }
+    }
+  };
+
+  f.writeTranscript('backend-main', steps, now - 500);
+  await assertReplyState('waiting', true);
+
+  const system = { type: 'SYSTEM_MESSAGE', content: 'x'.repeat(70 * 1024) };
+  f.writeTranscript('backend-main', [...steps, system, { type: 'USER_INPUT' }], now);
+  await assertReplyState('working', false);
+});
+
+test('seat uses the latest reply across sessions and checks the most recently active session', t => {
+  const f = sample(t);
+  const instance = store(f);
+  const latestReplyAt = iso(now - 2000);
+  f.writeSession('backend-extra', ids.backend);
+  f.writeTranscript('backend-extra', [{ type: 'PLANNER_RESPONSE', timestamp: latestReplyAt }], now);
+  f.writeTranscript('backend-main', [{ type: 'PLANNER_RESPONSE', created_at: iso(now - 3000) }], now - 1000);
+
+  let seat = findSeat(instance.graph(), ids.backend);
+  assert.equal(seat.primarySession.sid, 'backend-main');
+  assert.equal(seat.primarySession.lastReplyAt, iso(now - 3000));
+  assert.equal(seat.lastReplyAt, latestReplyAt);
+
+  f.writeTranscript('backend-main', [{ type: 'USER_INPUT' }], now - 5 * MINUTE);
+  seat = findSeat(instance.graph(), ids.backend);
+  assert.equal(seat.primarySession.turnEnded, false);
+  assert.equal(seat.primarySession.lastReplyAt, null);
+  assert.equal(seat.status, 'waiting');
+  assert.equal(seat.turnEnded, true);
+  assert.equal(seat.lastReplyAt, latestReplyAt);
+});
+
+test('third-party and native freshness expire at five minutes, tool error after 30 seconds', t => {
+  const f = sample(t);
+  let clock = now;
+  const instance = store(f, () => clock);
+  f.writeTranscript('backend-main', [{ type: 'GENERIC', status: 'ERROR', created_at: iso(now - 29_999) }], now);
+  const before = instance.graph();
+  assert.equal(findSeat(before, ids.backend).status, 'working');
+  assert.equal(before.etag, instance.graph().etag);
+  clock += 1;
+  const after = instance.graph();
+  assert.equal(findSeat(after, ids.backend).status, 'error');
+  assert.notEqual(after.etag, before.etag);
+  f.writeTranscript('backend-main', [{ type: 'USER_INPUT' }], now);
+  assert.equal(findSeat(instance.graph(), ids.backend).status, 'working');
+  clock = now + 4 * MINUTE;
+  assert.equal(findSeat(instance.graph(), ids.frontend).status, 'waiting');
+  assert.equal(findSeat(instance.graph(), ids.backend).status, 'working');
+  clock = now + 5 * MINUTE;
+  assert.equal(findSeat(instance.graph(), ids.backend).status, 'waiting');
+});
+
+test('fresh session touches do not revive a stale or invalid journal turn', t => {
+  const f = sample(t);
+  const touched = now - MINUTE;
+  const twoHours = 120 * MINUTE;
+  for (const [start, status] of [
+    [now - DAY, 'waiting'],
+    [now - twoHours - 1, 'waiting'],
+    [undefined, 'waiting'],
+    ['invalid timestamp', 'waiting'],
+    [now + MINUTE, 'waiting'],
+    [now - twoHours, 'working'],
+    [now - 2 * MINUTE, 'working'],
+  ]) {
+    f.writeSession('frontend-main', ids.frontend, {
+      harness: 'claude', touched: touched / 1000,
+      j: { start: typeof start === 'number' ? start / 1000 : start },
+    });
+    const seat = findSeat(store(f).graph(), ids.frontend);
+    assert.equal(seat.status, status, String(start));
+    assert.equal(seat.lastActiveAt, iso(touched));
+  }
+});
+
+test('only recorded collaboration is drawn, with matching escalation history and receipts', t => {
+  const f = sample(t);
+  const raw = persisted(f, 'governance/inbox.json');
+  raw.items[4].history.unshift({ handler: 'd-product', by: ids.product, at: iso(now - 2 * MINUTE) });
+  raw.items.push({ id: 'I-0010', kind: 'crossseat', status: 'open', seat: ids.direct,
+    handler: 'review', ref: 'name:未知', created: iso(now - MINUTE), text: '通知' });
+  raw.items.push({ id: 'I-0011', kind: 'proposal', status: 'open', seat: '../../secret', created: iso(now) });
+  f.writeHome('governance/inbox.json', raw);
+  const instance = store(f);
+  const graph = instance.graph();
+  const edge = (from, to, kind) => graph.collabEdges.find(e => e.from === from && e.to === to && e.kind === kind);
+  const proposal = edge(ids.backend, ids.engineering, 'propose');
+  assert.equal(proposal.totalCount, 2);
+  assert.equal(proposal.openCount, 2);
+  assert.equal(proposal.latestAt, iso(now - MINUTE));
+  assert.equal(edge(ids.frontend, ids.engineering, 'propose').blockingCount, 1);
+  assert.equal(edge(ids.backend, ids.frontend, 'crossseat').items[0].handlerSeatId, ids.engineering);
+  assert.equal(edge(ids.direct, ids.journal, 'propose').openCount, 1);
+  assert.equal(edge(ids.frontend, ids.product, 'error').items[0].errorStatus, 'open');
+  assert.equal(edge(ids.product, ids.engineering, 'escalate').items[0].hop, 1);
+  assert.equal(edge(ids.engineering, ids.governance, 'escalate').items[0].hop, 2);
+  assert.equal(edge('system:daily', ids.journal, 'daily-review').openCount, 1);
+  assert.deepEqual(graph.systemNodes, [{ id: 'system:daily', name: '定时巡检' }]);
+  assert.equal(edge(ids.engineering, ids.frontend, 'receipt').totalCount, 1);
+  assert.equal(graph.flows.filter(item => item.kind === 'receipt').length, 1);
+  assert.ok(!graph.flows.some(item => item.id === 'I-0011'));
+  assert.equal(graph.olderOpenCount, 1);
+  assert.equal(instance.graph({ window: '7d' }).flows.some(item => item.id === 'I-0009'), true);
+  const open = instance.graph({ window: 'open' });
+  assert.equal(open.olderOpenCount, 0);
+  assert.ok(open.flows.some(item => item.id === 'I-0006'));
+  assert.ok(open.flows.every(item => item.status === 'open'));
+});
+
+test('notices require current membership, and a closed ref does not prove a receipt for another seat', t => {
+  const f = sample(t);
+  const path = 'seats/legacy-backend-folder/inbox.json';
+  const inbox = persisted(f, path);
+  inbox.items.push({ id: 'N-0003', global_notice: true, delivered: true, text: 'delivered' });
+  inbox.items.push({ id: 'N-0004', global_notice: true, ref: 'I-0007', text: 'not the initiating seat' });
+  inbox.items.push({ id: 'N-0005', text: 'pre-hierarchy notice' });
+  f.writeHome(path, inbox);
+  const instance = store(f);
+  const detail = instance.seat(ids.backend);
+  assert.equal(detail.seat.counts.pendingNotices, 2);
+  assert.equal(detail.seat.counts.inboxInitiated, 4);
+  assert.deepEqual(detail.pendingNotices.map(item => item.id), ['N-0001', 'N-0004']);
+  for (const item of detail.pendingNotices) {
+    assert.equal(item.label, '待投递通知（发送方未记录）');
+    assert.equal(item.senderSeatId, null);
+  }
+  assert.ok(!instance.graph().flows.some(item => item.kind === 'receipt' && item.to === ids.backend));
+  assert.equal(instance.seat(ids.frontend).openErrors[0].id, 'E-0001');
+  assert.equal(instance.seat(ids.frontend).seat.counts.blockingInbox, 1);
+  assert.equal(instance.seat(ids.engineering).inboxHandling.find(item => item.id === 'I-0003').blocking, true);
+});
+
+test('seat details retain the ten latest turns from seven local dates and redact content', t => {
+  const f = sample(t);
+  const token = 'this-is-a-private-secret';
+  const makeLines = (time, items) => items.map(i => JSON.stringify({
+    id: 'turn-' + i, seat: i === 99 ? ids.frontend : 'name:旧后端', w: time / 1000 + i,
+    start: iso(time), end: iso(time + 2000), status: 'done', prompt: 'token=' + token + ' ' + '汉'.repeat(300),
+    reply: '⛳️'.repeat(200), nwrites: 2, ncmds: 3, commits: 1, tests: { ok: 2 }, blocks: { verify: 1 },
+    transcript: '/private/full-transcript', writes: ['never returned'],
+  })).join('\n') + '\n';
+  function journalFile(time) {
+    const d = new Date(time);
+    return 'state/journal/' + [d.getFullYear(), d.getMonth() + 1, d.getDate()]
+      .map(n => String(n).padStart(2, '0')).join('-') + '.jsonl';
+  }
+  const time = now - 6 * DAY;
+  f.writeHome(journalFile(now), makeLines(now, [20, 99]) + '{truncated\n');
+  f.writeHome(journalFile(time), makeLines(time, [1, 3, 5, 2, 4, 6, 7, 8, 9, 10]));
+  f.writeHome(journalFile(now - 7 * DAY), makeLines(now, [30]));
+  const instance = store(f);
+  const detail = instance.seat(ids.backend);
+  assert.deepEqual(Object.keys(detail), ['seat', 'todos', 'pendingNotices', 'inboxHandling',
+    'inboxInitiated', 'openErrors', 'recentTurns']);
+  assert.deepEqual(detail.recentTurns.map(row => row.id), [20, 10, 9, 8, 7, 6, 5, 4, 3, 2].map(i => 'turn-' + i));
+  const turn = detail.recentTurns[0];
+  assert.deepEqual(turn.tests, { ok: 2 });
+  assert.deepEqual(turn.blocks, { verify: 1 });
+  assert.equal(turn.nwrites, 2);
+  assert.equal(turn.ncmds, 3);
+  assert.equal(turn.commits, 1);
+  assert.ok(Array.from(turn.prompt).length <= 240);
+  assert.ok(Array.from(turn.reply).length <= 240);
+  assert.ok(turn.prompt.includes('[redacted]'));
+  for (const hidden of [token, '/private/full-transcript', 'never returned']) {
+    assert.ok(!JSON.stringify(detail).includes(hidden));
+  }
+  assert.equal(instance.seat('name:unknown'), null);
+  assert.equal(instance.seat('name:旧后端'), null);
+});
+
+test('content changes and atomic replacements invalidate cache, time windows expire without a write', t => {
+  const f = sample(t);
+  let clock = now;
+  const instance = store(f, () => clock);
+  const raw = persisted(f, 'governance/inbox.json');
+  raw.items.push({ id: 'I-0010', kind: 'confirm', seat: ids.backend, handler: 'governance',
+    status: 'open', created_unix: (now - DAY + 2) / 1000, text: '甲'.repeat(210) });
+  f.writeHome('governance/inbox.json', raw);
+  const first = instance.graph();
+  assert.equal(first.flows.find(item => item.id === 'I-0010').text.length, 200);
+  const transcript = join('backend-main', '.system_generated', 'logs', 'transcript.jsonl');
+  const nativeCache = instance.brain.cache.get(transcript);
+  const inboxCache = instance.home.cache.get(join('governance', 'inbox.json'));
+  assert.equal(first.etag, instance.graph().etag);
+  assert.equal(instance.brain.cache.get(transcript), nativeCache);
+  assert.equal(instance.home.cache.get(join('governance', 'inbox.json')), inboxCache);
+  assert.notEqual(first.etag, instance.graph({ window: '7d' }).etag);
+  assert.notEqual(first.etag, instance.graph({ currentConversationId: 'backend-main' }).etag);
+  clock += 4;
+  const later = instance.graph();
+  assert.ok(!later.flows.some(item => item.id === 'I-0010'));
+  assert.equal(later.olderOpenCount, first.olderOpenCount + 1);
+  assert.notEqual(later.etag, first.etag);
+  const name = 'seats/legacy-backend-folder/todo.md';
+  const path = join(f.home, name);
+  const original = readFileSync(path, 'utf8');
+  const before = lstatSync(path);
+  writeFileSync(join(f.home, name + '.next'), original.replace('核对接口', '修改接口'));
+  utimesSync(join(f.home, name + '.next'), before.mtime, before.mtime);
+  renameSync(join(f.home, name + '.next'), path);
+  assert.equal(instance.seat(ids.backend).todos[0].title, '修改接口');
+});
+
+test('state transcript paths and symlinks cannot read outside either managed root', t => {
+  const f = sample(t);
+  const outside = join(f.root, 'outside');
+  mkdirSync(outside);
+  const secret = join(outside, 'payload');
+  writeFileSync(secret, JSON.stringify({ type: 'ERROR_MESSAGE', content: 'must remain private' }) + '\n');
+  const raw = persisted(f, 'seats.json');
+  raw.seats[ids.backend].sessions.push('escape-dir', 'escape-file', '../outside');
+  f.writeHome('seats.json', raw);
+  f.writeSession('backend-main', ids.backend, { transcript: secret });
+  symlinkSync(outside, join(f.brainDir, 'escape-dir'));
+  const logs = join(f.brainDir, 'escape-file', '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  symlinkSync(secret, join(logs, 'transcript.jsonl'));
+  const inbox = join(f.home, 'seats', seatKey(ids.direct));
+  mkdirSync(inbox);
+  symlinkSync(secret, join(inbox, 'todo.md'));
+  const instance = store(f);
+  const backend = instance.seat(ids.backend);
+  assert.equal(backend.seat.status, 'working');
+  for (const sid of ['escape-dir', 'escape-file']) {
+    assert.equal(backend.seat.sessions.find(item => item.sid === sid).canJump, false);
+  }
+  assert.ok(!backend.seat.sessions.some(item => item.sid === '../outside'));
+  assert.equal(instance.seat(ids.direct).todos.length, 0);
+  assert.ok(!JSON.stringify(backend).includes(secret));
+  const registryFile = join(f.home, 'seats.json');
+  renameSync(registryFile, join(outside, 'seats.json'));
+  symlinkSync(join(outside, 'seats.json'), registryFile);
+  assert.equal(instance.graph().seats.length, 0);
+});
+
+test('host authorization gates all business routes and permits both exact token sources', async t => {
+  const f = sample(t);
+  const token = 'case-sensitive-host-token';
+  const url = await serve(t, { store: store(f), env: { ANTIGRAVITY_SIDECAR_UI_TOKEN: token } });
+  const cases = [
+    ['/api/graph', 'GET'],
+    ['/api/seat?id=' + encodeURIComponent(ids.backend), 'GET'],
+    ['/_sidecar/get-conversation-metadata', 'POST'],
+  ];
+  for (const [path, method] of cases) {
+    for (const headers of [{}, { 'X-Sidecar-Token': token.toUpperCase() }]) {
+      const response = await fetch(url + path, { method, headers });
+      assert.equal(response.status, 401);
+      assert.deepEqual(await response.json(), { error: 'unauthorized' });
+    }
+    const header = await fetch(url + path, { method, headers: { 'X-Sidecar-Token': token } });
+    assert.equal(header.status, 200);
+    assert.ok(!(await header.text()).includes(token));
+    const separator = path.includes('?') ? '&' : '?';
+    const query = await fetch(url + path + separator + 'token=' + encodeURIComponent(token), { method });
+    assert.equal(query.status, 200);
+    await query.text();
+  }
+  const empty = await serve(t, { store: store(f), env: {} });
+  const response = await fetch(empty + '/api/graph?token=');
+  assert.equal(response.status, 401);
+  await response.text();
+});
+
+test('HTTP only exposes allowlisted method/path pairs and keeps real data untouched', async t => {
+  const f = sample(t);
+  const before = imageOfTree(f.root);
+  const url = await serve(t, { standalone: true, requireToken: false, store: store(f) });
+  for (const [path, method] of [
+    ['/_sidecar/send-message', 'POST'], ['/_sidecar/new-conversation', 'POST'],
+    ['/api/graph', 'POST'], ['/api/seat', 'PUT'], ['/', 'DELETE'], ['/styles.css', 'HEAD'],
+    ['/sidecar.json', 'GET'], ['/store.mjs', 'GET'], ['/test/org_pane.test.mjs', 'GET'],
+    ['/%2Fapi%2Fgraph', 'GET'], ['/_sidecar/get-conversation-metadata', 'GET'],
+    ['/api/seat?id=' + encodeURIComponent('../outside'), 'GET'],
+  ]) {
+    const response = await fetch(url + path, { method });
+    assert.equal(response.status, 404, method + ' ' + path);
+    await response.text();
+  }
+  for (const path of ['/', '/styles.css', '/app.js', '/preload.js', '/api/graph',
+    '/api/seat?id=' + encodeURIComponent(ids.frontend)]) {
+    const response = await fetch(url + path);
+    assert.equal(response.status, 200);
+    if (!path.startsWith('/api/')) {
+      assert.equal(response.headers.get('cache-control'), 'no-cache');
+      assert.equal(response.headers.get('content-security-policy'),
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors *");
+    }
+    await response.text();
+  }
+  assert.deepEqual(imageOfTree(f.root), before);
+});
+
+test('metadata supports exactly 16 KiB and rejects larger fixed-length or chunked bodies', async t => {
+  const f = sample(t);
+  const url = await serve(t, { store: store(f), env: {
+    ANTIGRAVITY_SIDECAR_UI_TOKEN: 'ui-token', ANTIGRAVITY_PROJECT_ID: 'project-id',
+  } });
+  const route = url + '/_sidecar/get-conversation-metadata';
+  const headers = { 'X-Sidecar-Token': 'ui-token' };
+  const exact = await fetch(route, { method: 'POST', headers, body: 'x'.repeat(16 * 1024) });
+  assert.equal(exact.status, 200);
+  assert.deepEqual(await exact.json(), { response: { conversationMetadata: { metadata: { projectId: 'project-id' } } } });
+  const excess = await fetch(route, { method: 'POST', headers, body: 'x'.repeat(16 * 1024 + 1) });
+  assert.equal(excess.status, 413);
+  assert.deepEqual(await excess.json(), { error: 'body_too_large' });
+  const chunked = await new Promise((resolve, reject) => {
+    const req = request(route, { method: 'POST', headers }, response => {
+      response.resume();
+      response.on('end', () => resolve(response.statusCode));
+    });
+    req.on('error', reject);
+    req.write(Buffer.alloc(16 * 1024));
+    req.end('x');
+  });
+  assert.equal(chunked, 413);
+});
+
+test('conditional graph supports 304 without body and query-based unchanged responses', async t => {
+  const f = sample(t);
+  const url = await serve(t, { standalone: true, requireToken: false, store: store(f) });
+  const path = url + '/api/graph?window=7d';
+  const response = await fetch(path);
+  const graph = await response.json();
+  const etag = response.headers.get('etag');
+  assert.equal(graph.etag, etag);
+  const hit = await fetch(path, { headers: { 'If-None-Match': '"other", W/' + etag } });
+  assert.equal(hit.status, 304);
+  assert.equal(await hit.text(), '');
+  const query = await fetch(path + '&etag=' + encodeURIComponent(etag));
+  assert.deepEqual(await query.json(), { unchanged: true, etag });
+  const miss = await fetch(path + '&conversationId=backend-main', { headers: { 'If-None-Match': etag } });
+  assert.equal(miss.status, 200);
+  assert.equal(findSeat(await miss.json(), ids.backend).isCurrent, true);
+  const invalid = await fetch(url + '/api/graph?window=today');
+  assert.equal(invalid.status, 400);
+  await invalid.text();
+});
+
+test('host CLI reports required environment and serves the SDK preload byte for byte', { timeout: 10_000 }, async t => {
+  const f = sample(t);
+  const invalid = spawnSync(process.execPath, [SIDE_CAR], { env: cleanEnv, encoding: 'utf8', timeout: 5000 });
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /ANTIGRAVITY_SIDECAR_WEB_PORT is required/);
+  const sdk = join(f.root, 'sdk');
+  mkdirSync(sdk);
+  const original = Buffer.from('/* Unmodified SDK preload */\nwindow.sidecar = Object.freeze({});\n');
+  writeFileSync(join(sdk, 'preload.js'), original);
+  const moduleUrl = pathToFileURL(join(sdk, 'index.mjs')).href;
+  const resolver = 'export function resolve(s, c, next) { return s === "sidecar_sdk" ? { url: ' +
+    JSON.stringify(moduleUrl) + ', shortCircuit: true } : next(s, c); }';
+  const loader = "import { register } from 'node:module'; register(" +
+    JSON.stringify('data:text/javascript,' + encodeURIComponent(resolver)) + ', import.meta.url);';
+  const { url } = await runCli(t, ['--import=data:text/javascript,' + encodeURIComponent(loader), SIDE_CAR], {
+    ...cleanEnv, AGENT_KIT_HOME: f.home, ANTIGRAVITY_SIDECAR_WEB_PORT: '0', ANTIGRAVITY_SIDECAR_UI_TOKEN: 'a-host-token',
+    ANTIGRAVITY_EXECUTABLE_DATA_DIR: join(f.root, 'sidecar_data', 'test-pane'),
+  });
+  const preload = await fetch(url + '/preload.js');
+  assert.equal(preload.status, 200);
+  assert.deepEqual(Buffer.from(await preload.arrayBuffer()), original);
+  assert.equal((await (await fetch(url + '/api/graph?token=a-host-token')).json()).seats.length, 9);
+});
+
+test('standalone CLI serves fixture and mock preload, then removes its temporary directory', { timeout: 10_000 }, async t => {
+  const prior = new Set(readdirSync('/tmp').filter(name => name.startsWith('org-pane-basic-')));
+  const { url, child, exited } = await runCli(t, [SIDE_CAR, '--standalone', '--fixture', 'basic', '--port', '0']);
+  const created = readdirSync('/tmp').filter(name => name.startsWith('org-pane-basic-') && !prior.has(name));
+  assert.ok(created.length > 0);
+  assert.match(await (await fetch(url + '/')).text(), /窗口协作图/);
+  const preload = await (await fetch(url + '/preload.js')).text();
+  const dispatched = [];
+  const calls = [];
+  const browser = {
+    location: { search: '?conversationId=backend-main' },
+    fetch: (...args) => calls.push(args),
+    dispatchEvent: event => dispatched.push([event.type, event.detail.conversationId]),
+  };
+  runInNewContext(preload, {
+    window: browser, URLSearchParams,
+    CustomEvent: class {
+      constructor(type, { detail }) { Object.assign(this, { type, detail }); }
+    },
+  });
+  assert.equal(browser.sidecar.conversationId, 'backend-main');
+  browser.sidecar.fetch('/api/graph');
+  browser.sidecar.ui.toggleConversation('test-conversation');
+  assert.deepEqual(calls, [['/api/graph']]);
+  assert.deepEqual(dispatched, [['org-pane:mock-jump', 'test-conversation']]);
+  assert.equal((await (await fetch(url + '/api/graph')).json()).seats.length, 9);
+  assert.equal((await (await fetch(url + '/api/seat?id=' + encodeURIComponent(ids.backend))).json()).seat.id, ids.backend);
+  child.kill('SIGTERM');
+  assert.deepEqual(await exited, [0, null]);
+  assert.ok(created.some(name => !existsSync(join('/tmp', name))));
+});
+
+test('standalone CLI defaults to synthetic data even when local roots are configured', { timeout: 10_000 }, async t => {
+  const f = sample(t);
+  const privateSeat = 'name:local-only-seat';
+  const registry = persisted(f, 'seats.json');
+  registry.seats[privateSeat] = { duty: 'local-only-duty' };
+  f.writeHome('seats.json', registry);
+  f.writeTranscript('backend-main', [{ type: 'ERROR_MESSAGE' }], Date.now());
+  const { url } = await runCli(t, [SIDE_CAR, '--standalone'], {
+    ...cleanEnv, AGENT_KIT_HOME: f.home,
+    ANTIGRAVITY_EXECUTABLE_DATA_DIR: join(f.root, 'sidecar_data', 'test-pane'),
+  });
+  const response = await fetch(url + '/api/graph');
+  assert.equal(response.status, 200);
+  const graph = await response.json();
+  assert.deepEqual(graph.seats.map(seat => seat.id).sort(), Object.values(ids).sort());
+  assert.equal(findSeat(graph, ids.backend).status, 'working');
+  const detail = await fetch(url + '/api/seat?id=' + encodeURIComponent(privateSeat));
+  assert.equal(detail.status, 404);
+  await detail.text();
+});
+
+test('standalone CLI requires a token for every option selecting local data', t => {
+  const f = sample(t);
+  for (const flags of [['--home', f.home], ['--brain', f.brainDir], ['--live'],
+    ['--fixture', 'basic', '--home', f.home]]) {
+    const launch = spawnSync(process.execPath, [SIDE_CAR, '--standalone', ...flags], {
+      env: {
+        ...cleanEnv, AGENT_KIT_HOME: f.home,
+        ANTIGRAVITY_EXECUTABLE_DATA_DIR: join(f.root, 'sidecar_data', 'test-pane'),
+      },
+      encoding: 'utf8', timeout: 5000,
+    });
+    assert.ifError(launch.error);
+    assert.equal(launch.status, 1, flags.join(' '));
+    assert.match(launch.stderr, /ANTIGRAVITY_SIDECAR_UI_TOKEN is required.*standalone/);
+    assert.doesNotMatch(launch.stdout, /listening/);
+  }
+});
+
+test('standalone CLI honors explicit roots and authenticates business routes through mock preload', { timeout: 10_000 }, async t => {
+  const f = sample(t);
+  const token = 'local-preview-token';
+  const { url } = await runCli(t, [SIDE_CAR, '--standalone', '--home', f.home, '--brain', f.brainDir], {
+    ...cleanEnv, AGENT_KIT_HOME: join(f.root, 'unused'), ANTIGRAVITY_SIDECAR_UI_TOKEN: token,
+  });
+  const preload = await fetch(url + '/preload.js');
+  assert.equal(preload.status, 200);
+  const script = await preload.text();
+  assert.ok(!script.includes(token));
+  const location = new URL('/?conversationId=backend-main&token=' + encodeURIComponent(token), url);
+  const browser = {
+    location,
+    fetch: (input, init) => fetch(input instanceof Request ? input : new URL(input, location), init),
+  };
+  runInNewContext(script, { window: browser, URL, URLSearchParams, Headers, Request });
+  assert.equal(browser.sidecar.conversationId, 'backend-main');
+  for (const [path, method] of [
+    ['/api/graph', 'GET'],
+    ['/api/seat?id=' + encodeURIComponent(ids.research), 'GET'],
+    ['/_sidecar/get-conversation-metadata', 'POST'],
+  ]) {
+    const missing = await fetch(url + path, { method });
+    assert.equal(missing.status, 401);
+    assert.deepEqual(await missing.json(), { error: 'unauthorized' });
+    const wrong = await fetch(url + path, { method, headers: { 'X-Sidecar-Token': 'wrong-token' } });
+    assert.equal(wrong.status, 401);
+    await wrong.text();
+    const response = await browser.sidecar.fetch(path, { method, headers: { Accept: 'application/json' } });
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    if (path === '/api/graph') assert.equal(findSeat(data, ids.research).primarySession.canJump, true);
+    if (path.startsWith('/api/seat')) assert.equal(data.seat.id, ids.research);
+  }
+  assert.equal(existsSync(join(f.root, 'unused')), false);
+});
+
+test('standalone --live reads configured local roots with token protection', { timeout: 10_000 }, async t => {
+  const f = sample(t);
+  const registry = persisted(f, 'seats.json');
+  registry.seats['name:live-only-seat'] = { duty: 'live-only-duty' };
+  f.writeHome('seats.json', registry);
+  const { url } = await runCli(t, [SIDE_CAR, '--standalone', '--live'], {
+    ...cleanEnv, AGENT_KIT_HOME: f.home, ANTIGRAVITY_SIDECAR_UI_TOKEN: 'live-token',
+    ANTIGRAVITY_EXECUTABLE_DATA_DIR: join(f.root, 'sidecar_data', 'test-pane'),
+  });
+  const missing = await fetch(url + '/api/graph');
+  assert.equal(missing.status, 401);
+  await missing.text();
+  const response = await fetch(url + '/api/graph?token=live-token');
+  assert.equal(response.status, 200);
+  assert.equal(findSeat(await response.json(), 'name:live-only-seat').duty, 'live-only-duty');
+});
+
+test('standalone server factory allows a test store to opt out of token protection explicitly', async t => {
+  const f = sample(t);
+  const options = {
+    standalone: true, store: store(f), env: { ANTIGRAVITY_SIDECAR_UI_TOKEN: 'factory-token' },
+  };
+  const protectedUrl = await serve(t, options);
+  const missing = await fetch(protectedUrl + '/api/graph');
+  assert.equal(missing.status, 401);
+  await missing.text();
+  const authorized = await fetch(protectedUrl + '/api/graph?token=factory-token');
+  assert.equal(authorized.status, 200);
+  await authorized.text();
+  const unprotectedUrl = await serve(t, { ...options, requireToken: false });
+  const unprotected = await fetch(unprotectedUrl + '/api/graph');
+  assert.equal(unprotected.status, 200);
+  await unprotected.text();
+});

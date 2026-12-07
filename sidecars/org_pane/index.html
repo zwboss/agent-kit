@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>窗口协作图</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app" data-testid="org-pane">
+    <header class="topbar">
+      <div class="topbar-row">
+        <div class="brand">
+          <h1 class="brand-title">窗口协作图</h1>
+          <span id="live-pill" class="live-pill" role="status" title="自动刷新">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="live-label">实时</span>
+          </span>
+        </div>
+        <div class="window-seg" role="group" aria-label="协作时间范围" data-testid="window-picker">
+          <button type="button" class="seg-btn active" data-window="24h" aria-pressed="true">24h</button>
+          <button type="button" class="seg-btn" data-window="7d" aria-pressed="false">7天</button>
+          <button type="button" class="seg-btn" data-window="open" aria-pressed="false">未闭环</button>
+        </div>
+      </div>
+
+      <div id="summary-line" class="summary-line" data-testid="summary-line">正在加载席位状态…</div>
+      <div id="warning-bar" class="warning-bar hidden" role="alert" data-testid="warning-bar"></div>
+
+      <nav class="tabs" role="tablist" aria-label="视图切换">
+        <button type="button" role="tab" id="tab-btn-map" class="tab active" data-tab="map" aria-selected="true" aria-controls="panel-map">
+          架构图 <span id="tab-count-map" class="tab-count"></span>
+        </button>
+        <button type="button" role="tab" id="tab-btn-flows" class="tab" data-tab="flows" aria-selected="false" aria-controls="panel-flows">
+          协作流 <span id="tab-count-flows" class="tab-count"></span>
+        </button>
+        <span class="spacer"></span>
+        <button type="button" id="reset-layout-btn" class="text-btn hidden" title="恢复自动排列布局">重置布局</button>
+        <button type="button" id="refresh-btn" class="icon-btn" title="立即刷新" aria-label="立即刷新">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.62"/><path d="M13.5 2.5v2.75h-2.75"/>
+          </svg>
+        </button>
+      </nav>
+    </header>
+
+    <div id="workspace" class="workspace">
+      <main class="main" id="main-scroll">
+        <!-- Skeleton -->
+        <div id="skeleton" class="skeleton" aria-busy="true">
+          <div class="skel-card skel-top"></div>
+          <div class="skel-grid">
+            <div class="skel-card"></div>
+            <div class="skel-card"></div>
+            <div class="skel-card"></div>
+          </div>
+        </div>
+
+        <!-- Auth / Error State -->
+        <section id="error-state" class="state-box hidden" role="alert" data-testid="error-state">
+          <p id="error-title" class="state-title">暂时无法加载数据</p>
+          <p id="error-body" class="state-body"></p>
+          <button type="button" id="retry-btn" class="btn-secondary">重试</button>
+        </section>
+
+        <!-- Empty State -->
+        <section id="empty-state" class="state-box hidden" data-testid="empty-state">
+          <p class="state-title">尚未登记任何席位</p>
+          <p class="state-body">在总控窗口运行 <code>agent-kit seat new</code> 或 <code>agent-kit setup</code> 后，这里会自动呈现组织架构与协作关系。</p>
+        </section>
+
+        <!-- Tab 1: Architecture Map -->
+        <section id="panel-map" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-map" data-testid="panel-map">
+          <div id="org-canvas" class="org-canvas">
+            <svg id="org-svg" class="org-svg" aria-hidden="true"></svg>
+            <div id="org-layers" class="org-layers"></div>
+          </div>
+          <div id="map-collab-strip" class="collab-strip hidden" data-testid="map-collab-strip"></div>
+        </section>
+
+        <!-- Tab 2: Collaboration Flows -->
+        <section id="panel-flows" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-flows" data-testid="panel-flows">
+          <div class="flow-filters" id="flow-filters" role="group" aria-label="筛选协作类型">
+            <button type="button" class="chip active" data-kind="all">全部</button>
+            <button type="button" class="chip" data-kind="open">未闭环</button>
+            <button type="button" class="chip" data-kind="crossseat">跨窗协作</button>
+            <button type="button" class="chip" data-kind="propose">提议送审</button>
+            <button type="button" class="chip" data-kind="alert">升级/报错</button>
+            <button type="button" class="chip" data-kind="other">巡检/回执</button>
+          </div>
+          <div id="flows-list" class="flows-list" data-testid="flows-list"></div>
+        </section>
+      </main>
+
+      <!-- Detail Drawer (bottom sheet on narrow, right pane on >=760px) -->
+      <aside id="detail-drawer" class="drawer hidden" aria-label="席位详情" data-testid="detail-drawer">
+        <div class="drawer-header">
+          <div class="drawer-title-wrap">
+            <span id="drawer-status-dot" class="status-dot" aria-hidden="true"></span>
+            <h2 id="drawer-title" class="drawer-title"></h2>
+            <span id="drawer-role" class="role-badge"></span>
+          </div>
+          <div class="drawer-actions">
+            <button type="button" id="drawer-jump-btn" class="btn-primary hidden">打开窗口</button>
+            <button type="button" id="drawer-close-btn" class="icon-btn" title="关闭详情 (Esc)" aria-label="关闭详情">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div id="drawer-body" class="drawer-body"></div>
+      </aside>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite" data-testid="toast"></div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

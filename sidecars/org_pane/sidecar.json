@@ -1,0 +1,13 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "窗口协作图",
+  "description": "查看 agent-kit 席位架构、协作关系并一键跳转 Antigravity 对话窗口",
+  "has_web_ui": true,
+  "agent_permissions": { "allows_user_interactions": false },
+  "ui_config": {
+    "display_name": "窗口协作图",
+    "views": [{ "path": "/", "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE", "title": "窗口协作图" }]
+  }
+}
