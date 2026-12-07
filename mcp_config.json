@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "org_pane": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/sidecars/org_pane/mcp_server.mjs", "--data_dir=${PLUGIN_DATA}"]
+    }
+  }
+}

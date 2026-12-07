@@ -1,4 +1,4 @@
-(() => {
+(async () => {
   const ACTIVE_POLL_MS = 2500;
   const IDLE_POLL_MS = 4000;
   const MAX_BACKOFF_MS = 30000;
@@ -45,7 +45,7 @@
 
   function loadPrefs() {
     try {
-      const raw = JSON.parse(localStorage.getItem(PREF_KEY) || '{}');
+      const raw = window.sidecar?.loadPrefs?.() ?? JSON.parse(localStorage.getItem(PREF_KEY) || '{}');
       return {
         window: ['24h', '7d', 'open'].includes(raw.window) ? raw.window : '24h',
         tab: ['map', 'flows'].includes(raw.tab) ? raw.tab : 'map',
@@ -60,19 +60,22 @@
   }
   function savePrefs() {
     try {
-      localStorage.setItem(PREF_KEY, JSON.stringify({
+      const prefs = {
         window: state.window,
         tab: state.tab,
         collapsedDomains: [...state.collapsedDomains],
         preferredSessions: state.preferredSessions,
         customLayout: state.customLayout,
         seenReplyAt: state.seenReplyAt,
-      }));
+      };
+      if (window.sidecar?.savePrefs) window.sidecar.savePrefs(prefs);
+      else localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
     } catch {
       // Ignore storage failures in restricted webviews.
     }
   }
 
+  if (window.sidecar?.prefsReady) await window.sidecar.prefsReady;
   const saved = loadPrefs();
   const state = {
     window: saved.window,
@@ -122,14 +125,17 @@
       document.documentElement.dataset.theme = next;
     }
   }
-  syncTheme();
-  new MutationObserver(syncTheme).observe(document.documentElement, {
-    attributes: true, attributeFilter: ['style'],
-  });
+  if (!window.sidecar?.isGlobalView) {
+    syncTheme();
+    new MutationObserver(syncTheme).observe(document.documentElement, {
+      attributes: true, attributeFilter: ['style'],
+    });
+  }
 
   // ---------- Helpers ----------
   const params = new URLSearchParams(location.search);
   const currentConv = () => window.sidecar?.conversationId || params.get('conversationId') || '';
+  const globalDetailOnly = () => window.sidecar?.isGlobalView && !window.sidecar?.ui?.toggleConversation;
   const isHidden = () => document.hidden || window.innerWidth === 0 || window.innerHeight === 0;
 
   function showToast(text) {
@@ -218,6 +224,11 @@
     if (!seat) return;
     state.lastTriggerEl = triggerEl;
     if (markSeatSeen(seat)) renderMap();
+    if (globalDetailOnly()) {
+      openDetail(seatId);
+      showToast('全局总览页暂不支持一键切窗，已在详情展示会话 ID');
+      return;
+    }
     if (seat.isCurrent) {
       openDetail(seatId);
       showToast('已在当前窗口');
@@ -518,9 +529,10 @@
     const timeText = relTime(seat.lastActiveAt) || STATUS_LABELS[seat.status] || '';
     const collapsed = laneToggleDomain && state.collapsedDomains.has(laneToggleDomain);
     const replyAt = replyStamp(seat);
+    const seatAction = globalDetailOnly() ? '查看详情' : '点击进入窗口';
     const jumpTip = unread
-      ? `${seat.name} · 已回复 (${relTime(replyAt) || '刚刚'})，点击进入窗口`
-      : `${seat.name} · 点击进入窗口`;
+      ? `${seat.name} · 已回复 (${relTime(replyAt) || '刚刚'})，${seatAction}`
+      : `${seat.name} · ${seatAction}`;
 
     return `
       <div class="${classes.join(' ')}" data-seat-id="${esc(seat.id)}" data-testid="seat-card">
@@ -977,7 +989,7 @@
 
     const jumpBtn = $('drawer-jump-btn');
     const target = pickTargetSession(seat);
-    if (seat.isCurrent) {
+    if (seat.isCurrent || globalDetailOnly()) {
       jumpBtn.classList.add('hidden');
     } else if (target.mode === 'direct') {
       jumpBtn.textContent = '打开窗口';
@@ -1036,7 +1048,7 @@
                       ${s.lastActiveAt ? ' · ' + esc(relTime(s.lastActiveAt)) : ''}
                     </span>
                   </div>
-                  ${s.canJump && !s.isCurrent
+                  ${s.canJump && !s.isCurrent && !globalDetailOnly()
                     ? `<button type="button" class="btn-secondary" data-action="pick-session" data-seat-id="${esc(seat.id)}" data-sid="${esc(s.sid)}">打开</button>`
                     : `<button type="button" class="btn-secondary" data-action="copy-sid" data-sid="${esc(s.sid)}">复制ID</button>`}
                 </div>
@@ -1395,7 +1407,7 @@
   function refreshIfVisible() {
     if (isHidden()) return;
     state.wasHidden = false;
-    syncPrefsFromStorage();
+    if (!window.sidecar?.isGlobalView) syncPrefsFromStorage();
     fetchGraph();
   }
 
