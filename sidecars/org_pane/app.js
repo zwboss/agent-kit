@@ -1,6 +1,6 @@
 (() => {
-  const ACTIVE_POLL_MS = 3000;
-  const IDLE_POLL_MS = 8000;
+  const ACTIVE_POLL_MS = 2500;
+  const IDLE_POLL_MS = 4000;
   const MAX_BACKOFF_MS = 30000;
   const UNREAD_FRESH_MS = 60 * 60 * 1000;
   const PREF_KEY = 'agent-kit-org-pane:prefs:v1';
@@ -321,6 +321,8 @@
         showError('连接面板后端失败', err.message || '请确认 Sidecar 进程正在运行。');
       }
       schedulePoll();
+    } finally {
+      if (state.abortCtrl === ctrl) state.abortCtrl = null;
     }
   }
 
@@ -330,8 +332,12 @@
 
   function schedulePoll() {
     clearTimeout(state.pollTimer);
+    state.pollTimer = 0;
     if (isHidden()) return;
-    state.pollTimer = setTimeout(() => fetchGraph(), state.backoffMs);
+    state.pollTimer = setTimeout(() => {
+      state.pollTimer = 0;
+      fetchGraph();
+    }, state.backoffMs);
   }
 
   async function fetchSeatDetail(seatId, { silent = false } = {}) {
@@ -1376,30 +1382,58 @@
     showToast(`预览模式：已模拟切换至 ${String(e.detail?.conversationId || '').slice(0, 8)}…`);
   });
 
-  // ---------- Visibility & Resize Throttling ----------
+  // ---------- Visibility, Focus & Cross-Tab Sync ----------
+  function syncPrefsFromStorage() {
+    const fresh = loadPrefs();
+    state.collapsedDomains = new Set(fresh.collapsedDomains);
+    state.preferredSessions = fresh.preferredSessions;
+    state.customLayout = fresh.customLayout;
+    state.seenReplyAt = fresh.seenReplyAt;
+    if (state.graph) renderAll();
+  }
+
+  function refreshIfVisible() {
+    if (isHidden()) return;
+    state.wasHidden = false;
+    syncPrefsFromStorage();
+    fetchGraph();
+  }
+
   function handleVisibility() {
     const hidden = isHidden();
     if (hidden && !state.wasHidden) {
       state.wasHidden = true;
       clearTimeout(state.pollTimer);
+      state.pollTimer = 0;
       if (state.abortCtrl) state.abortCtrl.abort();
       setLiveState('paused', '已挂起');
     } else if (!hidden && state.wasHidden) {
-      state.wasHidden = false;
-      fetchGraph();
+      refreshIfVisible();
     }
     if (!hidden && state.tab === 'map') scheduleEdgeDraw();
   }
 
+  window.addEventListener('storage', e => {
+    if (e.key === PREF_KEY) syncPrefsFromStorage();
+  });
+  window.addEventListener('focus', refreshIfVisible);
+  window.addEventListener('pageshow', refreshIfVisible);
   document.addEventListener('visibilitychange', handleVisibility);
   window.addEventListener('pagehide', () => {
     clearTimeout(state.pollTimer);
+    state.pollTimer = 0;
     if (state.abortCtrl) state.abortCtrl.abort();
   });
   new ResizeObserver(handleVisibility).observe(document.documentElement);
   new ResizeObserver(() => {
     if (state.tab === 'map') scheduleEdgeDraw();
   }).observe($('org-canvas'));
+  // Watchdog: recover polling if a hidden tab became visible without firing visibilitychange/resize.
+  setInterval(() => {
+    if (!isHidden() && !state.pollTimer && !state.abortCtrl) {
+      refreshIfVisible();
+    }
+  }, 5000);
 
   // Boot
   syncTabs();
