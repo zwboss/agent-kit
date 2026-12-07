@@ -13,6 +13,7 @@ const MAX_JOURNAL_TURN_AGE = 2 * 60 * MINUTE;
 const TOOL_ERROR_GRACE = 30_000;
 const WINDOWS = new Map([['24h', DAY], ['7d', 7 * DAY], ['open', Infinity]]);
 const SAFE_SID = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+export const UUID_SID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DOMAIN_ID = /^d-[a-z0-9][a-z0-9-]*$/;
 const SWARM_WAIT = /(?:^|[_:./-])swarm_wait$/;
 const PROPOSALS = new Set(['proposal', 'admit', 'admit-review', 'confirm', 'selfcheck']);
@@ -23,7 +24,7 @@ const EMPTY = Object.freeze({});
 
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const record = value => object(value) ? value : EMPTY;
-const string = value => typeof value === 'string' ? value : '';
+export const string = value => typeof value === 'string' ? value : '';
 const array = value => Array.isArray(value) ? value : [];
 const rows = value => array(record(value).items).filter(object);
 const validSid = value => typeof value === 'string' && SAFE_SID.test(value);
@@ -36,7 +37,7 @@ function validSeat(id) {
     id.startsWith('dir:') && isAbsolute(id.slice(4)));
 }
 
-function timestamp(value) {
+export function timestamp(value) {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     const ms = value < 1e11 ? value * 1000 : value;
     return ms <= 8.64e15 ? ms : 0;
@@ -59,7 +60,7 @@ const credentialName = String.raw`[\w-]*(?:api[_-]?key|token|secret|passw(?:or)?
 const assignments = new RegExp('\\b(' + credentialName + String.raw`["']?\s*[:=]\s*["']?)(?!\[redacted)[^\s"'&,;]{4,}`, 'gi');
 const flags = new RegExp('(--?' + credentialName + String.raw`\s+)(?!-|\[redacted)\S{4,}`, 'gi');
 
-function clean(value, limit = Infinity) {
+export function clean(value, limit = Infinity) {
   let text = string(value)
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[redacted]@')
     .replace(assignments, '$1[redacted]')
@@ -437,6 +438,23 @@ function loadSessions(home) {
   return { sessions, ephemeral };
 }
 
+function* boundSessions(org) {
+  if (org.governance && org.governance === org.stored) {
+    for (const sid of array(org.data.governance_sessions)) yield [org.governance, sid];
+  }
+  for (const id of org.ids) {
+    const entry = org.entries.get(id);
+    if (roleAndDomain(org, id, entry)[0] === 'lead') {
+      for (const sid of array(entry.lead_sessions)) yield [id, sid];
+    }
+  }
+  for (const id of org.ids) {
+    if (id.startsWith('name:')) {
+      for (const sid of array(org.entries.get(id).bound_sessions)) yield [id, sid];
+    }
+  }
+}
+
 function assignSessions(org, { sessions, ephemeral }) {
   const candidates = new Map(org.ids.map(id => [id, new Map()]));
   const owners = new Map();
@@ -446,21 +464,7 @@ function assignSessions(org, { sessions, ephemeral }) {
     const seat = candidates.get(id);
     if (!seat.has(sid)) seat.set(sid, bound);
   };
-  if (org.governance && org.governance === org.stored) {
-    for (const sid of array(org.data.governance_sessions)) add(org.governance, sid, true);
-  }
-  for (const id of org.ids) {
-    const entry = org.entries.get(id);
-    if (roleAndDomain(org, id, entry)[0] === 'lead') {
-      for (const sid of array(entry.lead_sessions)) add(id, sid, true);
-    }
-  }
-  for (const id of org.ids) {
-    const entry = org.entries.get(id);
-    if (id.startsWith('name:')) {
-      for (const sid of array(entry.bound_sessions)) add(id, sid, true);
-    }
-  }
+  for (const [id, sid] of boundSessions(org)) add(id, sid, true);
   for (const id of org.ids) {
     for (const sid of array(org.entries.get(id).sessions)) add(id, sid, false);
   }
@@ -477,26 +481,31 @@ function pauseScope(paused, sid, project) {
   return array(paused.sessions).includes(sid) ? 'session' : null;
 }
 
-function sessionView(brain, sid, bound, state, id, paused, current, now) {
+function sessionView(brain, sid, bound, state, id, paused, current, now, liveConv) {
   const logs = join(sid, '.system_generated', 'logs');
   const reported = string(state?.harness).toLowerCase();
-  const transcript = !state || reported === 'antigravity' ?
+  const transcript = !reported || reported === 'antigravity' ?
     brain.read(join(logs, 'transcript.jsonl'), readTranscript) : undefined;
-  const harness = reported || (!state && transcript ? 'antigravity' : 'unknown');
+  const nativeEvidence = liveConv || transcript ||
+    ((!reported || reported === 'antigravity') && brain.directory(logs));
+  const harness = reported || (nativeEvidence || (bound && UUID_SID.test(sid)) ? 'antigravity' : 'unknown');
   const touched = timestamp(state?.touched);
-  const at = Math.max(touched, transcript?.mtime ?? 0);
+  const updateTime = liveConv?.updateTime;
+  const liveAt = typeof updateTime === 'number' ? new Date(updateTime).getTime() || 0 : timestamp(updateTime);
+  const at = Math.max(touched, transcript?.mtime ?? 0, liveAt);
   const replyAt = transcript ? (transcript.lastReplyAt || (transcript.turnEnded ? transcript.mtime : 0)) : 0;
   const scope = pauseScope(paused, sid, string(state?.project) || (id.startsWith('dir:') ? id.slice(4) : ''));
   const journalStart = object(state?.j) ? timestamp(state.j.start) : 0;
-  const active = transcript ?
+  const active = liveConv?.runState === 'RUN_STATE_RUNNING' || (transcript ?
     transcript.hasStep && !transcript.turnEnded && now - transcript.mtime < ACTIVE :
     touched && now - touched < ACTIVE &&
-      journalStart > 0 && journalStart <= now && now - journalStart <= MAX_JOURNAL_TURN_AGE;
+      journalStart > 0 && journalStart <= now && now - journalStart <= MAX_JOURNAL_TURN_AGE);
   const error = transcript && (transcript.modelError ||
     transcript.toolError && now - (transcript.errorAt || transcript.mtime) >= TOOL_ERROR_GRACE);
   const status = scope ? 'paused' : error ? 'error' : active ? 'working' : 'waiting';
   return {
-    sid, harness, bound, canJump: harness === 'antigravity' && Boolean(bound || transcript || brain.directory(logs)),
+    sid, harness, bound, canJump: harness === 'antigravity' && Boolean(bound || nativeEvidence),
+    conversationTitle: liveConv?.title || '',
     isCurrent: sid === current,
     status, pausedScope: scope, lastActiveAt: iso(at),
     turnEnded: Boolean(transcript?.turnEnded), lastReplyAt: iso(replyAt),
@@ -726,7 +735,12 @@ export class OrgPaneStore {
     this.now = options.now ?? Date.now;
   }
 
-  snapshot(current, now) {
+  boundConversationIds() {
+    return [...boundSessions(registry(this.home))]
+      .map(([, sid]) => sid).filter(sid => typeof sid === 'string' && UUID_SID.test(sid));
+  }
+
+  snapshot(current, now, liveConversations = new Map()) {
     const org = registry(this.home);
     const sessions = loadSessions(this.home);
     const candidates = assignSessions(org, sessions);
@@ -774,8 +788,15 @@ export class OrgPaneStore {
       const initiated = (inboxInitiated.get(id) ?? []).sort(byLatest);
       const problems = (openErrors.get(id) ?? []).sort(byLatest);
       const list = [...candidates.get(id)].map(([sid, bound]) =>
-        sessionView(this.brain, sid, bound, sessions.sessions.get(sid), id, paused, current, now));
-      Object.assign(seat, sessionInfo(list), {
+        sessionView(this.brain, sid, bound, sessions.sessions.get(sid), id, paused, current, now,
+          liveConversations.get(sid)));
+      const info = sessionInfo(list);
+      const jumpable = list.filter(session => session.canJump);
+      const registryName = seat.name;
+      const conversationTitle = info.primarySession?.conversationTitle || '';
+      Object.assign(seat, info, {
+        registryName, conversationTitle,
+        name: jumpable.length === 1 && conversationTitle ? conversationTitle : registryName,
         parentDomain: clean(entry.parent_domain),
         leadsDomain: clean(entry.leads_domain),
         counts: {
@@ -790,10 +811,10 @@ export class OrgPaneStore {
     return { org, seats, flows, details };
   }
 
-  graph({ window = '24h', currentConversationId = '' } = {}) {
+  graph({ window = '24h', currentConversationId = '', liveConversations } = {}) {
     if (!WINDOWS.has(window)) return null;
     const now = this.now();
-    const { org, seats, flows } = this.snapshot(currentConversationId, now);
+    const { org, seats, flows } = this.snapshot(currentConversationId, now, liveConversations);
     const filtered = aggregateFlows(flows, window, now);
     const graph = {
       window, seats, pendingSeats: [...org.pending].sort(([a], [b]) => compare(a, b))
@@ -808,10 +829,10 @@ export class OrgPaneStore {
     return { ...graph, etag: '"' + version + '"' };
   }
 
-  seat(id, { currentConversationId = '' } = {}) {
+  seat(id, { currentConversationId = '', liveConversations } = {}) {
     if (!validSeat(id)) return null;
     const now = this.now();
-    const { org, details } = this.snapshot(currentConversationId, now);
+    const { org, details } = this.snapshot(currentConversationId, now, liveConversations);
     const detail = details.get(id);
     return org.registered.has(id) ? { ...detail, recentTurns: recentTurns(this.home, org, id, now) } : null;
   }

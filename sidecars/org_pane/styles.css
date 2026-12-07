@@ -1047,6 +1047,14 @@ code {
   flex-direction: column;
   gap: 2px;
 }
+.session-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .session-sid {
   font-family: var(--font-mono);
   font-size: 11px;

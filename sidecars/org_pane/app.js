@@ -1000,6 +1000,7 @@
         <p class="detail-text">${esc(seat.duty || '未设职责')}</p>
         <div class="flow-meta">
           <span>状态：${esc(STATUS_LABELS[seat.status] || seat.status)}</span>
+          ${seat.registryName && seat.registryName !== seat.name ? `<span>席位名：${esc(seat.registryName)}</span>` : ''}
           ${seat.lastActiveAt ? `<span>最近活跃：${esc(relTime(seat.lastActiveAt))}</span>` : ''}
           <code>${esc(seat.id)}</code>
         </div>
@@ -1019,6 +1020,7 @@
               return `
                 <div class="session-row">
                   <div class="session-info">
+                    ${s.conversationTitle ? `<span class="session-title">${esc(s.conversationTitle)}</span>` : ''}
                     <span class="session-sid">${esc(s.sid)}</span>
                     <span class="session-meta">
                       ${esc(s.harness)} · ${esc(STATUS_LABELS[s.status] || s.status)}

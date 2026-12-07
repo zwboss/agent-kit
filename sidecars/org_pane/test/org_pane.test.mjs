@@ -6,13 +6,15 @@ import {
   existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync,
   symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { BASIC_SEATS as ids, createBasicFixture, sessionFile } from '../fixtures.mjs';
-import { createSidecarServer } from '../main.mjs';
+import { createConversationClient } from '../conversations.mjs';
+import { createOrgPaneServer, createSidecarServer } from '../main.mjs';
 import { OrgPaneStore, brainDirectory, parseTodos, seatKey } from '../store.mjs';
 
 const SIDE_CAR = fileURLToPath(new URL('../main.mjs', import.meta.url));
@@ -20,6 +22,8 @@ const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
 const now = Date.parse('2026-12-04T00:02:00Z');
 const iso = time => new Date(time).toISOString();
+const fixtureSid = n => '00000000-0000-0000-0000-' + String(n).padStart(12, '0');
+const conversationService = '/product.v1.ConversationService/';
 const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
   !name.startsWith('ANTIGRAVITY_') && !['AGENT_KIT_HOME', 'NODE_OPTIONS'].includes(name)));
 
@@ -53,8 +57,7 @@ function imageOfTree(root) {
   });
 }
 
-async function serve(t, options) {
-  const server = createSidecarServer(options);
+async function listen(t, server) {
   t.after(() => new Promise(resolve => {
     server.close(resolve);
     server.closeAllConnections();
@@ -62,6 +65,20 @@ async function serve(t, options) {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   return 'http://127.0.0.1:' + server.address().port;
+}
+
+function serve(t, options) {
+  return listen(t, createSidecarServer({ env: {}, ...options }));
+}
+
+async function eventually(read, matches) {
+  const deadline = performance.now() + 3000;
+  do {
+    const result = await read();
+    if (matches(result)) return result;
+    await delay(15);
+  } while (performance.now() < deadline);
+  assert.fail('Expected live conversation data did not arrive');
 }
 
 async function runCli(t, args, env = cleanEnv) {
@@ -227,6 +244,90 @@ test('session ownership, skip filters, jumpability, current preference and stabl
   assert.equal(findSeat(graph, ids.engineering).primarySession.sid, 'eng-main');
   assert.equal(findSeat(graph, ids.engineering).primarySession.canJump, true);
   assert.equal(findSeat(instance.graph({ currentConversationId: 'backend' }), ids.backend).isCurrent, false);
+});
+
+test('an empty bound UUID can jump and an explicitly reported Codex UUID cannot', t => {
+  const f = sample(t);
+  const nativeSid = fixtureSid(1);
+  const codexSid = fixtureSid(2);
+  const unboundSid = fixtureSid(3);
+  const seatId = 'name:sample';
+  f.writeHome('seats.json', { seats: {
+    [seatId]: { name: 'Sample seat', bound_sessions: [nativeSid, codexSid], sessions: [unboundSid] },
+  } });
+  f.writeSession(codexSid, seatId, { harness: 'codex' });
+  assert.equal(existsSync(join(f.home, 'state', 'sessions', sessionFile(nativeSid))), false);
+  assert.equal(existsSync(join(f.brainDir, nativeSid)), false);
+  const instance = store(f);
+  const seat = findSeat(instance.graph({ currentConversationId: codexSid }), seatId);
+  const bySid = new Map(seat.sessions.map(session => [session.sid, session]));
+  assert.equal(bySid.get(nativeSid).harness, 'antigravity');
+  assert.equal(bySid.get(nativeSid).canJump, true);
+  assert.equal(bySid.get(codexSid).harness, 'codex');
+  assert.equal(bySid.get(codexSid).canJump, false);
+  assert.equal(bySid.get(unboundSid).harness, 'unknown');
+  assert.equal(bySid.get(unboundSid).canJump, false);
+  assert.equal(seat.primarySession.sid, nativeSid);
+});
+
+test('only a single jumpable conversation title replaces the seat name', t => {
+  const f = sample(t);
+  const seatId = 'name:sample';
+  const first = fixtureSid(1);
+  const second = fixtureSid(2);
+  const entry = { name: 'Sample seat', bound_sessions: [first], sessions: ['legacy-session'] };
+  f.writeHome('seats.json', { seats: { [seatId]: entry } });
+  f.writeSession('legacy-session', seatId, { harness: 'codex' });
+  const instance = store(f);
+  const liveConversations = new Map([
+    [first, { title: 'Renamed conversation', summary: 'Automatic summary' }],
+    [second, { title: 'Other conversation' }],
+  ]);
+  const renamed = findSeat(instance.graph({ liveConversations }), seatId);
+  assert.equal(renamed.name, 'Renamed conversation');
+  assert.equal(renamed.registryName, 'Sample seat');
+  assert.equal(renamed.conversationTitle, 'Renamed conversation');
+  assert.equal(renamed.primarySession.conversationTitle, 'Renamed conversation');
+  assert.deepEqual(instance.seat(seatId, { liveConversations }).seat, renamed);
+
+  entry.bound_sessions.push(second);
+  f.writeHome('seats.json', { seats: { [seatId]: entry } }, now + 1);
+  const multi = findSeat(instance.graph({ liveConversations, currentConversationId: second }), seatId);
+  assert.equal(multi.name, 'Sample seat');
+  assert.equal(multi.registryName, 'Sample seat');
+  assert.equal(multi.conversationTitle, 'Other conversation');
+  assert.equal(multi.sessions.find(session => session.sid === first).conversationTitle, 'Renamed conversation');
+  assert.equal(instance.seat(seatId).seat.conversationTitle, '');
+});
+
+test('live state is native evidence and updates activity while pause and errors take priority', t => {
+  const f = sample(t);
+  const seatId = 'name:sample';
+  const sid = 'live-session';
+  f.writeHome('seats.json', { seats: { [seatId]: { name: 'Sample seat', sessions: [sid] } } });
+  const instance = store(f);
+  const live = { title: '', summary: 'Automatic summary', runState: 'RUN_STATE_RUNNING', updateTime: now };
+  const options = { liveConversations: new Map([[sid, live]]) };
+  const seat = () => instance.seat(seatId, options).seat;
+  const running = seat();
+  assert.equal(running.name, 'Sample seat');
+  assert.equal(running.primarySession.harness, 'antigravity');
+  assert.equal(running.primarySession.canJump, true);
+  assert.equal(running.status, 'working');
+  assert.equal(running.lastActiveAt, iso(now));
+
+  f.writeSession(sid, seatId, { harness: '' });
+  f.writeTranscript(sid, [{ type: 'PLANNER_RESPONSE' }], now - MINUTE);
+  assert.equal(seat().status, 'working');
+  live.runState = 'RUN_STATE_IDLE';
+  assert.equal(seat().status, 'waiting');
+  live.updateTime = 'invalid timestamp';
+  assert.equal(seat().lastActiveAt, iso(now - MINUTE));
+  live.runState = 'RUN_STATE_RUNNING';
+  f.writeTranscript(sid, [{ type: 'ERROR_MESSAGE' }], now);
+  assert.equal(seat().status, 'error');
+  f.writeHome('state/paused.json', { sessions: [sid] }, now + 1);
+  assert.equal(seat().status, 'paused');
 });
 
 test('joint status gives pause scope, explicit errors and no false working journal dot', t => {
@@ -510,8 +611,9 @@ test('content changes and atomic replacements invalidate cache, time windows exp
 test('state transcript paths and symlinks cannot read outside either managed root', t => {
   const f = sample(t);
   const outside = join(f.root, 'outside');
-  mkdirSync(outside);
-  const secret = join(outside, 'payload');
+  const outsideLogs = join(outside, '.system_generated', 'logs');
+  mkdirSync(outsideLogs, { recursive: true });
+  const secret = join(outsideLogs, 'transcript.jsonl');
   writeFileSync(secret, JSON.stringify({ type: 'ERROR_MESSAGE', content: 'must remain private' }) + '\n');
   const raw = persisted(f, 'seats.json');
   raw.seats[ids.backend].sessions.push('escape-dir', 'escape-file', '../outside');
@@ -527,9 +629,11 @@ test('state transcript paths and symlinks cannot read outside either managed roo
   const instance = store(f);
   const backend = instance.seat(ids.backend);
   assert.equal(backend.seat.status, 'working');
-  for (const sid of ['escape-dir', 'escape-file']) {
-    assert.equal(backend.seat.sessions.find(item => item.sid === sid).canJump, false);
-  }
+  assert.equal(backend.seat.sessions.find(item => item.sid === 'escape-dir').canJump, false);
+  const localLogs = backend.seat.sessions.find(item => item.sid === 'escape-file');
+  assert.equal(localLogs.canJump, true);
+  assert.equal(localLogs.status, 'waiting');
+  assert.equal(localLogs.lastActiveAt, null);
   assert.ok(!backend.seat.sessions.some(item => item.sid === '../outside'));
   assert.equal(instance.seat(ids.direct).todos.length, 0);
   assert.ok(!JSON.stringify(backend).includes(secret));
@@ -566,6 +670,237 @@ test('host authorization gates all business routes and permits both exact token 
   const response = await fetch(empty + '/api/graph?token=');
   assert.equal(response.status, 401);
   await response.text();
+});
+
+test('host graph and seat share ConversationService refreshes, supplements and the ten-second cache', async t => {
+  const f = sample(t);
+  const listed = 'name:listed';
+  const supplemented = 'name:supplemented';
+  const first = fixtureSid(1);
+  const second = fixtureSid(2);
+  const extraIds = Array.from({ length: 11 }, (_, index) => fixtureSid(index + 3));
+  f.writeHome('seats.json', { seats: {
+    [listed]: { name: 'Listed seat', bound_sessions: [first] },
+    [supplemented]: { name: 'Supplemented seat', bound_sessions: [second] },
+    'name:zz-extra': { name: 'Extra seat', bound_sessions: [second, 'non-uuid', ...extraIds] },
+  } });
+  const before = imageOfTree(f.root);
+  const requests = [];
+  let clock = now;
+  let title = 'First title token=fake-secret';
+  let runState = 'RUN_STATE_RUNNING';
+  let listFails = false;
+  let getFails = false;
+  const remote = await listen(t, createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    requests.push({ url: req.url, method: req.method, headers: req.headers, payload });
+    const response = (status, data) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(data));
+    };
+    if (req.url === conversationService + 'ListConversations') {
+      response(listFails ? 503 : 200, { conversations: [{
+        id: first, annotations: { title, tags: ['private tag'] },
+        state: { runState, updateTime: iso(clock), summary: 'Private summary' },
+      }], nextPageToken: 'another-page' });
+    } else if (req.url === conversationService + 'GetConversation' && payload.conversationId === second) {
+      response(getFails ? 503 : 200, {
+        id: second, annotations: { title: 'Fetched separately' },
+        state: { runState: 'RUN_STATE_RUNNING', updateTime: 'bad time' },
+      });
+    } else {
+      response(req.url === conversationService + 'GetConversation' ? 404 : 405, {});
+    }
+  }));
+  const env = {
+    ANTIGRAVITY_SIDECAR_UI_TOKEN: 'sample-ui-token',
+    ANTIGRAVITY_LS_ADDRESS: new URL(remote).host,
+    ANTIGRAVITY_CSRF_TOKEN: 'sample-csrf-token',
+  };
+  const url = await listen(t, createOrgPaneServer({ store: store(f), env, now: () => clock }));
+  const read = async path => {
+    const response = await fetch(url + path, { headers: { 'X-Sidecar-Token': env.ANTIGRAVITY_SIDECAR_UI_TOKEN } });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const graph = () => read('/api/graph');
+  const seat = id => read('/api/seat?id=' + encodeURIComponent(id));
+  await Promise.all([graph(), seat(supplemented), graph()]);
+  const firstGraph = await eventually(graph, result => findSeat(result, listed).status === 'working');
+  const listedSeat = findSeat(firstGraph, listed);
+  assert.equal(listedSeat.name, 'First title token=[redacted]');
+  assert.equal(listedSeat.lastActiveAt, iso(now));
+  const detail = (await seat(supplemented)).seat;
+  assert.equal(detail.name, 'Fetched separately');
+  assert.equal(detail.status, 'working');
+  assert.equal(detail.lastActiveAt, null);
+  assert.doesNotMatch(JSON.stringify(firstGraph), /fake-secret|sample-csrf-token|private tag|Private summary/);
+  const listCalls = () => requests.filter(call => call.url === conversationService + 'ListConversations');
+  const getCalls = () => requests.filter(call => call.url === conversationService + 'GetConversation');
+  assert.equal(listCalls().length, 1);
+  assert.deepEqual(listCalls()[0].payload, { pageSize: 100, includeArchived: false });
+  assert.deepEqual(getCalls().map(call => call.payload.conversationId).sort(),
+    [second, ...extraIds.slice(0, 9)].sort());
+  assert.equal(requests.length, 11);
+  for (const call of requests) {
+    assert.equal(call.method, 'POST');
+    assert.equal(call.headers['content-type'], 'application/json');
+    assert.equal(call.headers['connect-protocol-version'], '1');
+    assert.equal(call.headers['x-antigravity-csrf-token'], env.ANTIGRAVITY_CSRF_TOKEN);
+  }
+
+  title = 'Second title';
+  runState = 'RUN_STATE_IDLE';
+  getFails = true;
+  clock += 9_999;
+  assert.equal((await graph()).etag, firstGraph.etag);
+  assert.equal(listCalls().length, 1);
+  clock += 1;
+  const refreshed = await eventually(graph, result => findSeat(result, listed).name === title);
+  assert.equal(findSeat(refreshed, listed).status, 'waiting');
+  assert.equal(findSeat(refreshed, supplemented).name, 'Fetched separately');
+  assert.notEqual(refreshed.etag, firstGraph.etag);
+  assert.equal(listCalls().length, 2);
+  assert.equal(getCalls().length, 20);
+
+  clock += 10_000;
+  listFails = true;
+  await eventually(async () => {
+    assert.equal((await graph()).etag, refreshed.etag);
+    return listCalls().length;
+  }, count => count === 3);
+  assert.equal((await seat(listed)).seat.name, title);
+  assert.equal(getCalls().length, 20);
+  assert.deepEqual(imageOfTree(f.root), before);
+});
+
+test('ConversationService refuses other addresses, missing tokens and synthetic fixture access', async t => {
+  const f = sample(t);
+  const auth = { ANTIGRAVITY_SIDECAR_UI_TOKEN: 'sample-ui-token', ANTIGRAVITY_CSRF_TOKEN: 'sample-csrf-token' };
+  const cases = [
+    { env: { ...auth, ANTIGRAVITY_LS_ADDRESS: '192.0.2.1:1234' } },
+    { env: { ...auth, ANTIGRAVITY_LS_ADDRESS: 'localhost.example:1234' } },
+    { env: { ...auth, ANTIGRAVITY_LS_ADDRESS: 'localhost:1234@192.0.2.1:1234' } },
+    { env: { ...auth, ANTIGRAVITY_LS_ADDRESS: '127.0.0.2:1234' } },
+    { env: { ...auth, ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1234/path' } },
+    { env: { ...auth, ANTIGRAVITY_LS_ADDRESS: '[::1]:65536' } },
+    { env: { ...auth, ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1234', ANTIGRAVITY_CSRF_TOKEN: '' } },
+    { env: { ...auth, ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1234' }, standalone: true, synthetic: true },
+  ];
+  let calls = 0;
+  const unexpected = () => { calls++; return new Map(); };
+  for (const options of cases) {
+    const url = await serve(t, {
+      store: store(f), fetch: unexpected, conversationClient: { getConversations: unexpected }, ...options,
+    });
+    const response = await fetch(url + '/api/graph?token=' + auth.ANTIGRAVITY_SIDECAR_UI_TOKEN);
+    assert.equal(response.status, 200);
+    assert.equal(findSeat(await response.json(), ids.backend).conversationTitle, '');
+  }
+  assert.equal(calls, 0);
+  for (const address of ['127.0.0.1:1234', 'localhost:1234', '[::1]:1234']) {
+    assert.ok(createConversationClient({ env: { ...auth, ANTIGRAVITY_LS_ADDRESS: address }, fetch: unexpected }));
+  }
+  const url = await listen(t, createOrgPaneServer({
+    store: store(f), env: { ...auth, ANTIGRAVITY_LS_ADDRESS: 'localhost:1234' }, fetch: unexpected,
+    conversationClient: {
+      getConversations: () => new Map([['gov-main', { title: 'Injected title' }]]),
+    },
+  }));
+  const response = await fetch(url + '/api/graph?token=' + auth.ANTIGRAVITY_SIDECAR_UI_TOKEN);
+  assert.equal(response.status, 200);
+  assert.equal(findSeat(await response.json(), ids.governance).name, 'Injected title');
+  assert.equal(calls, 0);
+});
+
+test('the conversation cache stores only projected and redacted RPC fields', async () => {
+  const sid = fixtureSid(1);
+  const client = createConversationClient({
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1234', ANTIGRAVITY_CSRF_TOKEN: 'sample-csrf-token' },
+    fetch: async () => Response.json({ conversations: [{
+      id: sid,
+      annotations: { title: 'token=fake-secret ' + 'a'.repeat(120), tags: ['sample tag'] },
+      state: { summary: 'password=fake-secret ' + 'b'.repeat(120), runState: 'RUN_STATE_IDLE', updateTime: iso(now) },
+      metadata: { projectId: 'sample-project' },
+    }] }),
+  });
+  const result = await eventually(() => client.getConversations(), map => map.has(sid));
+  assert.deepEqual(result.get(sid), {
+    title: 'token=[redacted] ' + 'a'.repeat(103),
+    summary: 'password=[redacted] ' + 'b'.repeat(100),
+    runState: 'RUN_STATE_IDLE',
+    updateTime: now,
+  });
+});
+
+test('a stalled ConversationService body times out while graph and seat return disk data', { timeout: 7000 }, async t => {
+  const f = sample(t);
+  const sid = fixtureSid(1);
+  const seatId = 'name:sample';
+  f.writeHome('seats.json', { seats: { [seatId]: { name: 'Sample seat', bound_sessions: [sid] } } });
+  let callCount = 0;
+  let stalled = true;
+  let abort;
+  let started;
+  const requestAborted = new Promise(resolve => { abort = resolve; });
+  const requestStarted = new Promise(resolve => { started = resolve; });
+  let abortedAt = 0;
+  let startedAt = 0;
+  const remote = await listen(t, createServer((req, res) => {
+    callCount++;
+    req.resume();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (stalled) {
+      res.write('{"conversations":');
+      started();
+      return;
+    }
+    res.end(JSON.stringify({ conversations: [{ id: sid, annotations: { title: 'Recovered title' } }] }));
+  }));
+  let clockOffset = 0;
+  const url = await serve(t, {
+    store: store(f),
+    now: () => Date.now() + clockOffset,
+    fetch: (input, init) => {
+      if (!startedAt) {
+        startedAt = performance.now();
+        init.signal.addEventListener('abort', () => {
+          abortedAt = performance.now();
+          abort();
+        }, { once: true });
+      }
+      return fetch(input, init);
+    },
+    env: {
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: 'sample-ui-token', ANTIGRAVITY_LS_ADDRESS: new URL(remote).host,
+      ANTIGRAVITY_CSRF_TOKEN: 'sample-csrf-token',
+    },
+  });
+  const read = async path => {
+    const response = await fetch(url + path, { headers: { 'X-Sidecar-Token': 'sample-ui-token' } });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const graph = () => read('/api/graph');
+  const [initial, detail] = await Promise.all([
+    graph(), read('/api/seat?id=' + encodeURIComponent(seatId)), requestStarted,
+  ]);
+  assert.equal(abortedAt, 0);
+  assert.equal(detail.seat.name, 'Sample seat');
+  assert.equal(findSeat(initial, seatId).primarySession.canJump, true);
+  assert.equal(callCount, 1);
+  await requestAborted;
+  assert.ok(abortedAt - startedAt > 1000);
+  assert.ok(abortedAt - startedAt < 2500);
+
+  assert.equal(findSeat(await graph(), seatId).name, 'Sample seat');
+  assert.equal(callCount, 1);
+  stalled = false;
+  clockOffset += 10_000;
+  await eventually(graph, result => findSeat(result, seatId).name === 'Recovered title');
+  assert.equal(callCount, 2);
 });
 
 test('HTTP only exposes allowlisted method/path pairs and keeps real data untouched', async t => {

@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { createConversationClient } from './conversations.mjs';
 import { createBasicFixture } from './fixtures.mjs';
 import { OrgPaneStore } from './store.mjs';
 
@@ -83,12 +84,14 @@ function hostPreload() {
   return readFile(new URL('./preload.js', import.meta.resolve('sidecar_sdk')));
 }
 
-export function createSidecarServer(options = {}) {
-  const { standalone = false, requireToken = true, env = process.env } = options;
+export function createOrgPaneServer(options = {}) {
+  const { standalone = false, synthetic = false, requireToken = true, env = process.env } = options;
   const explicitDataSource = options.store || (options.home && options.brainDir);
   const checkToken = !standalone || requireToken !== false || !explicitDataSource;
   const store = options.store ?? new OrgPaneStore(options);
   const token = Buffer.from(env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '');
+  const hostClient = synthetic ? null : createConversationClient({ env, fetch: options.fetch, now: options.now });
+  const conversationClient = hostClient && (options.conversationClient ?? hostClient);
 
   async function route(request, response) {
     const [path, query = ''] = (request.url || '').split(/\?(.*)/s, 2);
@@ -133,13 +136,21 @@ export function createSidecarServer(options = {}) {
       return;
     }
     const currentConversationId = params.get('conversationId') ?? '';
+    let liveConversations;
+    if (conversationClient) {
+      try {
+        liveConversations = await conversationClient.getConversations(store.boundConversationIds?.() ?? []);
+      } catch {
+        // Conversation metadata is optional. Keep serving data from disk.
+      }
+    }
     if (path === '/api/seat') {
-      const result = store.seat(params.get('id'), { currentConversationId });
+      const result = store.seat(params.get('id'), { currentConversationId, liveConversations });
       if (result) json(response, 200, result);
       else json(response, 404, { error: 'not_found' });
       return;
     }
-    const graph = store.graph({ window: params.get('window') ?? '24h', currentConversationId });
+    const graph = store.graph({ window: params.get('window') ?? '24h', currentConversationId, liveConversations });
     if (!graph) {
       json(response, 400, { error: 'invalid_window' });
       return;
@@ -163,6 +174,8 @@ export function createSidecarServer(options = {}) {
   server.requestTimeout = 15_000;
   return server;
 }
+
+export { createOrgPaneServer as createSidecarServer };
 
 function portNumber(value, source) {
   if (!/^\d+$/.test(value ?? '') || Number(value) > 65535) {
@@ -201,8 +214,9 @@ async function main(args, env) {
     portNumber(env.ANTIGRAVITY_SIDECAR_WEB_PORT, 'ANTIGRAVITY_SIDECAR_WEB_PORT');
   const sample = standalone && !live && (fixture || !usesLocalData) ? createBasicFixture() : null;
   if (sample) process.once('exit', sample.cleanup);
-  const server = createSidecarServer({
-    standalone, requireToken, env, home: home || sample?.home, brainDir: brain || sample?.brainDir,
+  const server = createOrgPaneServer({
+    standalone, synthetic: Boolean(sample), requireToken, env,
+    home: home || sample?.home, brainDir: brain || sample?.brainDir,
   });
   await new Promise((accept, reject) => {
     server.once('error', reject);
