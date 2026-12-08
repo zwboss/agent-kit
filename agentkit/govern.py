@@ -267,7 +267,7 @@ def for_review(item):
     return item['kind'] in REVIEW_KINDS or (item['kind'] == 'proposal' and item.get('text', '').startswith('[memory]'))
 
 
-def tell(seat, text, ref='', *, actor=None):
+def tell(seat, text, ref='', *, actor=None, kind='notice'):
     """A line for a seat, shown in its context at its next message (never typed into its window)."""
     from . import activity
     reg = seats.registry()
@@ -281,10 +281,10 @@ def tell(seat, text, ref='', *, actor=None):
         d.setdefault('items', [])
         mid = f"N-{d['next']:04d}"
         d['next'] += 1
-        d['items'].append(dict(id=mid, kind='notice', text=text[:1500], ref=ref, created=store.now(),
+        d['items'].append(dict(id=mid, kind=kind, text=text[:1500], ref=ref, created=store.now(),
                                created_unix=time.time(), delivered=False, global_notice=global_notice,
                                domain=domain_id, domain_epoch=epoch))
-    activity.log(seat, 'notice', text[:300], membership=(domain_id, epoch))
+    activity.log(seat, 'dispatch' if kind == 'dispatch' else 'notice', text[:300], membership=(domain_id, epoch))
     return mid
 
 

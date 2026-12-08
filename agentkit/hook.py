@@ -276,9 +276,20 @@ def seat_messages(ctx, delivery):
         return
 
     def format_messages(msgs):
-        return t('seatbox.head', n=len(msgs)) + ''.join(f"\n- {m['id']} {m['text']}" for m in msgs)
+        dispatches = [m for m in msgs if m.get('kind') == 'dispatch']
+        notices = [m for m in msgs if m.get('kind') != 'dispatch']
+        parts = []
+        if dispatches:
+            parts.append(t('seatbox.dispatch-head', n=len(dispatches)) + ''.join(f"\n- {m['id']} {m['text']}" for m in dispatches))
+        if notices:
+            parts.append(t('seatbox.head', n=len(notices)) + ''.join(f"\n- {m['id']} {m['text']}" for m in notices))
+        return '\n'.join(parts)
 
-    msgs = govern.deliver(ctx['seat'], min(2000, delivery.remaining - bool(delivery.parts)),
+    box = store.read_json(govern.seatbox(ctx['seat']), {})
+    has_dispatch = any(isinstance(m, dict) and not m.get('delivered') and m.get('kind') == 'dispatch'
+                       for m in (box.get('items') or ()))
+    cap = 4000 if has_dispatch else 2000
+    msgs = govern.deliver(ctx['seat'], min(cap, delivery.remaining - bool(delivery.parts)),
                           format_messages=format_messages, session_id=ctx['session'])
     for m in msgs:
         log_activity(ctx, 'message', m['text'][:300])
@@ -636,6 +647,11 @@ def on_user_turn(e, s, ctx):
     daily_lines(ctx, s, delivery)
     seat_messages(ctx, delivery)
     errors_notice(s, delivery)
+    if s.get('tmux_window_id') and os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'):
+        def _mark_running():
+            from . import tmux
+            tmux.set_window_status(s['tmux_window_id'], 'running', '▶', seat_id=ctx['seat'], session_id=ctx['session'])
+        store.audit(_mark_running)
     blocks, reminders, trials = rules.run(e, ctx)
     for rule, msg in blocks + reminders:  # a user's message is never refused: prompt rules remind
         rules.log_block(e, ctx, rule, 'remind', msg)
@@ -1074,6 +1090,11 @@ def on_turn_stop(e, s, ctx):
         jot(journal.blocked, s, ctx, rule, at_stop=True)
     if not out:  # the turn ends here (sent back, it goes on and ends later)
         jot(journal.close, s, 'done', reply)
+        if os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'):
+            def _after_stop():
+                from . import dispatch
+                dispatch.on_turn_finished(ctx['seat'])
+            store.audit(_after_stop)
     r = {'block': out}
     if not out and config.config().get('show_background'):
         line = activity.summary(ctx['seat'], s.get('turn_start', 0))
@@ -1254,6 +1275,22 @@ def run_event(harness, ad, e, started):
         new = not s.get('sid') and event == 'session_start' and e.get('reason') not in ('resume', 'compact')
         s['sid'], s['harness'] = sid, harness
         s.setdefault('cwd', e.get('cwd', ''))
+        if harness == 'antigravity' and os.environ.get('ANTIGRAVITY_LS_ADDRESS'):
+            def _cache_ls():
+                from . import antigravity_api
+                antigravity_api.record_ls_env()
+            store.audit(_cache_ls)
+        if not agent_id and os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'):
+            pane = os.environ.get('TMUX_PANE', '')
+            if pane and (s.get('tmux_pane') != pane or not s.get('tmux_window_id')):
+                s['tmux_pane'] = pane
+                try:
+                    from . import tmux
+                    info = tmux.current_pane_info()
+                    if info.get('window_id'):
+                        s['tmux_window_id'] = info['window_id']
+                except Exception:
+                    pass
         if e.get('transcript'):
             s['transcript'] = e['transcript']  # where governance reads what this window said
         adapters.normalize(e)

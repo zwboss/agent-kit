@@ -338,11 +338,11 @@ def agent_kit_sub(c):
 GOVERNANCE_CMDS = {('seat', 'admit'), ('seat', 'drop'), ('seat', 'rename'), ('seat', 'duty'), ('seat', 'governance'), ('seat', 'approve'),
                    ('seat', 'new'), ('seat', 'move'), ('seat', 'demote'), ('seat', 'flatten'),
                    ('inbox', 'close'), ('inbox', 'escalate'), ('grant',), ('norms', 'render'), ('error', 'classify'),
-                   ('import-memory',), ('tell',), ('transcript',), ('memory', 'promote'), ('memory', 'confirm'),
+                   ('import-memory',), ('tell',), ('dispatch',), ('transcript',), ('memory', 'promote'), ('memory', 'confirm'),
                    ('memory', 'reject'), ('todo', 'assign'), ('todo', 'approve'), ('todo', 'revoke'), ('rules', 'try'), ('init',),
                    ('uninstall',), ('refresh-claude-hooks',), ('daily',)}
 WORK_CMDS = {('propose',), ('error', 'report'), ('seat', 'propose-duty'), ('status',), ('doctor',),
-             ('activity',), ('watch',), ('journal',)}
+             ('activity',), ('watch',), ('journal',), ('org',)}
 
 
 def delegated_cmd(c, ctx):
@@ -366,8 +366,26 @@ def delegated_cmd(c, ctx):
         return any(x['id'] == words[2] and govern.allowed(actor, x, action, reg) for x in govern.inbox()['items'])
     if sub == ['error', 'classify'] and len(words) > 2:
         return govern.error_visible(actor, words[2], 'inbox_handle')
-    if sub[:1] == ['tell'] and len(words) > 1:
-        return seats.authorize(*actor, 'tell', cli.resolve_seat(words[1]), reg=reg)
+    if sub[:1] in (['tell'], ['dispatch']):
+        if sub[:1] == ['dispatch'] and '--status' in c.argv and not any(
+                f in c.argv for f in ('--drain', '--watch-queue')):
+            return bool(seats.lead_domain(*actor, reg=reg))
+        value_flags = {'--trigger', '--cwd', '--harness', '--poll', '--max-seconds'}
+        pos = []
+        idx = 2
+        while idx < len(c.argv):
+            arg = c.argv[idx]
+            if arg in value_flags:
+                idx += 2
+                continue
+            if arg.startswith('-'):
+                idx += 1
+                continue
+            pos.append(arg)
+            idx += 1
+        if pos:
+            return seats.authorize(*actor, 'tell', cli.resolve_seat(pos[0]), reg=reg)
+        return False
     if sub == ['todo', 'assign'] and len(words) > 2:
         return seats.authorize(*actor, 'assign', cli.resolve_seat(words[2]), reg=reg)
     if sub in (['seat', 'admit'], ['seat', 'new'], ['seat', 'duty']) and len(words) > 2 and '--lead' not in c.argv:

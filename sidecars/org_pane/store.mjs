@@ -209,6 +209,10 @@ function existingDirectory(path) {
 export function brainDirectory(options = {}) {
   const env = options.env ?? process.env;
   if (options.brainDir) return options.brainDir;
+  if (env.ANTIGRAVITY_APP_DATA_DIR) {
+    const cliBrain = join(resolve(env.ANTIGRAVITY_APP_DATA_DIR), 'brain');
+    if (existingDirectory(cliBrain)) return cliBrain;
+  }
   if (env.ANTIGRAVITY_EXECUTABLE_DATA_DIR) {
     let directory = resolve(env.ANTIGRAVITY_EXECUTABLE_DATA_DIR);
     while (directory !== dirname(directory)) {
@@ -216,8 +220,11 @@ export function brainDirectory(options = {}) {
       directory = dirname(directory);
     }
   }
-  const fallback = join(homedir(), '.gemini', 'antigravity', 'brain');
-  return existingDirectory(fallback) ? fallback : '';
+  for (const rel of [join('.gemini', 'antigravity', 'brain'), join('.gemini', 'antigravity-cli', 'brain')]) {
+    const fallback = join(homedir(), rel);
+    if (existingDirectory(fallback)) return fallback;
+  }
+  return '';
 }
 
 export function parseTodos(path, text) {

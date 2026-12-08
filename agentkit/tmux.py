@@ -1,0 +1,468 @@
+"""tmux integration for CLI+tmux seats: window creation, mapping, wakeup, and live status badges."""
+import os
+import shlex
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from . import store
+
+STATUS_COLORS = {
+    'running': 'colour46',   # bright green
+    'confirm': 'colour226',  # bright yellow
+    'done': 'colour51',      # cyan
+    'error': 'colour196',    # red
+    'paused': 'colour244',   # gray
+    'idle': 'colour250',     # light gray
+    'unbound': 'colour240',  # dim
+}
+
+
+def in_tmux(env=None):
+    env = os.environ if env is None else env
+    return bool(env.get('TMUX')) and not env.get('AGENT_KIT_NO_TMUX')
+
+
+def run_tmux(*args, env=None, timeout=5):
+    """Run a tmux command using the active $TMUX socket. Returns CompletedProcess or None on error."""
+    env = os.environ if env is None else env
+    if not in_tmux(env):
+        return None
+    tmux_bin = shutil.which('tmux')
+    if not tmux_bin:
+        return None
+    try:
+        return subprocess.run(
+            [tmux_bin, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def current_session(env=None):
+    p = run_tmux('display-message', '-p', '#{session_name}', env=env)
+    return p.stdout.strip() if p and p.returncode == 0 else ''
+
+
+def current_pane_info(env=None):
+    """Return {'session', 'window_id', 'window_index', 'window_name', 'pane_id'} for the active pane."""
+    env = os.environ if env is None else env
+    pane = env.get('TMUX_PANE', '')
+    args = ['display-message', '-p']
+    if pane:
+        args.extend(['-t', pane])
+    args.append('#{session_name}\t#{window_id}\t#{window_index}\t#{window_name}\t#{pane_id}')
+    p = run_tmux(*args, env=env)
+    if not p or p.returncode != 0 or not p.stdout.strip():
+        return {}
+    parts = p.stdout.strip().split('\t')
+    if len(parts) < 5:
+        return {}
+    return {
+        'session': parts[0],
+        'window_id': parts[1],
+        'window_index': parts[2],
+        'window_name': parts[3],
+        'pane_id': parts[4],
+    }
+
+
+def list_windows(env=None):
+    """List windows in the current tmux session with agent-kit metadata options."""
+    fmt = (
+        '#{session_name}\t#{window_index}\t#{window_id}\t#{window_name}\t'
+        '#{window_active}\t#{@agent_kit_seat}\t#{@agent_kit_session}\t#{@agent_kit_status}'
+    )
+    p = run_tmux('list-windows', '-F', fmt, env=env)
+    if not p or p.returncode != 0:
+        return []
+    out = []
+    for line in p.stdout.splitlines():
+        parts = line.split('\t')
+        if len(parts) < 8:
+            continue
+        out.append({
+            'session': parts[0],
+            'window_index': parts[1],
+            'window_id': parts[2],
+            'window_name': parts[3],
+            'active': parts[4] == '1',
+            'tag_seat': parts[5],
+            'tag_session': parts[6],
+            'tag_status': parts[7],
+        })
+    return out
+
+
+def list_panes(env=None):
+    """List panes in the current tmux session."""
+    fmt = (
+        '#{window_index}\t#{window_id}\t#{window_name}\t#{pane_id}\t'
+        '#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{@agent_kit_seat}\t#{@agent_kit_session}\t#{@agent_kit_org_sidebar}'
+    )
+    p = run_tmux('list-panes', '-s', '-F', fmt, env=env)
+    if not p or p.returncode != 0:
+        return []
+    out = []
+    for line in p.stdout.splitlines():
+        parts = line.split('\t')
+        if len(parts) < 9:
+            continue
+        out.append({
+            'window_index': parts[0],
+            'window_id': parts[1],
+            'window_name': parts[2],
+            'pane_id': parts[3],
+            'pane_pid': parts[4],
+            'command': parts[5],
+            'cwd': parts[6],
+            'tag_seat': parts[7],
+            'tag_session': parts[8],
+            'is_sidebar': len(parts) >= 10 and parts[9] == '1',
+        })
+    return out
+
+
+def _process_table():
+    """Return {ppid: [args, ...]} and {pid: args} for matching pane child commands."""
+    try:
+        p = subprocess.run(['ps', '-axo', 'pid=,ppid=,args='], capture_output=True, text=True, timeout=3,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}, {}
+    by_ppid = {}
+    by_pid = {}
+    for line in p.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        pid, ppid, args = parts
+        by_pid[pid] = args
+        by_ppid.setdefault(ppid, []).append(args)
+    return by_pid, by_ppid
+
+
+def _window_entry(win, pane):
+    return {
+        'session': win['session'],
+        'window_index': win['window_index'],
+        'window_id': win['window_id'],
+        'window_name': win['window_name'],
+        'active': win['active'],
+        'pane_id': pane['pane_id'] if pane else '',
+        'command': pane['command'] if pane else '',
+    }
+
+
+def map_seats_to_windows(reg, *, session_states=None, env=None):
+    """Map registered seat IDs to open tmux windows in the current session."""
+    if not in_tmux(env):
+        return {}
+    windows = list_windows(env=env)
+    if not windows:
+        return {}
+    panes = [p for p in list_panes(env=env) if not p.get('is_sidebar')]
+    pane_by_win = {}
+    pane_by_id = {}
+    for pane in panes:
+        pane_by_win.setdefault(pane['window_id'], pane)
+        pane_by_id[pane['pane_id']] = pane
+    win_by_id = {w['window_id']: w for w in windows}
+    by_pid, by_ppid = _process_table()
+
+    # Collect primary (explicitly bound) and fallback (historical) session IDs per seat.
+    from . import antigravity_api, seats as seats_mod
+    primary_sids_by_seat = {}
+    all_sids_by_seat = {}
+    gov = seats_mod.governance_of(reg)
+    for seat_id, entry in reg['seats'].items():
+        primary = []
+        if seat_id == gov and seat_id == reg.get('governance'):
+            primary.extend(reg.get('governance_sessions') or ())
+        if entry.get('leads_domain'):
+            primary.extend(entry.get('lead_sessions') or ())
+        if seat_id.startswith('name:'):
+            primary.extend(entry.get('bound_sessions') or ())
+        primary_sids_by_seat[seat_id] = list(dict.fromkeys(s for s in primary if isinstance(s, str) and s))
+        all_sids_by_seat[seat_id] = antigravity_api.seat_session_ids(seat_id, reg, session_states)
+
+    mapped = {}
+    used_windows = set()
+
+    def claim(seat_id, win):
+        if not win or win['window_id'] in used_windows:
+            return False
+        used_windows.add(win['window_id'])
+        mapped[seat_id] = _window_entry(win, pane_by_win.get(win['window_id']))
+        return True
+
+    def match_by_sids(sid_map):
+        for seat_id in sorted(reg['seats']):
+            if seat_id in mapped:
+                continue
+            sids = set(sid_map.get(seat_id) or ())
+            if not sids:
+                continue
+            for win in windows:
+                if win['window_id'] in used_windows:
+                    continue
+                if win['tag_session'] in sids and claim(seat_id, win):
+                    break
+                pane = pane_by_win.get(win['window_id'])
+                if not pane:
+                    continue
+                cmds = [by_pid.get(pane['pane_pid'], '')] + by_ppid.get(pane['pane_pid'], [])
+                if any(sid in cmd for cmd in cmds for sid in sids):
+                    if claim(seat_id, win):
+                        break
+
+    def match_by_hook_state(sid_map):
+        if not session_states:
+            return
+        for seat_id in sorted(reg['seats']):
+            if seat_id in mapped:
+                continue
+            for sid in sid_map.get(seat_id) or ():
+                st = session_states.get(sid) or {}
+                wid = st.get('tmux_window_id', '')
+                if not wid and st.get('tmux_pane') in pane_by_id:
+                    wid = pane_by_id[st['tmux_pane']]['window_id']
+                if wid in win_by_id and claim(seat_id, win_by_id[wid]):
+                    break
+
+    # Pass 1: explicit @agent_kit_seat window tag.
+    for seat_id in sorted(reg['seats']):
+        for win in windows:
+            if win['tag_seat'] == seat_id and claim(seat_id, win):
+                break
+
+    # Pass 2: explicit @agent_kit_session tag or process args matching primary bound sessions.
+    match_by_sids(primary_sids_by_seat)
+
+    # Pass 3: hook-recorded tmux_window_id / tmux_pane for primary bound sessions.
+    match_by_hook_state(primary_sids_by_seat)
+
+    # Pass 4: exact tmux window name match against display name or slug.
+    for seat_id in sorted(reg['seats']):
+        if seat_id in mapped:
+            continue
+        entry = reg['seats'][seat_id]
+        candidates = set()
+        if entry.get('name'):
+            candidates.add(entry['name'])
+        if seat_id.startswith('name:'):
+            candidates.add(seat_id[5:])
+        elif seat_id.startswith('dir:'):
+            candidates.add(Path(seat_id[4:]).name)
+        for win in windows:
+            if win['window_id'] in used_windows:
+                continue
+            if win['window_name'] in candidates and claim(seat_id, win):
+                break
+
+    # Pass 5: fallback to historical session IDs (only if window name did not match).
+    match_by_sids(all_sids_by_seat)
+    match_by_hook_state(all_sids_by_seat)
+    return mapped
+
+
+def find_seat_window(seat_id, reg, *, session_states=None, env=None):
+    return map_seats_to_windows(reg, session_states=session_states, env=env).get(seat_id)
+
+
+def launch_command(seat_id, *, session_id='', harness='', prompt='', env=None):
+    """Build the interactive shell command to launch a seat inside a tmux pane."""
+    env = os.environ if env is None else env
+    slug = seat_id.partition(':')[2]
+    resolved_harness = (harness or '').strip().lower()
+    if not resolved_harness:
+        if session_id or env.get('ANTIGRAVITY_AGENT') or shutil.which('agy'):
+            resolved_harness = 'antigravity'
+        else:
+            resolved_harness = 'claude'
+    if resolved_harness == 'antigravity':
+        agy = shutil.which('agy') or env.get('ANTIGRAVITY_AGENTAPI_EXE') or 'agy'
+        parts = [shlex.quote(agy)]
+        if session_id:
+            parts.extend(['--conversation', shlex.quote(session_id)])
+        if prompt:
+            parts.extend(['-i', shlex.quote(prompt)])
+        return ' '.join(parts)
+    quoted_slug = shlex.quote(slug)
+    if quoted_slug == slug:
+        quoted_slug = f'"{slug}"'
+    cmd = f'AGENT_KIT_SEAT={quoted_slug} {shlex.quote(resolved_harness)}'
+    if prompt:
+        cmd += f' {shlex.quote(prompt)}'
+    return cmd
+
+
+def tag_window(window_id, seat_id, session_id='', *, env=None):
+    """Attach @agent_kit_seat / @agent_kit_session options and disable automatic-rename."""
+    if not window_id:
+        return
+    run_tmux('set-window-option', '-t', window_id, 'automatic-rename', 'off', env=env)
+    run_tmux('set-window-option', '-t', window_id, '@agent_kit_seat', seat_id, env=env)
+    if session_id:
+        run_tmux('set-window-option', '-t', window_id, '@agent_kit_session', session_id, env=env)
+
+
+def open_seat_window(seat_id, reg, *, session_id='', cwd='', harness='', prompt='', focus=False, env=None):
+    """Ensure a named tmux window exists for `seat_id` and starts the harness inside an interactive shell."""
+    env = os.environ if env is None else env
+    if not in_tmux(env):
+        return {'ok': False, 'error': 'not inside tmux'}
+    entry = reg['seats'].get(seat_id, {})
+    existing = find_seat_window(seat_id, reg, env=env)
+    if existing:
+        tag_window(existing['window_id'], seat_id, session_id, env=env)
+        if focus:
+            run_tmux('select-window', '-t', existing['window_id'], env=env)
+        return {
+            'ok': True,
+            'action': 'existing',
+            'window_id': existing['window_id'],
+            'window_index': existing['window_index'],
+            'window_name': existing['window_name'],
+            'pane_id': existing['pane_id'],
+        }
+    window_name = entry.get('name') or (Path(seat_id[4:]).name if seat_id.startswith('dir:') else seat_id[5:])
+    work_dir = cwd
+    if not work_dir:
+        for candidate in entry.get('scope') or ():
+            if os.path.isdir(candidate):
+                work_dir = candidate
+                break
+    if not work_dir and seat_id.startswith('dir:') and os.path.isdir(seat_id[4:]):
+        work_dir = seat_id[4:]
+    if not work_dir or not os.path.isdir(work_dir):
+        work_dir = os.getcwd()
+    args = ['new-window', '-P', '-F', '#{window_id}\t#{window_index}\t#{pane_id}', '-n', window_name, '-c', work_dir]
+    if not focus:
+        args.insert(1, '-d')
+    p = run_tmux(*args, env=env)
+    if not p or p.returncode != 0 or not p.stdout.strip():
+        return {'ok': False, 'error': (p.stderr.strip() if p else 'tmux new-window failed') or 'tmux new-window failed'}
+    parts = p.stdout.strip().splitlines()[0].split('\t')
+    if len(parts) < 3:
+        return {'ok': False, 'error': f'unexpected tmux output: {p.stdout.strip()}'}
+    win_id, win_idx, pane_id = parts[:3]
+    tag_window(win_id, seat_id, session_id, env=env)
+    cmd = launch_command(seat_id, session_id=session_id, harness=harness, prompt=prompt, env=env)
+    run_tmux('send-keys', '-t', pane_id, '-l', '--', cmd, env=env)
+    run_tmux('send-keys', '-t', pane_id, 'Enter', env=env)
+    return {
+        'ok': True,
+        'action': 'created',
+        'window_id': win_id,
+        'window_index': win_idx,
+        'window_name': window_name,
+        'pane_id': pane_id,
+        'command': cmd,
+    }
+
+
+def select_or_open_seat(seat_id, reg, *, session_id='', cwd='', harness='', prompt='', env=None):
+    """Switch directly to the seat's tmux window, or launch and focus it if not open yet."""
+    return open_seat_window(
+        seat_id, reg, session_id=session_id, cwd=cwd, harness=harness, prompt=prompt, focus=True, env=env
+    )
+
+
+def send_wakeup(pane_id, trigger, *, delay=0.15, env=None):
+    """Send a short single-line trigger to an idle interactive TUI pane and press Enter."""
+    if not pane_id or not trigger:
+        return False
+    clean = ' '.join(str(trigger).splitlines()).strip()
+    if not clean:
+        return False
+    p1 = run_tmux('send-keys', '-t', pane_id, '-l', '--', clean, env=env)
+    if not p1 or p1.returncode != 0:
+        return False
+    if delay > 0:
+        time.sleep(delay)
+    p2 = run_tmux('send-keys', '-t', pane_id, 'Enter', env=env)
+    return bool(p2 and p2.returncode == 0)
+
+
+def set_window_status(window_id, status, badge, *, seat_id='', session_id='', env=None):
+    """Fast single-window badge update for hook events (no process scan or RPC)."""
+    if not window_id or not in_tmux(env):
+        return False
+    color = STATUS_COLORS.get(status, 'colour250')
+    if seat_id:
+        tag_window(window_id, seat_id, session_id, env=env)
+    run_tmux('set-window-option', '-t', window_id, '@agent_kit_status', status, env=env)
+    run_tmux('set-window-option', '-t', window_id, '@agent_kit_badge', badge, env=env)
+    run_tmux('set-window-option', '-t', window_id, '@agent_kit_color', color, env=env)
+    return True
+
+
+def sync_status_badges(snapshot, *, env=None):
+    """Write live @agent_kit_seat / @agent_kit_status / @agent_kit_badge options to mapped tmux windows."""
+    if not in_tmux(env):
+        return 0
+    count = 0
+    for row in snapshot.get('seats') or ():
+        win = row.get('tmux')
+        if not win or not win.get('window_id'):
+            continue
+        if set_window_status(
+            win['window_id'],
+            row.get('status', 'idle'),
+            row.get('badge', ''),
+            seat_id=row['id'],
+            session_id=row.get('session_id', ''),
+            env=env,
+        ):
+            count += 1
+    return count
+
+
+def install_tmux_ui(*, env=None):
+    """Configure tmux status bar badges, prefix+g popup shortcut, and clickable status-right button."""
+    if not in_tmux(env):
+        return False, 'not inside tmux'
+    ak = str(store.REPO / 'bin' / 'agent-kit')
+    popup_cmd = f'{shlex.quote(ak)} org --tui --close-on-select'
+    # Avoid unescaped commas inside #{?cond,true,false} and keep legibility on any status-style theme.
+    win_fmt = '#I:#W#{?@agent_kit_badge, #{@agent_kit_badge},}#{?window_flags,#{window_flags}, }'
+    run_tmux('set-option', '-g', 'mouse', 'on', env=env)
+    run_tmux('set-option', '-gw', 'window-status-format', win_fmt, env=env)
+    run_tmux('set-option', '-gw', 'window-status-current-format', win_fmt, env=env)
+    run_tmux(
+        'bind-key', 'g',
+        'display-popup', '-E', '-w', '85%', '-h', '80%', '-T', ' agent-kit 协作图 ',
+        popup_cmd,
+        env=env,
+    )
+    run_tmux(
+        'bind-key', 'G',
+        'run-shell', '-b', f'{shlex.quote(ak)} org --sidebar',
+        env=env,
+    )
+    # Place clickable [协作图] chip at the rightmost end of status-right so narrow clients never clip it.
+    cur = run_tmux('show-option', '-gqv', 'status-right', env=env)
+    right = cur.stdout.strip() if cur and cur.returncode == 0 else ''
+    old_prefix = '#[bg=colour24,fg=colour255,bold] [协作图] #[default]'
+    if old_prefix in right:
+        right = right.replace(old_prefix, '').strip()
+    chip = '#[bg=colour24,fg=colour255,bold] [协作图] #[pop-default]'
+    if '[协作图]' not in right:
+        base = right or '%H:%M %d-%b-%y'
+        new_right = f'{base} {chip}'
+        run_tmux('set-option', '-g', 'status-right-length', '80', env=env)
+        run_tmux('set-option', '-g', 'status-right', new_right, env=env)
+    run_tmux(
+        'bind-key', '-T', 'root', 'MouseDown1StatusRight',
+        'display-popup', '-E', '-w', '85%', '-h', '80%', '-T', ' agent-kit 协作图 ',
+        popup_cmd,
+        env=env,
+    )
+    return True, 'ok'
