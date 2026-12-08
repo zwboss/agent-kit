@@ -369,10 +369,13 @@ def open_seat_window(seat_id, reg, *, session_id='', cwd='', harness='', prompt=
 
 
 def select_or_open_seat(seat_id, reg, *, session_id='', cwd='', harness='', prompt='', env=None):
-    """Switch directly to the seat's tmux window, or launch and focus it if not open yet."""
-    return open_seat_window(
+    """Switch directly to the seat's tmux window (focusing its main harness pane), or launch and focus it."""
+    res = open_seat_window(
         seat_id, reg, session_id=session_id, cwd=cwd, harness=harness, prompt=prompt, focus=True, env=env
     )
+    if res.get('ok') and res.get('pane_id'):
+        run_tmux('select-pane', '-t', res['pane_id'], env=env)
+    return res
 
 
 def send_wakeup(pane_id, trigger, *, delay=0.15, env=None):

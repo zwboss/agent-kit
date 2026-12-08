@@ -448,6 +448,41 @@ def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, pause
     }
 
 
+SNAPSHOT_CACHE = 'org-snapshot.json'
+
+
+def invalidate_org_snapshot():
+    """Remove the shared live org snapshot cache so sidebars pick up changes immediately."""
+    try:
+        store.state(SNAPSHOT_CACHE).unlink()
+    except OSError:
+        pass
+
+
+def cached_org_snapshot(*, max_age=2.0, force=False, env=None, include_tmux=True):
+    """Return a shared recent org snapshot to keep multi-window sidebars fast and low-CPU."""
+    from . import tmux as tmux_mod
+
+    path = store.state(SNAPSHOT_CACHE)
+    if not force and max_age > 0 and path.is_file():
+        try:
+            age = time.time() - path.stat().st_mtime
+            if 0 <= age < max_age:
+                data = store.read_json(path, {})
+                if isinstance(data, dict) and isinstance(data.get('seats'), list):
+                    return data, False
+        except OSError:
+            pass
+    snap = collect_org_snapshot(env=env, include_tmux=include_tmux)
+    try:
+        store.write_json(path, snap, within=store.state())
+    except OSError:
+        pass
+    if include_tmux and snap.get('in_tmux'):
+        tmux_mod.sync_status_badges(snap, env=env)
+    return snap, True
+
+
 def collect_org_snapshot(*, env=None, include_tmux=True):
     """Build the complete live org hierarchy, per-seat statuses, tmux mappings, and recent flows."""
     from . import tmux as tmux_mod

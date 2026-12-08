@@ -195,13 +195,22 @@ def _filter_rows(rows, active_only):
 
 def _open_seat(row, *, focus=True, env=None):
     reg = seats.registry(cache_import=False)
-    res = tmux.open_seat_window(
-        row['id'],
-        reg,
-        session_id=row.get('session_id', ''),
-        focus=focus,
-        env=env,
-    )
+    if focus:
+        res = tmux.select_or_open_seat(
+            row['id'],
+            reg,
+            session_id=row.get('session_id', ''),
+            env=env,
+        )
+    else:
+        res = tmux.open_seat_window(
+            row['id'],
+            reg,
+            session_id=row.get('session_id', ''),
+            focus=False,
+            env=env,
+        )
+    antigravity_api.invalidate_org_snapshot()
     return res
 
 
@@ -231,30 +240,37 @@ def run_tui(*, close_on_select=False, compact=False, refresh_s=2.0, env=None):
             curses.init_pair(8, curses.COLOR_BLACK, curses.COLOR_WHITE)
 
         selected_id = ''
+        manual_select = False
         active_only = False
         toast = ''
         toast_until = 0.0
         snap = None
         last_refresh = 0.0
 
-        def refresh_now():
+        def refresh_now(*, force=False):
             nonlocal snap, last_refresh
-            snap = antigravity_api.collect_org_snapshot(env=env, include_tmux=True)
+            if compact:
+                snap, _ = antigravity_api.cached_org_snapshot(
+                    max_age=refresh_s, force=force, env=env, include_tmux=True
+                )
+            else:
+                snap = antigravity_api.collect_org_snapshot(env=env, include_tmux=True)
+                if snap.get('in_tmux'):
+                    tmux.sync_status_badges(snap, env=env)
             last_refresh = time.time()
-            if snap.get('in_tmux'):
-                tmux.sync_status_badges(snap, env=env)
 
         def set_toast(msg):
             nonlocal toast, toast_until
             toast = msg
             toast_until = time.time() + 4.0
 
-        refresh_now()
+        refresh_now(force=not compact)
 
         while True:
-            if time.time() - last_refresh >= refresh_s:
-                refresh_now()
-            stdscr.timeout(max(250, int(refresh_s * 1000)))
+            poll_ms = 500 if compact else max(250, int(refresh_s * 1000))
+            if time.time() - last_refresh >= (0.5 if compact else refresh_s):
+                refresh_now(force=False)
+            stdscr.timeout(poll_ms)
             stdscr.erase()
             max_y, max_x = stdscr.getmaxyx()
             hitboxes = []
@@ -262,6 +278,10 @@ def run_tui(*, close_on_select=False, compact=False, refresh_s=2.0, env=None):
             all_rows = snap.get('seats') or []
             rows = _filter_rows(all_rows, active_only)
             ids = [r['id'] for r in rows]
+            if compact and not manual_select:
+                active_row = next((r for r in rows if (r.get('tmux') or {}).get('active')), None)
+                if active_row:
+                    selected_id = active_row['id']
             if selected_id in ids:
                 sel_idx = ids.index(selected_id)
             else:
@@ -478,10 +498,12 @@ def run_tui(*, close_on_select=False, compact=False, refresh_s=2.0, env=None):
                 if rows:
                     sel_idx = (sel_idx - 1) % len(rows)
                     selected_id = rows[sel_idx]['id']
+                    manual_select = True
             elif ch in (curses.KEY_DOWN, ord('j')):
                 if rows:
                     sel_idx = (sel_idx + 1) % len(rows)
                     selected_id = rows[sel_idx]['id']
+                    manual_select = True
             elif ch in (10, 13, curses.KEY_ENTER, ord(' ')):
                 action, payload = 'open_focus', sel_idx
             elif ch in (ord('o'), ord('O')):
@@ -510,21 +532,22 @@ def run_tui(*, close_on_select=False, compact=False, refresh_s=2.0, env=None):
 
             if action == 'quit':
                 if compact and snap.get('in_tmux'):
-                    tmux.run_tmux('set-hook', '-gu', 'session-window-changed', env=env)
+                    launch_sidebar(mode='off', env=env)
                 return 0
             elif action == 'refresh':
-                refresh_now()
+                refresh_now(force=True)
                 set_toast('已刷新状态')
             elif action == 'toggle_filter':
                 active_only = not active_only
                 set_toast('已切换为仅看运行中/待确认/未读席位' if active_only else '已显示全部席位')
             elif action == 'sync_tmux':
-                refresh_now()
+                refresh_now(force=True)
                 n = tmux.sync_status_badges(snap, env=env)
                 set_toast(t('org.tmux-synced', n=n))
             elif action in ('select_seat', 'open_focus', 'open_bg') and rows and payload is not None and 0 <= payload < len(rows):
                 target = rows[payload]
                 selected_id = target['id']
+                manual_select = False
                 focus = action != 'open_bg'
                 if not snap.get('in_tmux'):
                     set_toast(t('org.not-in-tmux'))
@@ -533,11 +556,13 @@ def run_tui(*, close_on_select=False, compact=False, refresh_s=2.0, env=None):
                 if not res.get('ok'):
                     set_toast(t('seat.tmux-failed', err=res.get('error', 'unknown')))
                 else:
-                    refresh_now()
                     if focus and close_on_select:
                         return 0
                     if focus and compact:
+                        # If target window was newly created without a pinned sidebar, attach one in background.
                         attach_sidebar_to_active_window(env=env)
+                    else:
+                        refresh_now(force=True)
                     key = 'seat.tmux-existing' if res.get('action') == 'existing' else 'seat.tmux-opened'
                     set_toast(t(key, window=res['window_name'], index=res['window_index'], cmd=res.get('command', '')))
             elif action == 'dispatch' and rows and payload is not None and 0 <= payload < len(rows):
@@ -604,48 +629,68 @@ def _find_sidebar_panes(env=None):
     return out
 
 
-def _active_window_info(env=None):
-    """Return (window_id, window_width, is_org_window) for the currently active window in the session."""
+def _all_windows_info(env=None):
+    """Return list of (window_id, active, width, is_org_window) for windows in current session."""
     p = tmux.run_tmux(
         'list-windows', '-F', '#{window_id}\t#{window_active}\t#{window_width}\t#{@agent_kit_org_window}',
         env=env,
     )
     if not p or p.returncode != 0:
-        return '', 0, False
+        return []
+    out = []
     for line in p.stdout.splitlines():
         parts = line.split('\t')
-        if len(parts) >= 4 and parts[1] == '1':
+        if len(parts) >= 4:
             w = int(parts[2]) if parts[2].isdigit() else 0
-            return parts[0], w, parts[3] == '1'
-    return '', 0, False
+            out.append((parts[0], parts[1] == '1', w, parts[3] == '1'))
+    return out
+
+
+def _sidebar_width_setting(env=None, default=34):
+    p = tmux.run_tmux('show-option', '-qv', '@agent_kit_sidebar_width', env=env)
+    val = p.stdout.strip() if p and p.returncode == 0 else ''
+    return max(24, int(val)) if val.isdigit() else max(24, int(default))
+
+
+def _ensure_sidebar_on_window(win_id, width, *, env=None):
+    """Create a pinned left sidebar pane on `win_id` if it does not already have one."""
+    ak = str(store.REPO / 'bin' / 'agent-kit')
+    cmd = f'{shlex.quote(ak)} org --tui --compact'
+    p = tmux.run_tmux(
+        'split-window', '-h', '-b', '-d', '-l', str(width),
+        '-t', win_id, '-P', '-F', '#{pane_id}',
+        cmd,
+        env=env,
+    )
+    if not p or p.returncode != 0 or not p.stdout.strip():
+        return ''
+    pane_id = p.stdout.strip().splitlines()[0]
+    tmux.run_tmux('set-option', '-p', '-t', pane_id, '@agent_kit_org_sidebar', '1', env=env)
+    tmux.run_tmux('set-option', '-p', '-t', pane_id, '@agent_kit_sidebar_width', str(width), env=env)
+    return pane_id
 
 
 def attach_sidebar_to_active_window(*, width=None, env=None):
-    """Move the single persistent sidebar pane to the left edge of the currently active tmux window."""
+    """Ensure any window missing a pinned sidebar gets one when persistent sidebar mode is enabled."""
     env = os.environ if env is None else env
     if not tmux.in_tmux(env):
         return 0
-    panes = _find_sidebar_panes(env=env)
-    if not panes:
-        tmux.run_tmux('set-hook', '-gu', 'session-window-changed', env=env)
+    enabled = tmux.run_tmux('show-option', '-qv', '@agent_kit_sidebar_enabled', env=env)
+    if not enabled or enabled.returncode != 0 or enabled.stdout.strip() != '1':
         return 0
-    sb_win, sb_pane, sb_width = panes[0]
-    target_width = max(24, int(width)) if width else sb_width
-    active_win, win_w, is_org_win = _active_window_info(env=env)
-    if not active_win or active_win == sb_win or is_org_win:
-        return 0
-    if win_w and win_w < target_width + 36:
-        return 0
-    tmux.run_tmux(
-        'join-pane', '-h', '-b', '-d', '-l', str(target_width),
-        '-s', sb_pane, '-t', active_win,
-        env=env,
-    )
+    target_width = max(24, int(width)) if width else _sidebar_width_setting(env=env)
+    existing_wins = {win_id for win_id, _, _ in _find_sidebar_panes(env=env)}
+    for win_id, _, win_w, is_org_win in _all_windows_info(env=env):
+        if is_org_win or win_id in existing_wins:
+            continue
+        if win_w and win_w < target_width + 36:
+            continue
+        _ensure_sidebar_on_window(win_id, target_width, env=env)
     return 0
 
 
 def launch_sidebar(*, width=34, mode='toggle', env=None):
-    """Open, close, or toggle a persistent compact collaboration-graph sidebar pinned across tmux windows."""
+    """Open, close, or toggle a stationary compact sidebar pinned on every tmux window (zero-flash switching)."""
     env = os.environ if env is None else env
     if not tmux.in_tmux(env):
         print(t('org.not-in-tmux'), file=sys.stderr)
@@ -654,33 +699,33 @@ def launch_sidebar(*, width=34, mode='toggle', env=None):
     ak = str(store.REPO / 'bin' / 'agent-kit')
     follow_cmd = f'{shlex.quote(ak)} org --follow-sidebar'
     existing = _find_sidebar_panes(env=env)
-    if mode == 'off':
+
+    def turn_off():
+        tmux.run_tmux('set-option', '-u', '@agent_kit_sidebar_enabled', env=env)
         tmux.run_tmux('set-hook', '-gu', 'session-window-changed', env=env)
+        tmux.run_tmux('set-hook', '-gu', 'after-new-window', env=env)
         for _, pid, _ in existing:
             tmux.run_tmux('kill-pane', '-t', pid, env=env)
         return 0
-    if existing:
-        if mode == 'toggle':
-            tmux.run_tmux('set-hook', '-gu', 'session-window-changed', env=env)
-            for _, pid, _ in existing:
-                tmux.run_tmux('kill-pane', '-t', pid, env=env)
-            return 0
-        # mode == 'on': ensure hook is active and attach to current window.
-        tmux.run_tmux('set-hook', '-g', 'session-window-changed', f'run-shell -b "{follow_cmd}"', env=env)
-        return attach_sidebar_to_active_window(width=width, env=env)
-    cmd = f'{shlex.quote(ak)} org --tui --compact'
-    active_win, _, _ = _active_window_info(env=env)
-    args = ['split-window', '-h', '-b', '-d', '-l', str(width), '-P', '-F', '#{pane_id}']
-    if active_win:
-        args.extend(['-t', active_win])
-    args.append(cmd)
-    p = tmux.run_tmux(*args, env=env)
-    if not p or p.returncode != 0 or not p.stdout.strip():
-        return 1
-    pane_id = p.stdout.strip().splitlines()[0]
-    tmux.run_tmux('set-option', '-p', '-t', pane_id, '@agent_kit_org_sidebar', '1', env=env)
-    tmux.run_tmux('set-option', '-p', '-t', pane_id, '@agent_kit_sidebar_width', str(width), env=env)
-    tmux.run_tmux('set-hook', '-g', 'session-window-changed', f'run-shell -b "{follow_cmd}"', env=env)
+
+    if mode == 'off':
+        return turn_off()
+    if existing and mode == 'toggle':
+        return turn_off()
+
+    tmux.run_tmux('set-option', '@agent_kit_sidebar_enabled', '1', env=env)
+    tmux.run_tmux('set-option', '@agent_kit_sidebar_width', str(width), env=env)
+    # Remove any old window-switch moving hook; only attach to newly created windows.
+    tmux.run_tmux('set-hook', '-gu', 'session-window-changed', env=env)
+    tmux.run_tmux('set-hook', '-g', 'after-new-window', f'run-shell -b "{follow_cmd}"', env=env)
+
+    existing_wins = {win_id for win_id, _, _ in existing}
+    for win_id, _, win_w, is_org_win in _all_windows_info(env=env):
+        if is_org_win or win_id in existing_wins:
+            continue
+        if win_w and win_w < width + 36:
+            continue
+        _ensure_sidebar_on_window(win_id, width, env=env)
     return 0
 
 
