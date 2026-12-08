@@ -1196,27 +1196,98 @@ def run_it_yourself(e, ctx):
                 return t('rule.run-it-yourself', command=command[:80])
 
 
-def standing_instruction(said):
-    """The standing-instruction word in a user message, unless the sentence it sits in is a question."""
-    pat = config.policy().get('patterns', {}).get('standing') or r'$^'
+NORM_LANDING = re.compile(
+    r'(?:落(?:成|到|进)?|写(?:成|进)|沉淀[成为]|固化[成为]|定[成为]|做成|收进|纳入|加[个条]|补一条|提个|设为|作为)'
+    r'(?:全局|领域|长期|默认)?规范|(?:落[成到]|写[成进]|固化[成为])(?:全局|领域|长期|默认)?规则|'
+    r'(?:加[个条]|补一条|提个)(?:全局|领域|长期|默认|行为|守卫|代码)规则|立个?规矩|加[个条]\s*(?:守卫)?hook(?![a-z0-9_-])|'
+    r'\b(?:make|turn|save|add|codify|record)\b[^.!?\n]{0,30}\b'
+    r'(?:norm|standing rule|guard rule|as (?:a |the )?rule|(?:this|that|it) a rule)\b', re.I)
+NORM_SENTENCE = re.compile(r'[^。！？.!?\n]+[。！？.!?]?')
+TECHNICAL_RULE = re.compile(
+    r'质量(?:监控|检查)?|数据监控|灰度|限流|路由|过滤|校验|风控|SQL|'
+    r'\b(?:validation|routing|rate[ -]limit(?:ing)?|filtering|monitoring|risk[ -]control|data quality)\b', re.I)
+BARE_RULE = re.compile(r'规则$|(?<!standing )(?<!guard )\brule$', re.I)
+NORM_META_QUESTION = re.compile(r'(?:怎么|如何|怎样|为什么|为啥)[^，,]{0,30}$|\b(?:how|why)\b[^,]{0,40}$', re.I)
+NORM_POLITE_REQUEST = re.compile(
+    r'^(?:请|麻烦|把|将)|(?:能不能|能否|可不可以|可以[把将])[^，,]{0,24}$|'
+    r'^(?:(?:can|could|would|will) you\s*)?(?:please\s*)?$', re.I)
+NORM_NEGATION = re.compile(
+    r'(?:^|[，,])\s*(?:请(?:你|您)?)?(?:不用|无需|不必|不要|别)[^，,]{0,24}$|'
+    r"\b(?:do not|don['’]t|never)\s+$", re.I)
+
+
+def norm_landing_request(said):
+    """Find an explicit request to land a norm or guard in the user's own message."""
+    if not said or said.lstrip().startswith('<'):
+        return ''
+    for part in NORM_SENTENCE.finditer(said):
+        sentence = part[0].strip()
+        for match in NORM_LANDING.finditer(sentence):
+            prefix = sentence[:match.start()]
+            if NORM_META_QUESTION.search(prefix) or NORM_NEGATION.search(prefix):
+                continue
+            if is_question(sentence) and not (
+                    NORM_POLITE_REQUEST.search(prefix)
+                    or re.fullmatch(r'\s*(?:好吗|行吗|可以吗)[?？。]?', sentence[match.end():])):
+                continue
+            if not (BARE_RULE.search(match[0]) and TECHNICAL_RULE.search(sentence)):
+                return match[0]
+    return ''
+
+
+def fuzzy_standing_instruction(said, *, self_test=False):
+    policy = config.default_policy() if self_test else config.policy()
+    pat = policy.get('patterns', {}).get('standing') or r'$^'
     for m in re.finditer(pat, said, re.I):
-        if not is_question(sentence_at(said, m.start(), m.end())):
+        # Explicit phrases have their own sentence checks, even when the policy also lists them.
+        if not NORM_LANDING.fullmatch(m[0]) and not is_question(sentence_at(said, m.start(), m.end())):
             return m.group(0)
     return ''
 
 
+def standing_instruction(said):
+    """The standing-instruction phrase in a user message."""
+    return norm_landing_request(said) or fuzzy_standing_instruction(said)
+
+
+def norm_landing_role(ctx):
+    from . import seats
+    if ctx.get('governance') or ctx.get('tier', 0) == 0:
+        return 'direct'
+    registry = ctx.get('registry') or {'seats': {}}
+    if seats.lead_domain(ctx.get('seat', ''), ctx.get('session', ''), registry):
+        return 'lead'
+    return 'work'
+
+
+def norm_landing_message(ctx, role):
+    target = ' --target domain' if ctx.get('domain') else ''
+    return t(f'rule.norm-landing-{role}', target=target)
+
+
+def norm_landing_guide(e, ctx):
+    if norm_landing_request(e.get('prompt')):
+        return norm_landing_message(ctx, norm_landing_role(ctx))
+
+
 def rule_landed(e, ctx):
     st = ctx.get('state') or {}
-    said = st.get('prompt', '') or e.get('prompt', '')
+    said = st.get('prompt') or e.get('prompt') or ''
     said = re.sub(r'<[a-z-]+[^>]*>.*?</[a-z-]+>', ' ', said, flags=re.S)
-    if not said.strip() or said.lstrip().startswith('<') or len(said) > 600:
+    if not said.strip() or said.lstrip().startswith('<') or st.get('proposed'):
         return None
-    word = standing_instruction(said)
-    if not word or st.get('touched_durable') or st.get('proposed'):
+    explicit = norm_landing_request(said)
+    word = explicit or (len(said) <= 600 and fuzzy_standing_instruction(said, self_test=ctx.get('self_test')))
+    if not word or re.search(r'不用落到文件|not a standing rule|already covered by', e.get('reply', ''), re.I):
         return None
-    if re.search(r'不用落到文件|not a standing rule|already covered by', e.get('reply', ''), re.I):
-        return None
-    return t('rule.rule-landed', word=word)
+    if explicit:
+        role = norm_landing_role(ctx)
+        if role == 'work':
+            return t('rule.rule-landed-work', guide=norm_landing_message(ctx, role))
+        if not st.get('touched_durable'):
+            return norm_landing_message(ctx, role)
+    elif not st.get('touched_durable'):
+        return t('rule.rule-landed', word=word)
 
 
 def cjk_share(text):
@@ -1374,14 +1445,25 @@ RULES = [
                   ({'event': 'turn_stop', 'reply': 'Usage: Run `make test`.'}, 'pass'),
                   ({'event': 'turn_stop', 'reply': 'I ran `make test`.'}, 'pass'),
                   ({'event': 'turn_stop', 'reply': '> Run `make test`.'}, 'pass')]),
+    Rule('AK-norm-landing-guide', ['user_turn'], norm_landing_guide, action='remind', norm='norm.seed-phrase',
+        fields=F(reversible='yes', evidence='work windows keep norm requests only in their own memory',
+                 detect='explicit norm or guard requests and the current window role'), examples=[
+        ({'event': 'user_turn', 'prompt': '能不能把这个落成规范？', 'tier': 1, 'governance': False}, 'block'),
+        ({'event': 'user_turn', 'prompt': 'Make this a norm.'}, 'block'),
+        ({'event': 'user_turn', 'prompt': '给数据质量校验加个规则。'}, 'pass'),
+        ({'event': 'user_turn', 'prompt': '怎么落成规范？'}, 'pass')]),
     Rule('AK-rule-landed', ['turn_stop'], rule_landed, norm='norm.seed-phrase', fields=F(
         reversible='yes, but the instruction lives only in this conversation', evidence='standing instructions forgotten after a restart',
-        detect='standing-instruction words in a user sentence that is not a question, nothing durable written this turn'),
+        detect='standing instruction without a durable change, or explicit norm request without a proposal from a work window'),
         examples=[({'event': 'turn_stop', 'reply': 'ok', 'state': {'prompt': '以后每次提交前都要跑测试'}}, 'block'),
                   ({'event': 'turn_stop', 'reply': 'ok', 'state': {'prompt': 'from now on always run the tests first'}}, 'block'),
                   ({'event': 'turn_stop', 'reply': 'ok', 'state': {'prompt': '这里每次都要重编吗？'}}, 'pass'),
                   ({'event': 'turn_stop', 'reply': 'ok', 'state': {'prompt': 'why does this always fail'}}, 'pass'),
-                  ({'event': 'turn_stop', 'reply': 'ok', 'state': {'prompt': '以后都要跑测试', 'touched_durable': True}}, 'pass')]),
+                  ({'event': 'turn_stop', 'reply': 'ok', 'state': {'prompt': '以后都要跑测试', 'touched_durable': True}}, 'pass'),
+                  ({'event': 'turn_stop', 'tier': 1, 'governance': False,
+                    'state': {'prompt': '把这个落成规范', 'touched_durable': True}}, 'block'),
+                  ({'event': 'turn_stop', 'tier': 1, 'governance': False,
+                    'state': {'prompt': '把这个落成规范', 'proposed': True}}, 'pass')]),
     Rule('AK-reply-language', ['turn_stop'], reply_language, fields=F(
         reversible='yes', evidence='final replies drifted to English after long autonomous work',
         detect='share of CJK letters in the final reply, code, paths and identifiers left out'),
