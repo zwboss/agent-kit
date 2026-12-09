@@ -211,6 +211,28 @@ as a trial until you confirm that version. Optional packs add ready-made rules: 
 staged secrets, no `curl | sh`, confirm CI after pushing), `"research"` (raw data is read-only,
 claims name their result files), `"ops"` (production commands only from the window holding the ops permission).
 
+The `multi-window` pack requires a reuse check before creating a conversation or seat, caps the
+number of work seats per lead, and asks for wake-up evidence when handing work to an existing window.
+For a shell command, provide `AGENT_KIT_REUSE_CHECKED` with a reason of at least eight characters.
+For an MCP conversation call, include `reuse_reason`, `reuse_checked`, or `AGENT_KIT_REUSE_CHECKED`
+in its arguments. If the tool does not accept such an argument, use `agentapi new-conversation` with
+the shell variable instead.
+The `codex-collab` pack routes backend edits from Antigravity to Codex, reminds Antigravity to use
+Codex for browser tasks, and checks the model on `codex-task start` for implementation and review.
+Enable both in `policy.json` as shown below. The seat limit and model names shown are the defaults.
+You can override each setting independently.
+
+```json
+{
+  "packs": ["multi-window", "codex-collab"],
+  "max_l3_per_lead": 4,
+  "codex_collab": {
+    "work_model": "gpt-6.2-astra",
+    "review_model": "gpt-6.2-sol"
+  }
+}
+```
+
 The coding pack's `AK-push-ci` records updated branches and their head SHAs after a successful push.
 Push calls with incomplete tool results or unresolved targets, including pushes over SSH, remain pending.
 At the end of the turn it queries the destination repository's GitHub Actions for that branch and SHA,

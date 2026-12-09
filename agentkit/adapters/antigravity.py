@@ -17,6 +17,25 @@ PATH_KEYS = ('TargetFile', 'AbsolutePath', 'FilePath', 'Path', 'File', 'file_pat
 TEXT_KEYS = ('CodeContent', 'ReplacementContent', 'Replacement', 'Content', 'content', 'new_string')
 
 
+def conversation_reuse_reason(args):
+    """Read a reuse reason from a conversation call's arguments or nested arguments."""
+    if not isinstance(args, dict):
+        return ''
+    payloads = [args]
+    for key in ('Arguments', 'arguments', 'ToolArgs', 'toolArgs', 'tool_arguments'):
+        nested = args.get(key)
+        if isinstance(nested, str):
+            try:
+                nested = json.loads(nested)
+            except ValueError:
+                continue
+        if isinstance(nested, dict):
+            payloads.append(nested)
+    reasons = [value for payload in payloads for key in ('reuse_reason', 'reuse_checked', 'AGENT_KIT_REUSE_CHECKED')
+               if isinstance((value := payload.get(key)), str)]
+    return max(reasons, key=lambda reason: len(reason.strip()), default='')
+
+
 def to_tool(call):
     call = call or {}
     name = call.get('name', '')
@@ -40,7 +59,15 @@ def to_tool(call):
         return tl
     if re.search(r'view|read|list|grep|find|search', name):
         return tool(name, 'read', paths=paths)
-    return tool(name, 'other', paths=paths, text=json.dumps(args, ensure_ascii=False)[:2000])
+    tl = tool(name, 'other', paths=paths, text=json.dumps(args, ensure_ascii=False)[:2000])
+    # Routing fields remain available even when a long prompt truncates the text preview.
+    if name in ('invoke_subagent', 'call_mcp_tool', 'ConversationService/CreateConversation'):
+        keys = ('TypeName',) if name == 'invoke_subagent' else (
+            'ServerName', 'ToolName', 'MethodName', 'method', 'methodName')
+        tl['args'] = {k: args[k] for k in keys if isinstance(args.get(k), str)}
+        if name != 'invoke_subagent' and (reason := conversation_reuse_reason(args)):
+            tl['args']['reuse_reason'] = reason
+    return tl
 
 
 def last_reply(transcript):

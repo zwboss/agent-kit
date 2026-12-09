@@ -2,7 +2,7 @@
 
 config.json holds machine settings the installer writes (language, harnesses, daily time). policy.json is
 the user's personal policy: only the governance session changes it. Packs are optional bundles of rules
-shipped with the plugin (policy/packs/*.json) that a user switches on by name.
+shipped with the plugin (policy/packs/<name>/) that a user switches on by name.
 """
 import json
 import os
@@ -168,8 +168,33 @@ def default_policy():
     return json.loads(DEFAULT_POLICY.read_text())
 
 
+def pack_dirs(names, warnings=None):
+    """Only immediate, installed pack directories can contribute settings or executable rules."""
+    from .i18n import t
+    if not isinstance(names, list):
+        if warnings is not None:
+            warnings.append(t('policy.bad-pack-list'))
+        return
+    seen = set()
+    for index, name in enumerate(names):
+        if isinstance(name, str) and name and name not in ('.', '..') and Path(name).name == name:
+            directory = PACKS / name
+            try:
+                installed = not directory.is_symlink() and directory.is_dir()
+            except (OSError, ValueError):
+                installed = False
+            if installed:
+                if name not in seen:
+                    seen.add(name)
+                    yield directory
+                continue
+        if warnings is not None:
+            warnings.append(t('policy.bad-pack-entry', index=index))
+
+
 def policy():
     """Default policy, then each enabled pack, then the user's policy.json; later wins, rule lists add up."""
+    from .i18n import t
     user_file = Path(PREVIEW['dir']) / 'policy.json' if PREVIEW.get('dir') else store.path('policy.json')
     try:
         mtime = user_file.stat().st_mtime_ns
@@ -179,14 +204,27 @@ def policy():
     if _cache.get('key') == key:
         return _cache['value']
     defaults = default_policy()
+    # These optional containers need a known type even before a pack supplies them.
+    container_types = {'rule_overrides': dict, 'codex_collab': dict, 'rules': list}
+    container_types.update({k: type(v) for k, v in defaults.items() if isinstance(v, (dict, list))})
     merged = defaults
     warnings = []
     override_ids = set()
     user = user_policy(user_file, warnings)
-    for name in user.get('packs', merged.get('packs', [])):
-        settings = PACKS / name / 'settings.json'
-        if settings.exists():
-            merged = _merge(merged, validated_overrides(json.loads(settings.read_text()), warnings, override_ids))
+    for directory in pack_dirs(user.get('packs', merged.get('packs', [])), warnings):
+        settings = directory / 'settings.json'
+        try:
+            values = decode_policy(settings.read_text())
+            for field, expected in container_types.items():
+                if field in values and not isinstance(values[field], expected):
+                    warnings.append(t('policy.bad-pack-field', pack=directory.name,
+                                      key=field, expected=expected.__name__))
+                    del values[field]
+            merged = _merge(merged, validated_overrides(values, warnings, override_ids))
+        except FileNotFoundError:
+            pass  # packs can ship rules without settings
+        except (OSError, ValueError, TypeError) as exc:
+            warnings.append(t('policy.bad-pack-settings', pack=directory.name, err=str(exc)[:200]))
     merged, regex_warnings = validated_patterns(_merge(merged, validated_overrides(user, warnings, override_ids)), defaults)
     _cache.update(key=key, value=merged, warnings=warnings + regex_warnings, override_ids=frozenset(override_ids))
     return merged

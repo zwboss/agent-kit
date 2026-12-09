@@ -671,7 +671,7 @@ def prompt_flags(s, ctx, said):
     return flags
 
 
-def ci_tool_key(e):
+def shell_tool_key(e):
     tool = e['tool']
     return e.get('tool_use_id') or hashlib.sha256((e['cwd'] + '\0' + tool['command']).encode()).hexdigest()
 
@@ -685,10 +685,16 @@ def on_before_tool(e, s, ctx):
     blocks, reminders, trials = rules.run(e, ctx)
     if not blocks and tl.get('kind') == 'shell' and tl.get('name') != 'Monitor':
         from . import shell
+        prompt = re.sub(r'<[a-z-]+[^>]*>.*?</[a-z-]+>', ' ', s.get('prompt', ''), flags=re.S)
+        if builtin.norm_landing_request(prompt):
+            s['rule_write_snapshots'][shell_tool_key(e)] = {
+                'started': s['tool_started'],
+                'files': {str(p): file_signature(p) for p in writable(ctx)
+                          if (store.rel(p) or '').startswith('rules/') or memory.store_of(p) is not None}}
         if shell.pushes(tl.get('command', '')):
-            s['push_started'][ci_tool_key(e)] = {'at': s['tool_started'], 'runs': s.get('ci_seen_runs', [])}
+            s['push_started'][shell_tool_key(e)] = {'at': s['tool_started'], 'runs': s.get('ci_seen_runs', [])}
         elif ci.checks(tl.get('command', '')):
-            s['ci_check_started'][ci_tool_key(e)] = s['tool_started']
+            s['ci_check_started'][shell_tool_key(e)] = s['tool_started']
     for rule, msg in blocks:
         rules.log_block(e, ctx, rule, 'block', msg)
     for rule, msg in reminders:
@@ -743,6 +749,14 @@ def writable(ctx):
         files += sorted(d.glob('*.py')) if d.exists() else []
     files += norms.project_files(ctx['project'])
     return files
+
+
+def file_signature(path):
+    try:
+        stat = Path(path).stat()
+        return [stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino]
+    except OSError:
+        return None
 
 
 def changed_since(since, ctx):
@@ -842,7 +856,7 @@ def record_ci_tool(e, s, ctx):
     ctx['shell_cwd'] = tl.get('workdir') or ctx['cwd']
     pushes, updated, unchanged, exact = ci.observed_pushes(command, ctx['shell_cwd'], exit_code, ctx['response'])
     ctx['pushed_repos'] = [root for _, root, _, _ in pushes]
-    key = ci_tool_key(e)
+    key = shell_tool_key(e)
     before = s['push_started'].pop(key, {})
     pushed_now = ci.record_pushes(s, pushes, updated, unchanged, before, exact=exact)
     if pushed_now and s.get('j'):
@@ -876,12 +890,15 @@ def on_after_tool(e, s, ctx):
     extra_reads = builtin.extra_reads()
     shell_work = any(not shell.simple_read_only(c, extra_reads) for c in ran)
     work_observed = execution_confirmed and (tl.get('kind') == 'write' or any(work_command(c, extra_reads) for c in ran))
+    snapshot = s['rule_write_snapshots'].pop(shell_tool_key(e), {}) if tl.get('kind') == 'shell' else {}
     if shell_work:
+        ctx['rule_files_before'] = snapshot.get('files')
         ctx['command'] = tl.get('command', '').replace('~', str(Path.home())).replace('$AGENT_KIT_HOME', str(store.home()))
         ctx['by_agent_kit'] = bool(ran) and all(c.name == 'agent-kit' and not c.opaque and not c.redirects or
                                                 shell.simple_read_only(c) for c in ran) and \
             any(c.name == 'agent-kit' for c in ran)
-        paths += [p for p in changed_since(s.get('tool_started') or time.time(), ctx) if p not in paths]
+        started = snapshot.get('started') or s.get('tool_started') or time.time()
+        paths += [p for p in changed_since(started, ctx) if p not in paths]
         for command, cwd in walked:
             # Moving a rule can preserve its mtime, so inspect named writes even when no timestamp changed.
             for path in shell.touched(command, cwd)[0]:
@@ -908,7 +925,8 @@ def on_after_tool(e, s, ctx):
         record_turn_progress(s, ctx, 'did_work')
     if tl.get('kind') == 'shell':
         record_ci_tool(e, s, ctx)
-        shell_effects(tl['command'], s, ctx, rejected_paths, execution_confirmed=execution_confirmed)
+        shell_effects(tl['command'], s, ctx, rejected_paths, execution_confirmed=execution_confirmed,
+                      successful=tl.get('exit_code') in (None, 0) and not tl.get('run_in_background'))
         if shell_work:
             jot(journal.ran, s, ctx, tl.get('command', ''), tl.get('response'))
     blocks, reminders, trials = rules.run(e, ctx)
@@ -982,6 +1000,12 @@ def after_write(p, s, ctx, me, tl, *, work_observed):
         elif (store.rel(p) or '').startswith('rules/'):
             s['touched_durable'] = True
             keep(ctx, p, f'rules: {Path(p).name}')
+    before = ctx.get('rule_files_before')
+    observed_write = tl.get('kind') == 'write' or (tl.get('kind') == 'shell' and before is not None
+                                                   and before.get(str(p)) != file_signature(p))
+    if work_observed and observed_write and not out and Path(p).is_file():
+        if (store.rel(p) or '').startswith('rules/') or (d is not None and memory.triggered(memory.parse(p)[0])):
+            s['touched_rule'] = True
     if work_observed and not out and (is_todo or config.extra_match(p, 'todo_files_extra')):
         record_turn_progress(s, ctx, 'touched_todo')
     if tl.get('kind') == 'write':
@@ -992,21 +1016,72 @@ def after_write(p, s, ctx, me, tl, *, work_observed):
     return out
 
 
-def shell_effects(cmd, s, ctx, rejected_paths, *, execution_confirmed):
+def proposal_args(command):
+    """Read proposal options without treating proposal text as command flags."""
+    if command.name != 'agent-kit' or command.argv[1:2] != ['propose']:
+        return None
+    args = iter(command.argv[2:])
+    kind = ''
+    text = []
+    for arg in args:
+        if arg == '--':
+            text.extend(args)
+            break
+        if arg in ('--kind', '--target', '--seat'):
+            value = next(args, None)
+            if value is None:
+                return None
+            if arg == '--kind':
+                kind = value
+        elif arg.startswith('--kind='):
+            kind = arg.split('=', 1)[1]
+        elif arg.startswith(('--target=', '--seat=')):
+            continue
+        elif arg.startswith('-'):
+            return None
+        else:
+            text.append(arg)
+    return (kind, text[0]) if len(text) == 1 else None
+
+
+def proposal_recorded(details, s, ctx):
+    kind, text = details
+    kind = kind or ('proposal' if ctx.get('domain') else 'rule')
+    expected = (f'[{kind}] ' + text)[:1500]
+    started = max(s.get('tool_started') or 0, s.get('turn_start') or 0)
+    response = ctx.get('response') or ''
+    if isinstance(response, dict):
+        response = response.get('stdout') or response.get('text') or response.get('content') or ''
+    response = str(response)
+    return any(item.get('kind') == 'proposal' and item.get('seat') == ctx.get('seat')
+               and item.get('text') == expected and item.get('id') and item['id'] in response
+               and item.get('created_unix', 0) >= started
+               for item in govern.open_items())
+
+
+def shell_effects(cmd, s, ctx, rejected_paths, *, execution_confirmed, successful=True):
     from . import shell
     pats = config.policy().get('patterns', {})
     cwd = ctx.get('shell_cwd') or ctx.get('cwd', '')
     extra_reads = builtin.extra_reads()
-    for c, here in shell.walk(cmd, cwd):
+    walked = shell.walk(cmd, cwd)
+    for index, (c, here) in enumerate(walked):
         if help_requested(c) or not work_command(c, extra_reads):
             continue
         sub = [a for a in c.argv[1:] if not a.startswith('-')][:2] if c.name == 'agent-kit' else []
         if execution_confirmed and sub[:1] == ['todo']:
             s['touched_todo'] = True
-        if sub[:1] in (['propose'], ['memory'], ['norms'], ['rules'], ['seat'], ['error']):
-            s['touched_durable'] = True
-            if sub[:1] == ['propose'] or sub == ['seat', 'propose-duty']:
+        if sub[:1] == ['propose'] or sub == ['seat', 'propose-duty']:
+            details = proposal_args(c)
+            direct = (index == len(walked) - 1 and c.sep != '&'
+                      and all(previous.sep == '&&' for previous, _ in walked[:index]))
+            if execution_confirmed and (successful and direct or details and proposal_recorded(details, s, ctx)):
                 s['proposed'] = True
+                s['touched_durable'] = True
+                if details and details[0] == 'rule':
+                    s['touched_rule'] = True
+        elif sub[:1] in (['memory'], ['norms'], ['rules'], ['seat'], ['error']):
+            s['touched_durable'] = True
         for w in shell.mentioned_paths(c, here):
             if execution_confirmed and config.extra_match(w, 'todo_files_extra') and os.path.realpath(w) not in rejected_paths:
                 s['touched_todo'] = True
@@ -1114,6 +1189,8 @@ def on_step(e, s, ctx):
 
 def on_tool_failure(e, s, ctx):
     tl = e['tool']
+    if tl.get('kind') == 'shell':
+        s['rule_write_snapshots'].pop(shell_tool_key(e), None)
     if tl['name'] in adapters.QUESTION_TOOLS[e['harness']]:
         s['asked_user'] = True
     elif tl['kind'] == 'shell':

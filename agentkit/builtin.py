@@ -1214,6 +1214,12 @@ NORM_POLITE_REQUEST = re.compile(
 NORM_NEGATION = re.compile(
     r'(?:^|[，,])\s*(?:请(?:你|您)?)?(?:不用|无需|不必|不要|别)[^，,]{0,24}$|'
     r"\b(?:do not|don['’]t|never)\s+$", re.I)
+HOOK_INFEASIBLE = re.compile(
+    r'(?:无法|不能|不适合|难以).{0,20}(?:hook|程序(?:校验|检查|判断)|机械(?:检查|校验))|'
+    r'(?:hook|程序|机械).{0,20}(?:无法|不能|不适合|难以).{0,20}(?:检查|校验|判断|执行|实现)|'
+    r'只能(?:靠|由|通过).{0,15}(?:人工|语义|人为|判断)|'
+    r"(?:cannot|can't|can not|unable to).{0,60}(?:hook|mechanic(?:al(?:ly)?)?|programmatic(?:al(?:ly)?)?)|"
+    r"hook.{0,30}(?:cannot|can't|can not|unable to).{0,30}(?:check|enforce|verify)", re.I)
 
 
 def norm_landing_request(said):
@@ -1274,7 +1280,7 @@ def rule_landed(e, ctx):
     st = ctx.get('state') or {}
     said = st.get('prompt') or e.get('prompt') or ''
     said = re.sub(r'<[a-z-]+[^>]*>.*?</[a-z-]+>', ' ', said, flags=re.S)
-    if not said.strip() or said.lstrip().startswith('<') or st.get('proposed'):
+    if not said.strip() or said.lstrip().startswith('<'):
         return None
     explicit = norm_landing_request(said)
     word = explicit or (len(said) <= 600 and fuzzy_standing_instruction(said, self_test=ctx.get('self_test')))
@@ -1282,11 +1288,13 @@ def rule_landed(e, ctx):
         return None
     if explicit:
         role = norm_landing_role(ctx)
-        if role == 'work':
+        if role == 'work' and not st.get('proposed'):
             return t('rule.rule-landed-work', guide=norm_landing_message(ctx, role))
-        if not st.get('touched_durable'):
+        if not (st.get('touched_durable') or st.get('proposed')):
             return norm_landing_message(ctx, role)
-    elif not st.get('touched_durable'):
+        if not st.get('touched_rule') and not HOOK_INFEASIBLE.search(e.get('reply') or ''):
+            return t('rule.rule-landed-hook-first')
+    elif not (st.get('touched_durable') or st.get('proposed')):
         return t('rule.rule-landed', word=word)
 
 
@@ -1454,7 +1462,7 @@ RULES = [
         ({'event': 'user_turn', 'prompt': '怎么落成规范？'}, 'pass')]),
     Rule('AK-rule-landed', ['turn_stop'], rule_landed, norm='norm.seed-phrase', fields=F(
         reversible='yes, but the instruction lives only in this conversation', evidence='standing instructions forgotten after a restart',
-        detect='standing instruction without a durable change, or explicit norm request without a proposal from a work window'),
+        detect='standing instruction without a durable change, or explicit norm request without a proposal or Hook assessment'),
         examples=[({'event': 'turn_stop', 'reply': 'ok', 'state': {'prompt': '以后每次提交前都要跑测试'}}, 'block'),
                   ({'event': 'turn_stop', 'reply': 'ok', 'state': {'prompt': 'from now on always run the tests first'}}, 'block'),
                   ({'event': 'turn_stop', 'reply': 'ok', 'state': {'prompt': '这里每次都要重编吗？'}}, 'pass'),
@@ -1463,7 +1471,13 @@ RULES = [
                   ({'event': 'turn_stop', 'tier': 1, 'governance': False,
                     'state': {'prompt': '把这个落成规范', 'touched_durable': True}}, 'block'),
                   ({'event': 'turn_stop', 'tier': 1, 'governance': False,
-                    'state': {'prompt': '把这个落成规范', 'proposed': True}}, 'pass')]),
+                    'state': {'prompt': '把这个落成规范', 'proposed': True}}, 'block'),
+                  ({'event': 'turn_stop', 'tier': 1, 'governance': False, 'reply': 'Proposed a Hook guard.',
+                    'state': {'prompt': '把这个落成规范', 'proposed': True}}, 'block'),
+                  ({'event': 'turn_stop', 'tier': 1, 'governance': False, 'reply': 'Done.',
+                    'state': {'prompt': '把这个落成规范', 'proposed': True, 'touched_rule': True}}, 'pass'),
+                  ({'event': 'turn_stop', 'reply': 'This cannot be checked mechanically.',
+                    'state': {'prompt': '把这个落成规范', 'touched_durable': True}}, 'pass')]),
     Rule('AK-reply-language', ['turn_stop'], reply_language, fields=F(
         reversible='yes', evidence='final replies drifted to English after long autonomous work',
         detect='share of CJK letters in the final reply, code, paths and identifiers left out'),

@@ -12,12 +12,12 @@ from . import __version__, config, govern, memory, norms, rules, seats, store, t
 from .i18n import scope_policy_lines, t
 
 
-def resolve_seat(text):
+def resolve_seat(text, reg=None):
     if ':' in text and not os.path.exists(text):
         return text
     if os.path.isdir(os.path.expanduser(text)):
         return f'dir:{seats.project_root(os.path.expanduser(text))}' 
-    reg = seats.registry()
+    reg = seats.registry() if reg is None else reg
     for s in list(reg['seats']) + list(reg.get('pending', {})):
         kind, _, key = s.partition(':')
         if (kind == 'name' and key == text) or (kind == 'dir' and os.path.basename(key) == text):

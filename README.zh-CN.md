@@ -116,7 +116,24 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 
 需要临时暂停时，用户可在代理会话外的终端进入项目目录，运行 `agent-kit off` 并确认，修复后在同一终端运行 `agent-kit on` 恢复。若只停用故障规则，可在策略的 `rule_overrides` 中把该规则的 `action` 设为 `off`。
 
-规则可用 `norm: 不要强推` 关联规范，`agent-kit norms list` 会列出执行力度。每日任务自测规则示例。打开 `"confirm_new_rules": true` 后，新规则和修改过的规则先试运行，等你确认当前版本才生效。复杂的全局检查可以写在 `~/.agent-kit/rules/` 下。可选的场景包包括 `coding`、`research` 和 `ops`。
+规则可用 `norm: 不要强推` 关联规范，`agent-kit norms list` 会列出执行力度。每日任务自测规则示例。打开 `"confirm_new_rules": true` 后，新规则和修改过的规则先试运行，等你确认当前版本才生效。复杂的全局检查可以写在 `~/.agent-kit/rules/` 下。除了 `coding`、`research` 和 `ops`，还可以启用两个协作规则包。
+
+`multi-window` 要求在新建会话或注册窗口前检查能否复用已有窗口，限制每个主管下的工作窗口数，并在移交任务时检查回复是否说明已唤醒目标窗口。Shell 命令通过 `AGENT_KIT_REUSE_CHECKED` 提供至少 8 个字符的复用检查理由。MCP 会话创建调用可在参数中提供 `reuse_reason`、`reuse_checked` 或 `AGENT_KIT_REUSE_CHECKED`。如果工具不接受这些参数，可使用 `agentapi new-conversation` 命令并设置该环境变量。
+
+`codex-collab` 要求 Antigravity 将后端代码修改交给 Codex，提醒它通过 Codex 操作浏览器，并检查 `codex-task start` 执行开发和审查任务时使用的模型。
+
+在 `policy.json` 中按下面的示例启用两个包。窗口上限和两个模型名均为默认值，每项都可以单独修改。
+
+```json
+{
+  "packs": ["multi-window", "codex-collab"],
+  "max_l3_per_lead": 4,
+  "codex_collab": {
+    "work_model": "gpt-6.2-astra",
+    "review_model": "gpt-6.2-sol"
+  }
+}
+```
 
 `coding` 包的 `AK-push-ci` 在推送成功后记录更新的分支和完整 SHA，轮尾限时查询目标仓库的 GitHub Actions。从推送开始的那一秒起匹配分支和 SHA，并排除推送前已见过的同秒运行。至少有一次匹配且所有已出现的匹配运行都成功才算确认。运行还没出现时提示稍等后用 `gh run list --commit <sha>` 查询，运行中提示用 `gh run watch <id> --exit-status` 等待，失败时要求如实报告。查询不可用时，目标已知的推送仍须用工具输出核对同一个 SHA。目标不明的推送只由推送后完成的阻塞等待确认，命令集合由 `patterns.ci_wait_commands` 配置。列表和快照供查找对应运行。工具事件省略输出字段时，成功完成事件可确认等待。有输出时，`gh run watch` 取最后一帧，至少要有一条明确成功的结果，且所有报告的检查都须成功。没配置 CI 的仓库免查。钩子会列出更新的标签供手动确认，批量推送也可能需要手动确认。推送到 fork 时可自动查 fork 自己的 GitHub Actions，上游 PR 检查及目标仓库 GitHub Actions 之外的 CI 需要手动确认。
 

@@ -940,6 +940,28 @@ def words(cmd):
         return cmd.split()
 
 
+def command_assignments(command):
+    """Literal environment assignments prefixed to a command or its enclosing shell invocation."""
+    frames = []
+    frame = command.frame
+    while frame:
+        if frame.caller:
+            frames.append(frame.caller)
+            frame = frame.caller.frame
+        else:
+            frame = frame.parent
+    values = {}
+    for part in [*reversed(frames), command]:
+        if not part.argv or part.argv[0] not in part.original:
+            continue
+        prefix = part.original[:part.original.index(part.argv[0])]
+        for word in prefix:
+            name, equal, value = word.partition('=')
+            if equal and re.fullmatch(r'[A-Za-z_]\w*', name):
+                values[name] = value
+    return values
+
+
 def changes_environment(c, names):
     """A wrapper or shell builtin changes identity inherited by a command."""
     if c.name in ('export', 'unset', 'local', 'declare', 'typeset', 'readonly'):
