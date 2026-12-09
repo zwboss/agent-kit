@@ -120,13 +120,19 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 
 `multi-window` 要求在新建会话或注册窗口前检查能否复用已有窗口，限制每个主管下的工作窗口数，并在移交任务时检查回复是否说明已唤醒目标窗口。Shell 命令通过 `AGENT_KIT_REUSE_CHECKED` 提供至少 8 个字符的复用检查理由。MCP 会话创建调用可在参数中提供 `reuse_reason`、`reuse_checked` 或 `AGENT_KIT_REUSE_CHECKED`。如果工具不接受这些参数，可使用 `agentapi new-conversation` 命令并设置该环境变量。
 
-`codex-collab` 要求 Antigravity 将后端代码修改交给 Codex，提醒它通过 Codex 操作浏览器，并检查 `codex-task start` 执行开发和审查任务时使用的模型。
+`multi-window` 的 `PK-ceo-no-hands-on-work` 要求治理窗口将项目写入、任务执行和治理仓库以外的 Git 变更交给工作窗口。可用 `ceo_guard.allowed_write_paths` 和 `ceo_guard.allowed_git_repos` 扩充允许范围，用 `ceo_guard.blocked_commands` 添加需要委派的命令名或命令前缀。
 
-在 `policy.json` 中按下面的示例启用两个包。窗口上限和两个模型名均为默认值，每项都可以单独修改。
+`git-workflow` 的 `PK-prefer-main-branch` 默认只允许创建 `main` 和 `master`。分支名区分大小写，可通过 `git_workflow.main_branches` 修改。`PK-github-privacy-guard` 在提交和推送前检查身份、提交说明和新增行，也检查待推送的附注标签。只有本地 `FETCH_HEAD` 能将缓存的提交与推送目标对应起来时，守卫才跳过该提交及其祖先。公开远端由 `github_privacy.public_remotes` 指定，默认是 `github.com`。同一配置下的 `blocked_identity_patterns` 和 `sensitive_patterns` 默认均为空，可填写正则表达式，后者也接受含 `label` 和 `pattern` 的对象。`require_noreply_email` 和 `scan_home_path` 默认开启。
+
+向公开远端推送时，若使用 `:` 或 `push.default=matching` 匹配分支，守卫会要求显式指定要推送的分支，例如 `git push origin main`，以便在本地核对待推送内容。
+
+`codex-collab` 要求 Antigravity 将后端代码修改交给 Codex，提醒它通过 Codex 操作浏览器，并检查 `codex-task start` 执行开发和审查任务时使用的模型。`PK-codex-work-verify-remind` 会在实现任务缺少 `--verify-cmd` 时提醒补充验证命令。
+
+在 `policy.json` 中按下面的示例启用这三个包。窗口上限和两个模型名均为默认值，每项都可以单独修改。
 
 ```json
 {
-  "packs": ["multi-window", "codex-collab"],
+  "packs": ["git-workflow", "multi-window", "codex-collab"],
   "max_l3_per_lead": 4,
   "codex_collab": {
     "work_model": "gpt-6.2-astra",

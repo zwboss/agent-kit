@@ -1,0 +1,10 @@
+{
+  "git_workflow": {"main_branches": ["main", "master"]},
+  "github_privacy": {
+    "public_remotes": ["github.com"],
+    "blocked_identity_patterns": [],
+    "require_noreply_email": true,
+    "sensitive_patterns": [],
+    "scan_home_path": true
+  }
+}

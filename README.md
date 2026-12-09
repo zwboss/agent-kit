@@ -216,15 +216,31 @@ number of work seats per lead, and asks for wake-up evidence when handing work t
 For a shell command, provide `AGENT_KIT_REUSE_CHECKED` with a reason of at least eight characters.
 For an MCP conversation call, include `reuse_reason`, `reuse_checked`, or `AGENT_KIT_REUSE_CHECKED`
 in its arguments. If the tool does not accept such an argument, use `agentapi new-conversation` with
-the shell variable instead.
+the shell variable instead. `PK-ceo-no-hands-on-work` reserves project edits, task execution and Git
+changes outside governance repositories for workers. Extend the governance exceptions with
+`ceo_guard.allowed_write_paths` and `allowed_git_repos`. Add executable names or command prefixes
+to `ceo_guard.blocked_commands`.
+
+The `git-workflow` pack keeps development on `git_workflow.main_branches` (default `main` and
+`master`, case-sensitive) with `PK-prefer-main-branch`. Its `PK-github-privacy-guard` checks identities, messages and
+added lines before commits and pushes involving `github_privacy.public_remotes` (default `github.com`).
+It also checks outgoing annotated tags. A push scans the full candidate history unless local
+`FETCH_HEAD` evidence confirms that the destination already has a cached tip.
+For a public remote, replace a matching push (`:` or `push.default=matching`) with an explicit
+refspec such as `git push origin main` so the guard can identify the outgoing branch locally.
+Within `github_privacy`, configure `blocked_identity_patterns` and `sensitive_patterns` with regexes.
+Content patterns also accept objects with `label` and `pattern`. Both lists start empty.
+`require_noreply_email` and `scan_home_path` default to true.
+
 The `codex-collab` pack routes backend edits from Antigravity to Codex, reminds Antigravity to use
 Codex for browser tasks, and checks the model on `codex-task start` for implementation and review.
-Enable both in `policy.json` as shown below. The seat limit and model names shown are the defaults.
+`PK-codex-work-verify-remind` reminds Antigravity to include `--verify-cmd` for implementation tasks.
+Enable these packs in `policy.json` as shown below. The seat limit and model names shown are the defaults.
 You can override each setting independently.
 
 ```json
 {
-  "packs": ["multi-window", "codex-collab"],
+  "packs": ["git-workflow", "multi-window", "codex-collab"],
   "max_l3_per_lead": 4,
   "codex_collab": {
     "work_model": "gpt-6.2-astra",

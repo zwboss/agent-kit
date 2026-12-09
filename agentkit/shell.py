@@ -486,8 +486,8 @@ def git_parts(argv):
     return opts, (argv[i] if i < len(argv) else ''), argv[i + 1:]
 
 
-def git_locations(c, cwd=''):
-    """Git's effective working directory and any explicit repository or work tree."""
+def git_locations(c, cwd='', *, include_linked=True):
+    """Git's working directory and explicit locations, optionally including linked metadata."""
     opts, _, _ = git_parts(c.argv)
     here = absolute('.', cwd)
     paths = []
@@ -505,6 +505,8 @@ def git_locations(c, cwd=''):
     for name in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR'):
         paths.extend(re.findall(r'(?:^|\s)' + name + r'=([^\s]+)', c.raw.split(c.argv[0], 1)[0]))
     out = [here] + [absolute(p, here) for p in paths]
+    if not include_linked:
+        return [p for p in out if p]
     for path in out[:]:
         repo = repo_of(path) if path else ''
         gitfile = Path(repo) / '.git' if repo else None
@@ -522,8 +524,29 @@ def git_worktree_targets(c, cwd):
     """Pathspecs or the whole working tree for Git commands that may change checked-out files."""
     _, sub, args = git_parts(c.argv)
     path_commands = {'restore', 'checkout', 'checkout-index', 'rm', 'mv', 'clean'}
-    if sub == 'worktree' and args[:1] in (['remove'], ['move']):
-        return write_targets(c, cwd)
+    if sub == 'worktree' and args[:1] in (['add'], ['remove'], ['move']):
+        operands = []
+        options = iter(args[1:])
+        for arg in options:
+            if arg == '--':
+                operands.extend(options)
+                break
+            if arg in ('-b', '-B', '--reason') or re.fullmatch(r'-[qf]*[bB]', arg):
+                next(options, None)
+            elif not arg.startswith('-'):
+                operands.append(arg)
+        here = git_locations(c, cwd)[0]
+        paths = [absolute(p, here) for p in operands[:2 if args[0] == 'move' else 1]]
+        if paths and args[0] != 'add' and not os.path.isabs(operands[0]):
+            # A relative source can also name a registered worktree by a unique path suffix.
+            from .git_inspect import git_reader
+            records = git_reader(c, cwd)('worktree', 'list', '--porcelain', '-z').split('\0')
+            suffix = Path(operands[0]).parts
+            matches = [r[9:] for r in records if r.startswith('worktree ') and suffix
+                       and Path(r[9:]).parts[-len(suffix):] == suffix]
+            if len(matches) == 1 and matches[0] != paths[0]:
+                paths.extend(matches)
+        return paths
     if sub == 'reset' and not {'--hard', '--keep', '--merge'}.intersection(args):
         return []
     if sub not in path_commands | {'reset', 'switch', 'pull', 'merge', 'rebase', 'cherry-pick',
@@ -1643,7 +1666,21 @@ def touched(c, cwd='', *, extended=False):
     if c.opaque:
         return redirected, mentioned_paths(c, cwd)
     if c.name == 'sort':
-        return [absolute(c.argv[i + 1], cwd) for i, a in enumerate(c.argv[:-1]) if a == '-o'] + redirected, []
+        args = iter(c.argv[1:])
+        for arg in args:
+            if arg == '--':
+                break
+            if arg in ('--output', '-o'):
+                target = next(args, '')
+            elif arg.startswith('--output='):
+                target = arg.partition('=')[2]
+            elif match := re.fullmatch(r'-[bdfghimnrsuVMRz]*o(.*)', arg):
+                target = match[1] or next(args, '')
+            else:
+                continue
+            if target:
+                redirected.append(absolute(target, cwd))
+        return redirected, []
     if c.name in ('sed', 'awk', 'gawk') and not any(a.startswith(('-i', '--in-place')) for a in c.argv):
         program = ' '.join(c.argv[1:])
         if not re.search(r'(?:^|[;{\s])w\s+\S|print[f]?\b[^;}]*>\s*\S|system\s*\(|\|\s*"', program):

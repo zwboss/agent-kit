@@ -64,6 +64,59 @@ def string_list(value):
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
+WORKFLOW_FIELDS = {
+    'git_workflow': {'main_branches': 'list[str]'},
+    'github_privacy': {'public_remotes': 'list[str]', 'blocked_identity_patterns': 'list[str]',
+                       'require_noreply_email': 'bool', 'scan_home_path': 'bool', 'sensitive_patterns': 'patterns'},
+    'ceo_guard': dict.fromkeys(('allowed_write_paths', 'allowed_git_repos', 'blocked_commands'), 'list[str]'),
+}
+
+HOST_LABEL = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?')
+
+
+def validate_workflow_fields(values, warnings):
+    """Drop malformed fields before merging so the previous layer supplies the default."""
+    from .i18n import t
+    for section, fields in WORKFLOW_FIELDS.items():
+        if section not in values:
+            continue
+        if not isinstance(values[section], dict):
+            warnings.append(t('policy.bad-override', key=section, field=section, expected='dict'))
+            del values[section]
+            continue
+        for key, expected in fields.items():
+            if key not in values[section]:
+                continue
+            value = values[section][key]
+            if not isinstance(value, bool if expected == 'bool' else list):
+                warnings.append(t('policy.bad-override', key=section, field=key, expected=expected))
+                del values[section][key]
+            elif isinstance(value, list):
+                valid = []
+                for i, item in enumerate(value):
+                    pattern = item
+                    if expected == 'patterns' and isinstance(item, dict) and isinstance(item.get('label', ''), str):
+                        pattern = item.get('pattern')
+                    field = f'{section}.{key}[{i}]'
+                    if key == 'public_remotes':
+                        host = item.strip().removesuffix('.') if isinstance(item, str) else ''
+                        if len(host) <= 253 and all(HOST_LABEL.fullmatch(label) for label in host.split('.')):
+                            valid.append(host)
+                        else:
+                            warnings.append(t('policy.bad-override', key=section, field=field, expected='hostname'))
+                    elif not isinstance(pattern, str) or not pattern.strip():
+                        warnings.append(t('policy.bad-override', key=section, field=field, expected='nonempty string'))
+                    elif key in ('blocked_identity_patterns', 'sensitive_patterns') and (err := regex_error(
+                            pattern, lambda p: re.compile(p, re.I | re.M))):
+                        warnings.append(t('policy.bad-regex', key=field, err=err))
+                    else:
+                        valid.append(item)
+                if key == 'public_remotes' and value and not valid:
+                    del values[section][key]
+                else:
+                    values[section][key] = valid
+
+
 def rule_field_problems(fields):
     """Field names and expected types for rule actions and scopes."""
     if 'action' in fields and fields['action'] not in RULE_ACTIONS:
@@ -218,12 +271,14 @@ def policy():
         return _cache['value']
     defaults = default_policy()
     # These optional containers need a known type even before a pack supplies them.
-    container_types = {'rule_overrides': dict, 'codex_collab': dict, 'rules': list}
+    container_types = {'rule_overrides': dict, 'codex_collab': dict, 'rules': list,
+                       'git_workflow': dict, 'github_privacy': dict, 'ceo_guard': dict}
     container_types.update({k: type(v) for k, v in defaults.items() if isinstance(v, (dict, list))})
     merged = defaults
     warnings = []
     override_ids = set()
     user = user_policy(user_file, warnings)
+    validate_workflow_fields(user, warnings)
     for directory in pack_dirs(user.get('packs', merged.get('packs', [])), warnings):
         settings = directory / 'settings.json'
         try:
@@ -233,6 +288,7 @@ def policy():
                     warnings.append(t('policy.bad-pack-field', pack=directory.name,
                                       key=field, expected=expected.__name__))
                     del values[field]
+            validate_workflow_fields(values, warnings)
             merged = _merge(merged, validated_overrides(values, warnings, override_ids))
         except FileNotFoundError:
             pass  # packs can ship rules without settings
