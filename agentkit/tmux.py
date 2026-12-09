@@ -382,9 +382,15 @@ def select_or_open_seat(seat_id, reg, *, session_id='', cwd='', harness='', prom
 _ANSI_ESCAPE_RE = re.compile(r'\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07]*\x07|\([A-Za-z])')
 _HORIZONTAL_RULE_RE = re.compile(r'^\s*[─━═\-]{12,}\s*$')
 _PROMPT_LINE_RE = re.compile(r'^\s*[>›❯](.*)$')
-_ATTACHMENT_RE = re.compile(r'(?:📎|\b(?:media|file|files|image|images)\s+attached\b)', re.I)
+_ATTACHMENT_RE = re.compile(
+    r'(?:📎|\b(?:media|file|files|image|images)\s+attached\b|\[(?:Image|File|Media|Audio|Video)\s*#\d+\])',
+    re.I,
+)
 _PLACEHOLDER_RE = re.compile(
-    r'^(?:ask\s+anything|type\s+(?:your\s+)?(?:a\s+)?message|send\s+a\s+message|message\s+\S+)[.…]*$',
+    r'^(?:'
+    r'(?:accept-edits|auto|plan)\s+mode\s*:.*|'
+    r'(?:ask\s+anything|type\s+(?:your\s+)?(?:a\s+)?message|send\s+a\s+message|message\s+\S+)[.…]*'
+    r')$',
     re.I,
 )
 _TRUST_PATTERNS = (
@@ -428,34 +434,31 @@ def inspect_pane_input(captured_text, *, tail_lines=25):
     if not raw_lines:
         return 'ready'
     lines = raw_lines[-max(15, int(tail_lines or 25)):]
-    bottom = '\n'.join(lines)
 
-    # First locate a live prompt box enclosed between paired horizontal rules (───) near the bottom.
-    # Scanning bottom-up handles an optional background-task status strip rendered below the input box.
+    # Locate a live prompt box enclosed between paired horizontal rules (───), scanning bottom-up.
+    # No artificial min_top cutoff so long multi-line drafts (15+ lines) still match their top rule.
     sep_idxs = [i for i, ln in enumerate(lines) if _HORIZONTAL_RULE_RE.match(ln)]
     if len(sep_idxs) >= 2:
         prompt_box = None
-        min_top = max(0, len(lines) - 14)
         for k in range(len(sep_idxs) - 2, -1, -1):
             t_idx, b_idx = sep_idxs[k], sep_idxs[k + 1]
-            if t_idx < min_top:
-                break
             b_lines = [ln for ln in lines[t_idx + 1:b_idx] if ln.strip()]
             if b_lines and _PROMPT_LINE_RE.match(b_lines[0]):
                 prompt_box = (t_idx, b_idx, b_lines)
                 break
         if prompt_box is not None:
             top_idx, bot_idx, box_lines = prompt_box
-            # Only check trust/overlay in the active box + below it (never match quoted text in chat history above).
-            below = '\n'.join(lines[top_idx:])
+            # Scan trust/overlay ONLY in the footer strictly below bot_idx (never on user draft or chat history).
+            footer = '\n'.join(lines[bot_idx + 1:])
             for pat in _TRUST_PATTERNS:
-                if pat.search(below):
+                if pat.search(footer):
                     return 'waiting_trust'
             for pat in _OVERLAY_PATTERNS:
-                if pat.search(below):
+                if pat.search(footer):
                     return 'ui_overlay'
             above = '\n'.join(lines[max(0, top_idx - 3):top_idx])
-            if _ATTACHMENT_RE.search(above):
+            box_text = '\n'.join(box_lines)
+            if _ATTACHMENT_RE.search(above) or _ATTACHMENT_RE.search(box_text):
                 return 'user_typing'
             m = _PROMPT_LINE_RE.match(box_lines[0])
             first_rest = m.group(1).strip() if m else ''
@@ -466,33 +469,43 @@ def inspect_pane_input(captured_text, *, tail_lines=25):
                 return 'user_typing'
             return 'ready'
 
-        # Horizontal rules exist at the bottom, yet none encloses a prompt box -> trust dialog or UI overlay.
+        # Paired rules exist, yet none encloses a prompt box: inspect only the bottom active region.
+        active_lines = lines[sep_idxs[-2] + 1:]
+        if not any(ln.strip() for ln in active_lines):
+            active_lines = lines[-10:]
+        active_zone = '\n'.join(active_lines[-10:])
         for pat in _TRUST_PATTERNS:
-            if pat.search(bottom):
+            if pat.search(active_zone):
                 return 'waiting_trust'
         return 'ui_overlay'
 
-    # No paired horizontal-rule box: check trust prompts and UI overlays across the bottom window.
-    for pat in _TRUST_PATTERNS:
-        if pat.search(bottom):
-            return 'waiting_trust'
-    for pat in _OVERLAY_PATTERNS:
-        if pat.search(bottom):
-            return 'ui_overlay'
+    # Fewer than 2 horizontal rules: narrow non-history scan to lines after the last rule (or bottom 8-10 lines).
+    if sep_idxs and any(ln.strip() for ln in lines[sep_idxs[-1] + 1:]):
+        zone_lines = lines[sep_idxs[-1] + 1:][-10:]
+    else:
+        zone_lines = lines[-10:]
+    active_zone = '\n'.join(zone_lines)
 
-    non_empty = [ln for ln in lines if ln.strip()]
-    tail_non_empty = non_empty[-6:]
-    for ln in reversed(tail_non_empty):
+    # Check if the bottom-most non-footer line is already a live prompt (so quoted chat text above won't misfire).
+    non_empty = [ln for ln in zone_lines if ln.strip()]
+    for ln in reversed(non_empty[-6:]):
         if _TUI_FOOTER_RE.search(ln):
             continue
         m = _PROMPT_LINE_RE.match(ln)
         if m:
             rest = m.group(1).strip()
-            if rest and not _PLACEHOLDER_RE.match(rest):
+            if _ATTACHMENT_RE.search(ln) or (rest and not _PLACEHOLDER_RE.match(rest)):
                 return 'user_typing'
             return 'ready'
         break
-    if _TUI_FOOTER_RE.search(bottom):
+
+    for pat in _TRUST_PATTERNS:
+        if pat.search(active_zone):
+            return 'waiting_trust'
+    for pat in _OVERLAY_PATTERNS:
+        if pat.search(active_zone):
+            return 'ui_overlay'
+    if _TUI_FOOTER_RE.search(active_zone):
         return 'ui_overlay'
     return 'ready'
 
@@ -513,6 +526,34 @@ def check_pane_input(pane_id, *, lines=25, env=None):
     if captured is None:
         return 'ui_overlay'
     return inspect_pane_input(captured, tail_lines=lines)
+
+
+def focused_window_client_activity(window_id, *, session_name='', env=None):
+    """Return max(client_activity) across tmux clients currently focused on `window_id` (in `session_name`),
+    or None if no attached client is viewing that window (detached or viewing another window).
+
+    Uses `tmux list-clients` strictly (never `window_activity`, which reflects pane output noise).
+    """
+    if not window_id or not in_tmux(env):
+        return None
+    p = run_tmux('list-clients', '-F', '#{client_session}\t#{window_id}\t#{client_activity}', env=env)
+    if not p or p.returncode != 0 or not p.stdout.strip():
+        return None
+    activities = []
+    for line in p.stdout.splitlines():
+        parts = line.split('\t')
+        if len(parts) < 3:
+            continue
+        c_sess, c_win, c_act = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if c_win != window_id:
+            continue
+        if session_name and c_sess and c_sess != session_name:
+            continue
+        try:
+            activities.append(float(c_act))
+        except ValueError:
+            continue
+    return max(activities) if activities else None
 
 
 def send_wakeup(pane_id, trigger, *, delay=0.15, env=None):

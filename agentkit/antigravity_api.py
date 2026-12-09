@@ -326,6 +326,7 @@ QUEUE_REASON_LABELS = {
     'ui_overlay': '有弹窗/问卷',
     'waiting_user': '等待用户回复',
     'busy': '执行中排队',
+    'active_quiet_wait': '激活窗静默等待',
     'cooldown': '冷却合并中',
 }
 
@@ -371,10 +372,19 @@ def _resolve_trigger_text(prompt, delivered_items):
 def _parse_iso_unix(ts_str):
     if not ts_str or not isinstance(ts_str, str):
         return 0.0
-    try:
-        return time.mktime(time.strptime(ts_str[:19], '%Y-%m-%dT%H:%M:%S'))
-    except ValueError:
+    raw = ts_str.strip()
+    if not raw:
         return 0.0
+    try:
+        from datetime import datetime
+        iso = raw[:-1] + '+00:00' if raw.endswith('Z') else raw
+        dt = datetime.fromisoformat(iso)
+        return float(dt.timestamp())
+    except ValueError:
+        try:
+            return time.mktime(time.strptime(raw[:19], '%Y-%m-%dT%H:%M:%S'))
+        except ValueError:
+            return 0.0
 
 
 def _recent_journal_by_seat(now=None):

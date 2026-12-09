@@ -182,6 +182,13 @@ elif cmd == 'new-window':
     })
     save(st)
     print(f'{wid}\t{widx}\t{pid}')
+elif cmd == 'list-clients':
+    for cl in (st.get('clients') or ()):
+        print('\t'.join([
+            str(cl.get('session', st['session'])),
+            str(cl.get('window_id', '')),
+            str(cl.get('activity', 0)),
+        ]))
 elif cmd == 'capture-pane':
     target = ''
     i = 1
@@ -1087,6 +1094,180 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertEqual(len(drained2), 1)
         self.assertEqual(drained2[0]['action'], 'already-closed')
         self.assertEqual(len(wakeup_sends()), 1)
+
+
+    def test_n0040_inspect_pane_input_edge_cases(self):
+        """Verify all 4 N-0040 inspect_pane_input fixes: draft quoting overlay words, 15-line draft,
+        startup mode placeholders, [Image #1]/[File #1] chips, and chat history non-misfire."""
+        rule = '─' * 40
+        # (a) User draft mentioning survey or trust words inside the box must stay 'user_typing', NOT ui_overlay/waiting_trust.
+        draft_quoting_survey = (
+            f'{rule}\n'
+            "> 怎么关闭 How's the CLI experience so far? 问卷\n"
+            f'{rule}\n'
+            '? for shortcuts        accept-edits · high'
+        )
+        self.assertEqual(tmux.inspect_pane_input(draft_quoting_survey), 'user_typing')
+
+        draft_quoting_trust = (
+            f'{rule}\n'
+            '> 处理 Do you trust the files in this folder 的提示\n'
+            f'{rule}\n'
+            '? for shortcuts        accept-edits · high'
+        )
+        self.assertEqual(tmux.inspect_pane_input(draft_quoting_trust), 'user_typing')
+
+        # (a2) Chat history 12+ lines above without paired rules mentioning survey words must NOT misfire when bottom is plain prompt.
+        history_no_rules = (
+            "  We discussed How's the CLI experience so far? earlier.\n"
+            + '  detail line\n' * 12
+            + '> '
+        )
+        self.assertEqual(tmux.inspect_pane_input(history_no_rules), 'ready')
+
+        # (b) 15-line multi-line user draft between horizontal rules must NOT be truncated/misclassified as ui_overlay.
+        fifteen_line_draft = (
+            f'{rule}\n'
+            '> line 1 of long draft\n'
+            + ''.join(f'line {i} of long draft\n' for i in range(2, 16))
+            + f'{rule}\n'
+            '? for shortcuts        accept-edits · high'
+        )
+        self.assertEqual(tmux.inspect_pane_input(fifteen_line_draft), 'user_typing')
+
+        # (c) Startup mode placeholder hints must be treated as 'ready', not 'user_typing'.
+        for placeholder in (
+            'Accept-edits mode: file edits auto-approved (shift+tab to cycle)',
+            'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+            'Plan mode: research & plan only (shift+tab to cycle)',
+        ):
+            startup_pane = f'{rule}\n> {placeholder}\n{rule}\n? for shortcuts'
+            self.assertEqual(tmux.inspect_pane_input(startup_pane), 'ready', placeholder)
+
+        # (d) Antigravity CLI media chips ([Image #1], [File #1]) in box_lines or above -> 'user_typing'.
+        chip_in_box = f'{rule}\n> [Image #1]\n{rule}\n? for shortcuts'
+        self.assertEqual(tmux.inspect_pane_input(chip_in_box), 'user_typing')
+        chip_above = f'  [File #1]\n{rule}\n> \n{rule}\n? for shortcuts'
+        self.assertEqual(tmux.inspect_pane_input(chip_above), 'user_typing')
+
+    def test_n0040_layer2_active_window_quiet_guard_multi_client_detached_and_double_anchor(self):
+        """Layer 2 active-window quiet guard:
+        - Detached or background window wakes immediately under Layer 1.
+        - Active window with multiple clients uses max(client_activity) and double anchor max(client, last_turn_end).
+        - Unanswered asked_user on active window queues with waiting_user.
+        - Auto-drains once quiet period elapses (configurable via policy.json) or window becomes background."""
+        gov_seat = f'dir:{self.project}'
+        reg = seats.registry()
+        opened = tmux.open_seat_window(gov_seat, reg, session_id=self.gov_sid, focus=True, env=os.environ)
+        self.assertTrue(opened['ok'])
+        win_id, pane_id = opened['window_id'], opened['pane_id']
+        self.ls.set_conv(self.gov_sid, title='CEO', run_state='RUN_STATE_IDLE')
+
+        rule = '─' * 40
+        def update_tmux_state(**kwargs):
+            st = json.loads(self.tmux_state.read_text())
+            if 'pane_text' in kwargs:
+                st.setdefault('pane_text', {})[pane_id] = kwargs['pane_text']
+            if 'clients' in kwargs:
+                st['clients'] = kwargs['clients']
+            if 'active' in kwargs:
+                for w in st['windows']:
+                    if w['window_id'] == win_id:
+                        w['active'] = kwargs['active']
+            self.tmux_state.write_text(json.dumps(st, ensure_ascii=False))
+
+        def wakeup_sends():
+            return [a for a in self.tmux_calls() if a[:1] == ['send-keys'] and '-l' in a and '请查收' in a[-1]]
+
+        update_tmux_state(pane_text=f'{rule}\n> \n{rule}\n? for shortcuts')
+        base_t = 1_800_000_000.0
+
+        # 1. Active window with NO attached clients (detached) -> background rule -> wakes immediately!
+        update_tmux_state(active=True, clients=[])
+        iid_det = govern.add('proposal', '[policy] detached wakeup', 'name:frontend-lead', str(self.project),
+                             session=self.lead_sid, target='global')
+        res_det = dispatch.wake_upstream(iid_det, source_seat='name:frontend-lead', env=os.environ,
+                                         start_watcher=False, now=base_t)
+        self.assertEqual(res_det['action'], 'woken')
+        self.assertEqual(len(wakeup_sends()), 1)
+
+        # 2. Active window with 2 clients: client A quiet (t-60), client B active (t-10) -> max(client_activity)=t-10 -> blocks!
+        t2 = base_t + 100.0
+        update_tmux_state(active=True, clients=[
+            {'session': 'test-sess', 'window_id': win_id, 'activity': t2 - 60.0},
+            {'session': 'test-sess', 'window_id': win_id, 'activity': t2 - 10.0},
+            {'session': 'test-sess', 'window_id': '@other', 'activity': t2 - 1.0},  # ignored: other window
+        ])
+        iid_act = govern.add('proposal', '[policy] active quiet test', 'name:frontend-lead', str(self.project),
+                             session=self.lead_sid, target='global')
+        res_act = dispatch.wake_upstream(iid_act, source_seat='name:frontend-lead', env=os.environ,
+                                         start_watcher=False, now=t2)
+        self.assertEqual(res_act['action'], 'queued')
+        self.assertEqual(res_act['reason'], 'active_quiet_wait')
+        self.assertEqual(len(wakeup_sends()), 1)
+
+        # Still only 20s since client B activity (< 25s default) -> remains queued.
+        self.assertEqual(dispatch.drain_queue(env=os.environ, now=t2 + 10.0), [])
+        self.assertEqual(len(wakeup_sends()), 1)
+
+        # 3. Double anchor: client B is now 30s quiet, BUT assistant's previous turn ended only 5s ago -> still blocked!
+        t3 = t2 + 20.0  # t2-10 was 30s ago, so client is quiet
+        s_gov = session.load(self.gov_sid)
+        s_gov['last_turn_end'] = t3 - 5.0
+        session.save(self.gov_sid, s_gov)
+        self.assertEqual(dispatch.drain_queue(env=os.environ, now=t3), [])
+        self.assertEqual(len(wakeup_sends()), 1)
+
+        # 4. Double anchor satisfied (26s after last_turn_end), BUT asked_user=True -> blocked with waiting_user!
+        t4 = t3 + 21.0
+        s_gov = session.load(self.gov_sid)
+        s_gov['asked_user'] = True
+        session.save(self.gov_sid, s_gov)
+        self.assertEqual(dispatch.drain_queue(env=os.environ, now=t4), [])
+        self.assertEqual(dispatch.queued_for(gov_seat)[0]['reason'], 'waiting_user')
+        self.assertEqual(len(wakeup_sends()), 1)
+
+        # 5. Clear asked_user -> both anchors >= 25s quiet -> drains & wakes independently!
+        s_gov = session.load(self.gov_sid)
+        s_gov['asked_user'] = False
+        session.save(self.gov_sid, s_gov)
+        drained = dispatch.drain_queue(env=os.environ, now=t4)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]['action'], 'woken')
+        self.assertEqual(drained[0]['item_id'], iid_act)
+        self.assertEqual(len(wakeup_sends()), 2)
+
+        # 6. Background window (window_active == 0) wakes immediately even with fresh client_activity & last_turn_end!
+        t5 = t4 + 100.0
+        update_tmux_state(active=False, clients=[
+            {'session': 'test-sess', 'window_id': win_id, 'activity': t5 - 1.0},
+        ])
+        s_gov = session.load(self.gov_sid)
+        s_gov['last_turn_end'] = t5 - 1.0
+        session.save(self.gov_sid, s_gov)
+        iid_bg = govern.add('proposal', '[policy] background immediate', 'name:frontend-lead', str(self.project),
+                            session=self.lead_sid, target='global')
+        res_bg = dispatch.wake_upstream(iid_bg, source_seat='name:frontend-lead', env=os.environ,
+                                        start_watcher=False, now=t5)
+        self.assertEqual(res_bg['action'], 'woken')
+        self.assertEqual(len(wakeup_sends()), 3)
+
+        # 7. Custom policy dispatch_active_quiet_seconds=10 is honored.
+        store.write_json(store.path('policy.json'), {'dispatch_active_quiet_seconds': 10})
+        config._cache.clear()
+        self.assertEqual(dispatch.active_quiet_seconds(), 10.0)
+        t6 = t5 + 100.0
+        update_tmux_state(active=True, clients=[
+            {'session': 'test-sess', 'window_id': win_id, 'activity': t6 - 12.0},
+        ])
+        s_gov = session.load(self.gov_sid)
+        s_gov['last_turn_end'] = t6 - 15.0
+        session.save(self.gov_sid, s_gov)
+        iid_cfg = govern.add('proposal', '[policy] custom quiet 10s', 'name:frontend-lead', str(self.project),
+                             session=self.lead_sid, target='global')
+        res_cfg = dispatch.wake_upstream(iid_cfg, source_seat='name:frontend-lead', env=os.environ,
+                                         start_watcher=False, now=t6)
+        self.assertEqual(res_cfg['action'], 'woken')
 
 
 if __name__ == '__main__':

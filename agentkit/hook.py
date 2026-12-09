@@ -1180,6 +1180,7 @@ def on_turn_stop(e, s, ctx):
     for rule, _ in out:
         jot(journal.blocked, s, ctx, rule, at_stop=True)
     if not out:  # the turn ends here (sent back, it goes on and ends later)
+        s['last_turn_end'] = time.time()
         jot(journal.close, s, 'done', reply)
         if os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'):
             def _after_stop():

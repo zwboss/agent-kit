@@ -13,6 +13,7 @@ DEFAULT_TRIGGER = '请查收收件箱任务 {id} 并按要求执行'
 DEFAULT_UPSTREAM_TRIGGER = '请查收治理收件箱 {id} 并处理'
 DEFAULT_MAX_HOPS = 3
 DEFAULT_COOLDOWN_SECONDS = 30.0
+DEFAULT_ACTIVE_QUIET_SECONDS = 25.0
 MAX_GUARD_ENTRIES = 200
 
 
@@ -27,6 +28,13 @@ def cooldown_seconds():
     val = config.policy().get('dispatch_cooldown_seconds', DEFAULT_COOLDOWN_SECONDS)
     if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
         return DEFAULT_COOLDOWN_SECONDS
+    return float(val)
+
+
+def active_quiet_seconds():
+    val = config.policy().get('dispatch_active_quiet_seconds', DEFAULT_ACTIVE_QUIET_SECONDS)
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+        return DEFAULT_ACTIVE_QUIET_SECONDS
     return float(val)
 
 
@@ -233,6 +241,12 @@ def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction
 
 def _seat_run_state(seat, reg, *, session_states=None, env=None):
     """Determine (session_id, run_state, busy_bool, waiting_user_bool)."""
+    sid, rs, busy, waiting, _ = _seat_run_state_detail(seat, reg, session_states=session_states, env=env)
+    return sid, rs, busy, waiting
+
+
+def _seat_run_state_detail(seat, reg, *, session_states=None, env=None):
+    """Determine (session_id, run_state, busy_bool, waiting_user_bool, conv_dict)."""
     session_states = antigravity_api.load_session_states() if session_states is None else session_states
     sids = antigravity_api.seat_session_ids(seat, reg, session_states)
     sid = sids[0] if sids else ''
@@ -241,18 +255,66 @@ def _seat_run_state(seat, reg, *, session_states=None, env=None):
         rs = conv.get('runState') or ''
         upper = rs.upper()
         if 'WAITING' in upper:
-            return sid, rs, True, True
+            return sid, rs, True, True, conv
         if rs == 'RUN_STATE_RUNNING':
-            return sid, rs, True, False
+            return sid, rs, True, False, conv
         if rs == 'RUN_STATE_IDLE':
-            return sid, rs, False, False
+            return sid, rs, False, False, conv
     # Fallback when LS is unreachable: check local session journal / transcript state.
     live = antigravity_api.seat_live_state(seat, reg, live_convs={}, session_states=session_states)
     if live['status'] == 'running':
-        return sid, live['run_state'], True, False
+        return sid, live['run_state'], True, False, conv
     if live['status'] == 'confirm':
-        return sid, live['run_state'], True, True
-    return sid, (conv or {}).get('runState') or 'RUN_STATE_IDLE', False, False
+        return sid, live['run_state'], True, True, conv
+    return sid, (conv or {}).get('runState') or 'RUN_STATE_IDLE', False, False, conv
+
+
+def _seat_last_turn_end(sid, session_states, *, conv=None):
+    """Latest Unix timestamp when the seat's previous turn finished (session state + LS updateTime)."""
+    st = (session_states or {}).get(sid) or {}
+    candidates = []
+    if isinstance(st.get('last_turn_end'), (int, float)) and st['last_turn_end'] > 0:
+        candidates.append(float(st['last_turn_end']))
+    elif isinstance(st.get('touched'), (int, float)) and st['touched'] > 0:
+        j = st.get('j')
+        if not (isinstance(j, dict) and j.get('start')):
+            candidates.append(float(st['touched']))
+    if isinstance(conv, dict) and conv.get('updateTime'):
+        parsed = antigravity_api._parse_iso_unix(conv.get('updateTime'))
+        if parsed > 0:
+            candidates.append(parsed)
+    return max(candidates) if candidates else 0.0
+
+
+def _check_active_window_guard(sid, win, session_states, *, conv=None, env=None, now=None):
+    """Layer 2: active human-focused window quiet guard & unanswered question guard.
+
+    Background windows (window_active == 0) and detached windows (no client focused on this window)
+    bypass this guard and follow Layer 1 rules directly.
+    For human-focused active windows:
+      - Blocks with 'waiting_user' when `asked_user` is still pending on the session.
+      - Enforces `now - max(max_client_activity, last_turn_end_time) >= quiet_s` (default 25s),
+        blocking with ('active_quiet_wait', anchor + quiet_s) until the quiet period elapses.
+    """
+    now = time.time() if now is None else float(now)
+    if not win or not win.get('active'):
+        return '', 0.0
+    max_client_act = tmux.focused_window_client_activity(
+        win.get('window_id', ''), session_name=win.get('session', ''), env=env
+    )
+    if max_client_act is None:
+        return '', 0.0
+    st = (session_states or {}).get(sid) or {}
+    if st.get('asked_user'):
+        return 'waiting_user', 0.0
+    quiet_s = active_quiet_seconds()
+    if quiet_s <= 0:
+        return '', 0.0
+    last_turn_end = _seat_last_turn_end(sid, session_states, conv=conv)
+    anchor = max(max_client_act, last_turn_end)
+    if now - anchor < quiet_s:
+        return 'active_quiet_wait', anchor + quiet_s
+    return '', 0.0
 
 
 def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, source_seat, chain_id,
@@ -297,7 +359,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
         return base
 
     session_states = antigravity_api.load_session_states()
-    sid, run_state, busy, waiting_user = _seat_run_state(target_seat, reg, session_states=session_states, env=env)
+    sid, run_state, busy, waiting_user, conv = _seat_run_state_detail(target_seat, reg, session_states=session_states, env=env)
     base['run_state'] = run_state
 
     if not tmux.in_tmux(env):
@@ -360,6 +422,23 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
             ensure_watcher(env=env)
         _best_effort_sync(env)
         base.update(action='queued', queue_id=qid, reason=pane_state)
+        return base
+
+    quiet_reason, quiet_until = _check_active_window_guard(
+        sid, win, session_states, conv=conv, env=env, now=now
+    )
+    if quiet_reason:
+        nb = max(quiet_until, until if rem > 0 else 0.0)
+        qid = enqueue(
+            target_seat, notice_id, trigger, session_id=sid,
+            reason=quiet_reason,
+            direction=direction, item_id=item_id, source_seat=source_seat,
+            chain_id=chain_id, not_before=nb,
+        )
+        if start_watcher:
+            ensure_watcher(env=env)
+        _best_effort_sync(env)
+        base.update(action='queued', queue_id=qid, reason=quiet_reason)
         return base
 
     # Guardrail (c): same-pair cooldown coalesces rapid wakeups into a single delayed queue drain.
@@ -564,7 +643,7 @@ def drain_queue(*, seat=None, env=None, now=None):
                                'direction': direction, 'chain_id': chain_id, 'action': 'degraded-max-hops'})
                 continue
             not_before = float(it.get('not_before') or 0.0)
-            if not_before > now:
+            if not_before > now and it.get('reason') != 'active_quiet_wait':
                 continue
             rem, until = _cooldown_remaining(guard, it.get('source_seat', ''), target, now)
             if rem > 0:
@@ -579,7 +658,7 @@ def drain_queue(*, seat=None, env=None, now=None):
             win = tmux.find_seat_window(target, reg, session_states=session_states, env=env)
             if not win or not win.get('pane_id'):
                 continue
-            _, run_state, busy, waiting_user = _seat_run_state(target, reg, session_states=session_states, env=env)
+            sid, run_state, busy, waiting_user, conv = _seat_run_state_detail(target, reg, session_states=session_states, env=env)
             if busy or waiting_user:
                 new_reason = 'waiting_user' if waiting_user else 'busy'
                 for x in group:
@@ -593,6 +672,17 @@ def drain_queue(*, seat=None, env=None, now=None):
                     if x.get('reason') != pane_state:
                         x['reason'] = pane_state
                         reason_changed = True
+                continue
+            quiet_reason, quiet_until = _check_active_window_guard(
+                sid, win, session_states, conv=conv, env=env, now=now
+            )
+            if quiet_reason:
+                for x in group:
+                    if x.get('reason') != quiet_reason:
+                        x['reason'] = quiet_reason
+                        reason_changed = True
+                    if quiet_until and float(x.get('not_before') or 0.0) != quiet_until:
+                        x['not_before'] = quiet_until
                 continue
             trigger = _format_merged_trigger(group)
             ok = tmux.send_wakeup(win['pane_id'], trigger, env=env)
