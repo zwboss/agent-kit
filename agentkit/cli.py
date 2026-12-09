@@ -210,8 +210,42 @@ def cmd_propose(a):
             target = 'global'
     elif a.kind in ('rule', 'policy') or (a.kind == 'norm' and a.target != 'domain'):
         target = 'global'
+    reply_to = getattr(a, 'reply_to', '') or ''
     iid = govern.add(kind, f'[{kind_name}] {a.text}', me, seats.project_root(os.getcwd()), session=sid,
-                     target=target, ref=peer if kind == 'crossseat' else '')
+                     target=target, ref=peer if kind == 'crossseat' else '', reply_to=reply_to)
+    if getattr(a, 'wakeup', False):
+        from . import dispatch
+        res = dispatch.wake_upstream(
+            iid,
+            source_seat=me,
+            reply_to=reply_to,
+            trigger=getattr(a, 'trigger', '') or '',
+            auto_open=bool(getattr(a, 'auto_open', False)),
+        )
+        if getattr(a, 'json', False):
+            print(json.dumps(res, ensure_ascii=False, indent=1))
+            return 0
+        seat_label = seats.label(res['seat']) if res.get('seat') else '-'
+        act = res.get('action')
+        if act == 'woken':
+            print(t('propose.woken', id=iid, seat=seat_label, window=res['window'], state=res.get('run_state', '')))
+        elif act == 'launched':
+            print(t('propose.launched', id=iid, seat=seat_label, window=res['window']))
+        elif act == 'queued':
+            print(t('propose.queued', id=iid, seat=seat_label, state=res.get('run_state', '')))
+        elif act == 'cooldown':
+            print(t('propose.cooldown', id=iid, seat=seat_label, sec=res.get('cooldown_remaining', 0)))
+        elif act == 'degraded-max-hops':
+            print(t('propose.degraded-max-hops', id=iid, seat=seat_label, chain=res.get('chain_id', iid),
+                    hops=res.get('hops', 0), max_hops=res.get('max_hops', dispatch.DEFAULT_MAX_HOPS)))
+        elif act == 'already-woken':
+            print(t('propose.already-woken', id=iid))
+        else:
+            print(t('propose.no-window', id=iid, seat=seat_label))
+        return 0
+    if getattr(a, 'json', False):
+        print(json.dumps({'id': iid, 'reply_to': reply_to, 'action': 'passive'}, ensure_ascii=False, indent=1))
+        return 0
     print(t('cli.proposed', id=iid))
     return 0
 
@@ -899,7 +933,8 @@ def cmd_dispatch(a):
             print(json.dumps(events, ensure_ascii=False, indent=1))
         elif events:
             for ev in events:
-                print(f"{ev.get('seat')} {ev.get('notice_id', '')}: {ev.get('action')}")
+                ref_id = ev.get('ids') or ev.get('notice_id') or ev.get('item_id') or ''
+                print(f"{ev.get('seat')} {ref_id}: {ev.get('action')}")
         else:
             print(t('dispatch.empty'))
         return 0
@@ -911,7 +946,9 @@ def cmd_dispatch(a):
             print(t('dispatch.empty'))
         else:
             for it in items:
-                print(f"{it['id']} {it['seat']} {it.get('notice_id', '')} ({it.get('reason', '')}) {it.get('created', '')[:16]}")
+                ref_id = it.get('notice_id') or it.get('item_id') or ''
+                direction = it.get('direction', 'downstream')
+                print(f"{it['id']} [{direction}] {it['seat']} {ref_id} ({it.get('reason', '')}) {it.get('created', '')[:16]}")
         return 0
     if not getattr(a, 'seat', '') or not getattr(a, 'text', ''):
         raise ValueError('dispatch requires <seat> and <text> (or --status / --drain / --watch-queue)')
@@ -924,6 +961,7 @@ def cmd_dispatch(a):
         auto_open=not getattr(a, 'no_open', False),
         cwd=getattr(a, 'cwd', '') or '',
         harness=getattr(a, 'harness', '') or '',
+        reply_to=getattr(a, 'reply_to', '') or '',
     )
     if getattr(a, 'json', False):
         print(json.dumps(res, ensure_ascii=False, indent=1))
@@ -936,6 +974,13 @@ def cmd_dispatch(a):
         print(t('dispatch.launched', id=res['notice_id'], seat=label, window=res['window']))
     elif act == 'queued':
         print(t('dispatch.queued', id=res['notice_id'], seat=label, state=res.get('run_state', '')))
+    elif act == 'cooldown':
+        print(t('dispatch.cooldown', id=res['notice_id'], seat=label, sec=res.get('cooldown_remaining', 0)))
+    elif act == 'degraded-max-hops':
+        print(t('dispatch.degraded-max-hops', id=res['notice_id'], seat=label, chain=res.get('chain_id', res['notice_id']),
+                hops=res.get('hops', 0), max_hops=res.get('max_hops', dispatch.DEFAULT_MAX_HOPS)))
+    elif act == 'already-woken':
+        print(t('dispatch.already-woken', id=res['notice_id']))
     else:
         print(t('dispatch.no-window', id=res['notice_id'], seat=label))
     return 0
@@ -1038,6 +1083,11 @@ def run(argv=None):
     p.add_argument('--kind', choices=['rule', 'norm', 'policy', 'skill', 'memory', 'crossseat'])
     p.add_argument('--target', choices=['global', 'domain'])
     p.add_argument('--seat', help='recipient of a crossseat proposal')
+    p.add_argument('--wakeup', action='store_true', help='state-aware wakeup of the upstream handler in tmux (queues if busy)')
+    p.add_argument('--reply-to', dest='reply_to', default='', help='link proposal to an upstream dispatch notice ID (e.g. N-0005)')
+    p.add_argument('--trigger', default='', help='with --wakeup: custom short trigger line')
+    p.add_argument('--open', dest='auto_open', action='store_true', help='with --wakeup: allow opening upstream tmux window if unopened')
+    p.add_argument('--json', action='store_true')
     p = sub.add_parser('inbox')
     p.add_argument('action', nargs='?', choices=['list', 'show', 'close', 'escalate'])
     p.add_argument('id', nargs='?')
@@ -1116,6 +1166,7 @@ def run(argv=None):
     p.add_argument('--no-open', dest='no_open', action='store_true', help='with --now: do not auto-open a tmux window')
     p.add_argument('--cwd', default='', help='with --now: working directory if launching a window')
     p.add_argument('--harness', default='', help='with --now: harness override if launching a window')
+    p.add_argument('--reply-to', dest='reply_to', default='', help='with --now: link dispatch to a prior item ID (e.g. I-0007)')
     p.add_argument('--json', action='store_true')
     p = sub.add_parser('dispatch')
     p.add_argument('seat', nargs='?', default='')
@@ -1124,6 +1175,7 @@ def run(argv=None):
     p.add_argument('--no-open', dest='no_open', action='store_true', help='do not auto-open a tmux window if unopened')
     p.add_argument('--cwd', default='', help='working directory if auto-opening a tmux window')
     p.add_argument('--harness', default='', help='harness override if auto-opening a tmux window')
+    p.add_argument('--reply-to', dest='reply_to', default='', help='link dispatch to a prior item ID (e.g. I-0007) for chain tracking')
     p.add_argument('--status', action='store_true', help='show queued dispatches waiting for busy seats')
     p.add_argument('--drain', action='store_true', help='attempt one pass draining queued dispatches')
     p.add_argument('--watch-queue', dest='watch_queue', action='store_true', help='run single-instance background queue watcher')

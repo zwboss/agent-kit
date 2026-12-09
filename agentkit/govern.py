@@ -44,7 +44,7 @@ def inbox():
 
 
 def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', target=None, origin=None,
-        fingerprint='', command_digests=()):
+        fingerprint='', command_digests=(), reply_to=''):
     """New inbox item; with `dedupe`, an open item with the same key is reused instead."""
     reg = seats.registry()
     origin = seats.domain(seat, session, reg) if origin is None else origin
@@ -111,6 +111,8 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
         item = dict(id=iid, kind=kind, text=text[:1500], seat=seat, project=project, ref=ref, dedupe=dedupe,
                     created=store.now(), created_unix=time.time(), status='open', blocking=kind in BLOCKING,
                     origin_domain=origin, requested_scope=requested, handler=route)
+        if reply_to:
+            item['reply_to'] = reply_to
         if fingerprint:
             item['fingerprint'] = fingerprint
             if kind == 'unapproved':
@@ -121,6 +123,12 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
         receiver = (seats.reviewer(reg) if route == 'review' else seats.lead_of(route, reg)) or seats.governance_of(reg)
         if receiver:
             push(receiver, t('inbox.notify', id=iid, kind=kind, text=text[:200]))
+        if kind in BLOCKING:
+            def _wake_blocking():
+                from . import dispatch, tmux
+                if tmux.in_tmux():
+                    dispatch.wake_upstream(iid, source_seat=seat, reply_to=reply_to, auto_open=False)
+            store.audit(_wake_blocking)
     return iid
 
 

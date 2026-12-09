@@ -7,6 +7,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -395,9 +396,9 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertEqual(dispatch.drain_queue(), [])
         self.assertFalse(any(c[:1] == ['send-keys'] for c in self.tmux_calls()))
 
-        # Flip to IDLE -> drain sends ONE deduplicated wakeup covering both notice IDs
+        # Flip to IDLE (after cooldown window) -> drain sends ONE deduplicated wakeup covering both notice IDs
         self.ls.set_conv(self.lead_sid, title='前端主管', summary='完成', run_state='RUN_STATE_IDLE')
-        events = dispatch.drain_queue()
+        events = dispatch.drain_queue(now=time.time() + 60)
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]['action'], 'woken')
         self.assertIn(res_busy1['notice_id'], events[0]['notice_id'])
@@ -516,6 +517,173 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         blocks, _, _ = hook.judge('name:frontend-lead', str(self.project), command=f'agent-kit dispatch dir:{self.project} "hi"', session_id=self.lead_sid)
         self.assertTrue(blocks)
 
+
+    def test_propose_passive_default_vs_upstream_wakeup_idle_busy_and_closed(self):
+        reg = seats.registry()
+        gov_seat = f'dir:{self.project}'
+        opened = tmux.open_seat_window(gov_seat, reg, session_id=self.gov_sid)
+        self.assertTrue(opened['ok'])
+        self.tmux_log.write_text('')
+
+        lead_env = {'ANTIGRAVITY_CONVERSATION_ID': self.lead_sid, 'ANTIGRAVITY_AGENT': '1'}
+        # 1. Default propose is strictly passive (no send-keys, no queue entry)
+        code, out, err = self.cli('propose', '--kind', 'policy', '--target', 'global', '被动提案测试', cwd=str(self.project), env=lead_env)
+        self.assertEqual(code, 0, err)
+        self.assertIn('I-0001', out)
+        self.assertFalse(any(c[:1] == ['send-keys'] for c in self.tmux_calls()))
+        self.assertEqual(dispatch.queue_items('queued'), [])
+
+        # 2. Active propose --wakeup while upstream CEO is IDLE -> sends short trigger immediately
+        code, out, err = self.cli(
+            'propose', '--kind', 'policy', '--target', 'global', '--wakeup', '--json', '主动唤醒提案一',
+            cwd=str(self.project), env=lead_env,
+        )
+        self.assertEqual(code, 0, err)
+        res_idle = json.loads(out)
+        self.assertEqual(res_idle['action'], 'woken')
+        self.assertEqual(res_idle['direction'], 'upstream')
+        self.assertEqual(res_idle['seat'], gov_seat)
+        sent = [c for c in self.tmux_calls() if c[:1] == ['send-keys'] and '-l' in c]
+        self.assertEqual(len(sent), 1)
+        self.assertIn(res_idle['item_id'], sent[0][-1])
+
+        # 3. Active propose --wakeup while upstream CEO is RUNNING -> never interrupts, queues until idle
+        self.tmux_log.write_text('')
+        self.ls.set_conv(self.gov_sid, title='CEO', summary='忙碌中', run_state='RUN_STATE_RUNNING')
+        iid_busy = govern.add('proposal', '[policy] 忙碌时提案', 'name:frontend-lead', str(self.project),
+                              session=self.lead_sid, target='global')
+        res_busy = dispatch.wake_upstream(iid_busy, source_seat='name:frontend-lead', start_watcher=False, now=time.time() + 40)
+        self.assertEqual(res_busy['action'], 'queued')
+        self.assertFalse(any(c[:1] == ['send-keys'] for c in self.tmux_calls()))
+
+        # Still busy -> drain does nothing
+        self.assertEqual(dispatch.drain_queue(now=time.time() + 45), [])
+        # Flip CEO to IDLE -> drain wakes CEO once with iid_busy
+        self.ls.set_conv(self.gov_sid, title='CEO', summary='空闲', run_state='RUN_STATE_IDLE')
+        events = dispatch.drain_queue(now=time.time() + 80)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['action'], 'woken')
+        self.assertIn(iid_busy, events[0]['item_id'])
+        sent_drain = [c for c in self.tmux_calls() if c[:1] == ['send-keys'] and '-l' in c]
+        self.assertEqual(len(sent_drain), 1)
+
+        # 4. If upstream closes the queued item before drain runs -> cancelled with ZERO wakeup
+        self.tmux_log.write_text('')
+        self.ls.set_conv(self.gov_sid, title='CEO', run_state='RUN_STATE_RUNNING')
+        iid_close = govern.add('proposal', '[policy] 会提前关闭的提案', 'name:frontend-lead', str(self.project),
+                               session=self.lead_sid, target='global')
+        res_q = dispatch.wake_upstream(iid_close, source_seat='name:frontend-lead', start_watcher=False, now=time.time() + 120)
+        self.assertEqual(res_q['action'], 'queued')
+        err_close = govern.close(iid_close, 'reason', 'already handled by governance directly', actor=(gov_seat, self.gov_sid))
+        self.assertEqual(err_close, '')
+        # Closing writes passive seatbox.closed notice and MUST NEVER reverse-wake downstream
+        self.assertFalse(any(c[:1] == ['send-keys'] for c in self.tmux_calls()))
+        self.ls.set_conv(self.gov_sid, title='CEO', run_state='RUN_STATE_IDLE')
+        events_closed = dispatch.drain_queue(now=time.time() + 160)
+        self.assertEqual(len(events_closed), 1)
+        self.assertEqual(events_closed[0]['action'], 'already-closed')
+        self.assertFalse(any(c[:1] == ['send-keys'] for c in self.tmux_calls()))
+
+    def test_upstream_wakeup_routes_domain_and_unopened_safe_default(self):
+        reg = seats.registry()
+        # Unopened upstream window defaults to safe passive no-window (does not force-spawn)
+        iid_gov = govern.add('proposal', '[policy] 未开窗总控提案', 'name:frontend-lead', str(self.project),
+                             session=self.lead_sid, target='global')
+        res_no = dispatch.wake_upstream(iid_gov, source_seat='name:frontend-lead', start_watcher=False)
+        self.assertEqual(res_no['action'], 'no-window')
+        self.assertEqual(len(self.tmux_windows()), 0)
+
+        # Domain-targeted proposal from L3 worker routes to L2 domain lead, NOT governance
+        tmux.open_seat_window('name:frontend-lead', reg, session_id=self.lead_sid)
+        self.tmux_log.write_text('')
+        iid_dom = govern.add('proposal', '[proposal] 领域内提案', 'name:frontend-worker', str(self.project),
+                             session=self.child_sid, target='domain')
+        res_dom = dispatch.wake_upstream(iid_dom, source_seat='name:frontend-worker', start_watcher=False)
+        self.assertEqual(res_dom['action'], 'woken')
+        self.assertEqual(res_dom['seat'], 'name:frontend-lead')
+        self.assertEqual(res_dom['window'], '前端主管')
+
+    def test_anti_ping_pong_guardrails_single_shot_max_hops_and_cooldown(self):
+        reg = seats.registry()
+        gov_seat = f'dir:{self.project}'
+        tmux.open_seat_window(gov_seat, reg, session_id=self.gov_sid)
+        tmux.open_seat_window('name:frontend-lead', reg, session_id=self.lead_sid)
+        self.tmux_log.write_text('')
+
+        # Guardrail (a): single-shot per item + close receipt blocked
+        t0 = 1000000.0
+        iid_once = govern.add('proposal', '[policy] 单次触发测试', 'name:frontend-lead', str(self.project),
+                              session=self.lead_sid, target='global')
+        r1 = dispatch.wake_upstream(iid_once, source_seat='name:frontend-lead', start_watcher=False, now=t0)
+        self.assertEqual(r1['action'], 'woken')
+        r2 = dispatch.wake_upstream(iid_once, source_seat='name:frontend-lead', start_watcher=False, now=t0 + 100)
+        self.assertEqual(r2['action'], 'already-woken')
+        self.assertEqual(len([c for c in self.tmux_calls() if c[:1] == ['send-keys'] and '-l' in c]), 1)
+        # Close receipt kind='closed' is explicitly refused from waking
+        blocked = dispatch.dispatch('name:frontend-lead', 'closed', actor=(gov_seat, self.gov_sid), kind='closed', start_watcher=False)
+        self.assertEqual(blocked['action'], 'blocked-close-receipt')
+
+        # Guardrail (c): same-pair 30s cooldown coalesces rapid wakeups into one delayed drain
+        self.tmux_log.write_text('')
+        t1 = t0 + 200.0
+        iid_cd1 = govern.add('proposal', '[policy] 冷却测试1', 'name:frontend-lead', str(self.project),
+                             session=self.lead_sid, target='global')
+        iid_cd2 = govern.add('proposal', '[policy] 冷却测试2', 'name:frontend-lead', str(self.project),
+                             session=self.lead_sid, target='global')
+        iid_cd3 = govern.add('proposal', '[policy] 冷却测试3', 'name:frontend-lead', str(self.project),
+                             session=self.lead_sid, target='global')
+        c1 = dispatch.wake_upstream(iid_cd1, source_seat='name:frontend-lead', start_watcher=False, now=t1)
+        self.assertEqual(c1['action'], 'woken')
+        c2 = dispatch.wake_upstream(iid_cd2, source_seat='name:frontend-lead', start_watcher=False, now=t1 + 5)
+        c3 = dispatch.wake_upstream(iid_cd3, source_seat='name:frontend-lead', start_watcher=False, now=t1 + 10)
+        self.assertEqual(c2['action'], 'cooldown')
+        self.assertEqual(c3['action'], 'cooldown')
+        # Still inside 30s cooldown -> drain does NOT send yet
+        self.assertEqual(dispatch.drain_queue(now=t1 + 20), [])
+        self.assertEqual(len([c for c in self.tmux_calls() if c[:1] == ['send-keys'] and '-l' in c]), 1)
+        # Past 30s cooldown -> drain coalesces iid_cd2 & iid_cd3 into ONE single wakeup
+        ev_cd = dispatch.drain_queue(now=t1 + 31)
+        self.assertEqual(len(ev_cd), 1)
+        self.assertEqual(ev_cd[0]['action'], 'woken')
+        self.assertIn(iid_cd2, ev_cd[0]['item_id'])
+        self.assertIn(iid_cd3, ev_cd[0]['item_id'])
+        self.assertEqual(len([c for c in self.tmux_calls() if c[:1] == ['send-keys'] and '-l' in c]), 2)
+
+        # Guardrail (b): chain hop cap (max_hops=3) degrades hop 4 to passive and logs warning
+        self.tmux_log.write_text('')
+        t2 = t1 + 200.0
+        # Hop 1: CEO -> lead (N-xxxx)
+        h1 = dispatch.dispatch('name:frontend-lead', '链任务第1跳', actor=(gov_seat, self.gov_sid),
+                               start_watcher=False, now=t2)
+        self.assertEqual(h1['action'], 'woken')
+        self.assertEqual(h1['hops'], 1)
+        # Hop 2: lead -> CEO (--reply-to N-xxxx)
+        i2 = govern.add('proposal', '[policy] 链任务第2跳', 'name:frontend-lead', str(self.project),
+                        session=self.lead_sid, target='global', reply_to=h1['notice_id'])
+        h2 = dispatch.wake_upstream(i2, source_seat='name:frontend-lead', reply_to=h1['notice_id'],
+                                    start_watcher=False, now=t2 + 40)
+        self.assertEqual(h2['action'], 'woken')
+        self.assertEqual(h2['chain_id'], h1['chain_id'])
+        self.assertEqual(h2['hops'], 2)
+        # Hop 3: CEO -> lead (--reply-to I-xxxx)
+        h3 = dispatch.dispatch('name:frontend-lead', '链任务第3跳', actor=(gov_seat, self.gov_sid),
+                               reply_to=i2, start_watcher=False, now=t2 + 80)
+        self.assertEqual(h3['action'], 'woken')
+        self.assertEqual(h3['chain_id'], h1['chain_id'])
+        self.assertEqual(h3['hops'], 3)
+        # Hop 4: lead -> CEO (--reply-to h3['notice_id']) -> exceeds max_hops=3 -> degraded to passive + warning!
+        i4 = govern.add('proposal', '[policy] 链任务第4跳应降级', 'name:frontend-lead', str(self.project),
+                        session=self.lead_sid, target='global', reply_to=h3['notice_id'])
+        h4 = dispatch.wake_upstream(i4, source_seat='name:frontend-lead', reply_to=h3['notice_id'],
+                                    start_watcher=False, now=t2 + 120)
+        self.assertEqual(h4['action'], 'degraded-max-hops')
+        self.assertEqual(h4['chain_id'], h1['chain_id'])
+        self.assertEqual(h4['hops'], 3)
+        self.assertEqual(len([c for c in self.tmux_calls() if c[:1] == ['send-keys'] and '-l' in c]), 3)
+        # Activity warning logged for dispatch-guard
+        act_log = store.state('activity.jsonl').read_text(encoding='utf-8')
+        self.assertIn('dispatch-guard', act_log)
+        self.assertIn('max_hops', act_log)
 
 if __name__ == '__main__':
     unittest.main()

@@ -192,11 +192,19 @@ first; each closes by naming what it left behind (`--left memory:<file> | norm:<
   (`$TMUX` is set), `agent-kit seat new ... --session <id>` automatically opens a matching named tmux
   window running `agy --conversation <id>` (add `--task "<initial task>"` to start executing immediately,
   or `--no-tmux` to skip opening a window).
-- **cross-seat dispatch**: `agent-kit tell <seat> "<msg>"` queues a passive notice for the seat's next turn
-  without interrupting it. For active task dispatch with immediate state-aware wakeup in CLI + tmux, use
-  `agent-kit dispatch <seat> "<task>"` (or `agent-kit tell <seat> "<task>" --now`): if the seat is idle
-  (`RUN_STATE_IDLE`), a short trigger wakes its tmux window so the hook injects the full task; if busy
-  (`RUN_STATE_RUNNING`), it queues cleanly without interrupting and wakes once the turn finishes.
+- **cross-seat dispatch (bidirectional, state-aware)**:
+  - Downstream: `agent-kit tell <seat> "<msg>"` queues a passive notice for the seat's next turn without
+    interrupting it. For active task dispatch with state-aware wakeup in CLI + tmux, use
+    `agent-kit dispatch <seat> "<task>" [--reply-to <I-xxxx>]` (or `agent-kit tell <seat> "<task>" --now`):
+    if the seat is idle (`RUN_STATE_IDLE`), a short trigger wakes its tmux window so the hook injects the full
+    task; if busy (`RUN_STATE_RUNNING`), it queues cleanly without interrupting and wakes once the turn finishes.
+  - Upstream: `agent-kit propose "<text>"` passively writes to the upstream inbox by default. Pass `--wakeup`
+    (and optionally `--reply-to <N-xxxx>` to link to a dispatched task) for state-aware upstream wakeup
+    reusing the same idle/busy queue logic (`blocking` inbox items also support upstream wakeup in tmux).
+  - Anti-ping-pong guardrails: (a) single-shot per `I-xxxx`/`N-xxxx` (and `inbox close` receipts never
+    reverse-wake downstream); (b) chain hop limit (`dispatch_max_hops`, default `3`) degrades to passive with
+    an activity warning; (c) same-pair cooldown (`dispatch_cooldown_seconds`, default `30s`) coalesces rapid
+    wakeups into a single delayed drain.
 - **CLI + tmux org chart**: run `agent-kit org` (interactive clickable TUI; `--popup` for tmux popup,
   `--sidebar` for a side pane, `--install-tmux` to add `prefix + g` and live status badges on tmux windows).
 - **unapproved**: ask the user to approve the listed verify commands. **confirm**: a new rule waits for the

@@ -1,14 +1,33 @@
-"""Two-tier cross-seat dispatch with state-aware wakeup and non-interrupting queue drain."""
+"""Two-tier bidirectional cross-seat dispatch with state-aware wakeup and anti-ping-pong guardrails."""
 import fcntl
 import os
 import subprocess
 import time
 
-from . import antigravity_api, govern, seats, store, tmux
+from . import activity, antigravity_api, config, govern, seats, store, tmux
 
 QUEUE_FILE = 'dispatch-queue.json'
+GUARD_FILE = 'dispatch-guard.json'
 WATCHER_LOCK = 'dispatch-watcher.lock'
 DEFAULT_TRIGGER = '请查收收件箱任务 {id} 并按要求执行'
+DEFAULT_UPSTREAM_TRIGGER = '请查收治理收件箱 {id} 并处理'
+DEFAULT_MAX_HOPS = 3
+DEFAULT_COOLDOWN_SECONDS = 30.0
+MAX_GUARD_ENTRIES = 200
+
+
+def max_hops():
+    val = config.policy().get('dispatch_max_hops', DEFAULT_MAX_HOPS)
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        return DEFAULT_MAX_HOPS
+    return val
+
+
+def cooldown_seconds():
+    val = config.policy().get('dispatch_cooldown_seconds', DEFAULT_COOLDOWN_SECONDS)
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+        return DEFAULT_COOLDOWN_SECONDS
+    return float(val)
 
 
 def _read_queue():
@@ -18,6 +37,116 @@ def _read_queue():
     data.setdefault('next', 1)
     data.setdefault('items', [])
     return data
+
+
+def _read_guard():
+    data = store.read_json(store.state(GUARD_FILE), {})
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault('woken_items', {})
+    data.setdefault('chains', {})
+    data.setdefault('item_chains', {})
+    data.setdefault('pair_last_wake', {})
+    return data
+
+
+def _prune_mapping(mapping, limit=MAX_GUARD_ENTRIES, *, key_fn=None):
+    if len(mapping) <= limit:
+        return
+    ordered = sorted(mapping.items(), key=key_fn or (lambda kv: float(kv[1]) if isinstance(kv[1], (int, float)) else 0.0))
+    for k, _ in ordered[:-limit]:
+        mapping.pop(k, None)
+
+
+def _pair_key(source_seat, target_seat):
+    return f'{source_seat or "*"}->{target_seat or "*"}'
+
+
+def _resolve_chain(guard, item_id, reply_to='', explicit_chain=''):
+    chains = guard.setdefault('item_chains', {})
+    if explicit_chain:
+        chain_id = explicit_chain
+    elif reply_to:
+        chain_id = chains.get(reply_to) or reply_to
+    else:
+        chain_id = chains.get(item_id) or item_id
+    if item_id:
+        chains[item_id] = chain_id
+    return chain_id
+
+
+def _chain_hops(guard, chain_id):
+    info = (guard.get('chains') or {}).get(chain_id)
+    if isinstance(info, dict):
+        return int(info.get('hops') or 0)
+    return 0
+
+
+def _cooldown_remaining(guard, source_seat, target_seat, now):
+    cd = cooldown_seconds()
+    if cd <= 0:
+        return 0.0, 0.0
+    last_at = float((guard.get('pair_last_wake') or {}).get(_pair_key(source_seat, target_seat)) or 0.0)
+    if last_at <= 0:
+        return 0.0, 0.0
+    until = last_at + cd
+    rem = until - now
+    return (rem, until) if rem > 0 else (0.0, 0.0)
+
+
+def _record_wakeup(item_ids, *, source_seat='', source_seats=None, target_seat='', chain_ids=None, now=None):
+    now = time.time() if now is None else float(now)
+    path = store.state(GUARD_FILE)
+    chain_ids = chain_ids or {}
+    senders = list(dict.fromkeys(source_seats)) if source_seats else [source_seat or '']
+    primary_source = senders[0] if senders else ''
+    with store.update_json(path, within=store.state()) as g:
+        woken = g.setdefault('woken_items', {})
+        chains = g.setdefault('chains', {})
+        item_chains = g.setdefault('item_chains', {})
+        pairs = g.setdefault('pair_last_wake', {})
+        bumped = set()
+        for iid in item_ids:
+            if not iid:
+                continue
+            cid = chain_ids.get(iid) or item_chains.get(iid) or iid
+            item_chains[iid] = cid
+            if cid not in bumped:
+                info = chains.get(cid)
+                hops = (int(info.get('hops') or 0) if isinstance(info, dict) else 0) + 1
+                chains[cid] = {'hops': hops, 'updated': now}
+                bumped.add(cid)
+            else:
+                hops = int((chains.get(cid) or {}).get('hops') or 1)
+            woken[iid] = {
+                'at': now,
+                'chain_id': cid,
+                'hop': hops,
+                'from': primary_source,
+                'to': target_seat or '',
+            }
+        for src in senders:
+            pairs[_pair_key(src, target_seat)] = now
+        _prune_mapping(woken, key_fn=lambda kv: float((kv[1] or {}).get('at', 0)) if isinstance(kv[1], dict) else 0.0)
+        _prune_mapping(chains, key_fn=lambda kv: float((kv[1] or {}).get('updated', 0)) if isinstance(kv[1], dict) else 0.0)
+        _prune_mapping(pairs)
+        if len(item_chains) > MAX_GUARD_ENTRIES * 2:
+            keep = list(item_chains.items())[-(MAX_GUARD_ENTRIES * 2):]
+            g['item_chains'] = dict(keep)
+
+
+def _register_chain(item_id, *, reply_to='', chain_id=''):
+    path = store.state(GUARD_FILE)
+    with store.update_json(path, within=store.state()) as g:
+        resolved = _resolve_chain(g, item_id, reply_to=reply_to, explicit_chain=chain_id)
+        return resolved, _chain_hops(g, resolved), dict(g)
+
+
+def _log_guard_warning(seat, text):
+    try:
+        activity.log(seat or '', 'dispatch-guard', text[:300])
+    except Exception:
+        pass
 
 
 def queue_items(status='queued'):
@@ -42,26 +171,58 @@ def _notice_still_pending(seat, notice_id):
     return False
 
 
-def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy'):
+def _inbox_item(item_id):
+    if not item_id:
+        return None
+    for it in govern.inbox().get('items') or []:
+        if isinstance(it, dict) and it.get('id') == item_id:
+            return it
+    return None
+
+
+def _inbox_item_still_open(item_id):
+    it = _inbox_item(item_id)
+    return bool(it and it.get('status') == 'open')
+
+
+def _item_key(entry):
+    return entry.get('item_id') or entry.get('notice_id') or ''
+
+
+def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction='downstream',
+            item_id='', source_seat='', chain_id='', not_before=0.0):
     path = store.state(QUEUE_FILE)
+    key = item_id or notice_id
     with store.update_json(path, within=store.state()) as d:
         d.setdefault('next', 1)
         d.setdefault('items', [])
+        # Guardrail (a): do not duplicate a queued wakeup for the same item/notice.
+        if key:
+            for existing in d['items']:
+                if isinstance(existing, dict) and existing.get('status') == 'queued' and _item_key(existing) == key:
+                    if not_before and float(existing.get('not_before') or 0.0) < not_before:
+                        existing['not_before'] = float(not_before)
+                    return existing['id']
         qid = f"Q-{d['next']:04d}"
         d['next'] += 1
         d['items'].append({
             'id': qid,
             'seat': seat,
+            'source_seat': source_seat or '',
+            'direction': direction,
             'session': session_id,
             'notice_id': notice_id,
+            'item_id': item_id,
+            'chain_id': chain_id or key,
             'trigger': trigger,
             'reason': reason,
+            'not_before': float(not_before or 0.0),
             'status': 'queued',
             'attempts': 0,
             'created': store.now(),
             'created_unix': time.time(),
         })
-        # Prune old completed entries (> 100).
+        # Prune old completed entries (> 50).
         done = [it for it in d['items'] if it.get('status') != 'queued']
         queued = [it for it in d['items'] if it.get('status') == 'queued']
         d['items'] = done[-50:] + queued
@@ -92,98 +253,252 @@ def _seat_run_state(seat, reg, *, session_states=None, env=None):
     return sid, (conv or {}).get('runState') or 'RUN_STATE_IDLE', False, False
 
 
-def dispatch(seat, text, *, actor=None, trigger='', auto_open=True, cwd='', harness='', env=None, start_watcher=True):
-    """Write a dispatched task to `seat`'s inbox and wake it immediately if idle, or queue if busy."""
+def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, source_seat, chain_id,
+                    text='', auto_open=False, cwd='', harness='', env=None, start_watcher=True, now=None):
+    """Shared state-aware wakeup engine with single-shot, max-hops, and same-pair cooldown guardrails."""
     env = os.environ if env is None else env
-    reg = seats.registry()
-    mid = govern.tell(seat, text, actor=actor, kind='dispatch')
-    short_trigger = (trigger or DEFAULT_TRIGGER.format(id=mid)).strip()
+    now = time.time() if now is None else float(now)
+    reg = seats.registry(cache_import=False)
+    key = item_id or notice_id
+    guard = _read_guard()
+    limit = max_hops()
+    hops = _chain_hops(guard, chain_id)
+
+    base = {
+        'notice_id': notice_id,
+        'item_id': item_id,
+        'seat': target_seat,
+        'source_seat': source_seat,
+        'direction': direction,
+        'chain_id': chain_id,
+        'hops': hops,
+        'max_hops': limit,
+        'run_state': '',
+        'window': '',
+        'queue_id': '',
+        'cooldown_remaining': 0.0,
+    }
+
+    # Guardrail (a): each item / notice may trigger at most ONE wakeup.
+    if key and key in (guard.get('woken_items') or {}):
+        base['action'] = 'already-woken'
+        return base
+
+    # Guardrail (b): chain hop cap forces degradation to passive inbox/seatbox + warning log.
+    if hops >= limit:
+        _log_guard_warning(
+            source_seat or target_seat,
+            f'max_hops ({limit}) reached on chain {chain_id} for {key} ({source_seat} -> {target_seat}); degraded to passive',
+        )
+        base['action'] = 'degraded-max-hops'
+        return base
+
     session_states = antigravity_api.load_session_states()
-    sid, run_state, busy, waiting_user = _seat_run_state(seat, reg, session_states=session_states, env=env)
+    sid, run_state, busy, waiting_user = _seat_run_state(target_seat, reg, session_states=session_states, env=env)
+    base['run_state'] = run_state
 
     if not tmux.in_tmux(env):
-        return {
-            'notice_id': mid,
-            'seat': seat,
-            'action': 'no-window',
-            'run_state': run_state,
-            'window': '',
-            'queue_id': '',
-        }
+        base['action'] = 'no-window'
+        return base
 
-    win = tmux.find_seat_window(seat, reg, session_states=session_states, env=env)
+    win = tmux.find_seat_window(target_seat, reg, session_states=session_states, env=env)
     if not win:
         if auto_open and sid:
-            # Launch new tmux window with a concise initial prompt referencing the inbox task.
-            init_prompt = short_trigger if len(text) > 280 else f'{short_trigger}：{text}'
+            rem, until = _cooldown_remaining(guard, source_seat, target_seat, now)
+            if rem > 0:
+                qid = enqueue(
+                    target_seat, notice_id, trigger, session_id=sid, reason='cooldown',
+                    direction=direction, item_id=item_id, source_seat=source_seat,
+                    chain_id=chain_id, not_before=until,
+                )
+                if start_watcher:
+                    ensure_watcher(env=env)
+                base.update(action='cooldown', queue_id=qid, cooldown_remaining=round(rem, 1))
+                return base
+            init_prompt = trigger if (not text or len(text) > 280) else f'{trigger}：{text}'
             opened = tmux.open_seat_window(
-                seat, reg, session_id=sid, cwd=cwd, harness=harness, prompt=init_prompt, focus=False, env=env
+                target_seat, reg, session_id=sid, cwd=cwd, harness=harness, prompt=init_prompt, focus=False, env=env
             )
             if opened.get('ok'):
+                _record_wakeup([key], source_seat=source_seat, target_seat=target_seat,
+                               chain_ids={key: chain_id}, now=now)
                 _best_effort_sync(env)
-                return {
-                    'notice_id': mid,
-                    'seat': seat,
-                    'action': 'launched',
-                    'run_state': run_state,
-                    'window': opened.get('window_name', ''),
-                    'queue_id': '',
-                }
-        return {
-            'notice_id': mid,
-            'seat': seat,
-            'action': 'no-window',
-            'run_state': run_state,
-            'window': '',
-            'queue_id': '',
-        }
+                base.update(action='launched', window=opened.get('window_name', ''), hops=hops + 1)
+                return base
+        base['action'] = 'no-window'
+        return base
 
+    base['window'] = win['window_name']
+
+    rem, until = _cooldown_remaining(guard, source_seat, target_seat, now)
     if busy or waiting_user:
-        qid = enqueue(seat, mid, short_trigger, session_id=sid, reason='waiting_user' if waiting_user else 'busy')
+        qid = enqueue(
+            target_seat, notice_id, trigger, session_id=sid,
+            reason='waiting_user' if waiting_user else 'busy',
+            direction=direction, item_id=item_id, source_seat=source_seat,
+            chain_id=chain_id, not_before=until if rem > 0 else 0.0,
+        )
         if start_watcher:
             ensure_watcher(env=env)
         _best_effort_sync(env)
-        return {
-            'notice_id': mid,
-            'seat': seat,
-            'action': 'queued',
-            'run_state': run_state,
-            'window': win['window_name'],
-            'queue_id': qid,
-        }
+        base.update(action='queued', queue_id=qid)
+        return base
 
-    woken = tmux.send_wakeup(win['pane_id'], short_trigger, env=env)
-    if woken:
+    # Guardrail (c): same-pair cooldown coalesces rapid wakeups into a single delayed queue drain.
+    if rem > 0:
+        qid = enqueue(
+            target_seat, notice_id, trigger, session_id=sid, reason='cooldown',
+            direction=direction, item_id=item_id, source_seat=source_seat,
+            chain_id=chain_id, not_before=until,
+        )
+        if start_watcher:
+            ensure_watcher(env=env)
         _best_effort_sync(env)
-        return {
-            'notice_id': mid,
-            'seat': seat,
-            'action': 'woken',
-            'run_state': run_state,
-            'window': win['window_name'],
-            'queue_id': '',
-        }
-    qid = enqueue(seat, mid, short_trigger, session_id=sid, reason='send_failed')
+        base.update(action='cooldown', queue_id=qid, cooldown_remaining=round(rem, 1))
+        return base
+
+    woken = tmux.send_wakeup(win['pane_id'], trigger, env=env)
+    if woken:
+        _record_wakeup([key], source_seat=source_seat, target_seat=target_seat,
+                       chain_ids={key: chain_id}, now=now)
+        _best_effort_sync(env)
+        base.update(action='woken', hops=hops + 1)
+        return base
+
+    qid = enqueue(
+        target_seat, notice_id, trigger, session_id=sid, reason='send_failed',
+        direction=direction, item_id=item_id, source_seat=source_seat,
+        chain_id=chain_id,
+    )
     if start_watcher:
         ensure_watcher(env=env)
-    return {
-        'notice_id': mid,
-        'seat': seat,
-        'action': 'queued',
-        'run_state': run_state,
-        'window': win['window_name'],
-        'queue_id': qid,
-    }
+    base.update(action='queued', queue_id=qid)
+    return base
 
 
-def drain_queue(*, seat=None, env=None):
-    """Attempt to wake any queued seats that have become idle; cancel items already delivered."""
+def dispatch(seat, text, *, actor=None, trigger='', auto_open=True, cwd='', harness='', env=None,
+             start_watcher=True, reply_to='', chain_id='', kind='dispatch', now=None):
+    """Write a dispatched task to `seat`'s inbox and wake it immediately if idle, or queue if busy."""
+    if kind == 'closed':
+        return {
+            'notice_id': '',
+            'item_id': '',
+            'seat': seat,
+            'direction': 'downstream',
+            'action': 'blocked-close-receipt',
+            'run_state': '',
+            'window': '',
+            'queue_id': '',
+        }
+    source_seat = actor[0] if isinstance(actor, (tuple, list)) and actor else (seats.governance() or '')
+    mid = govern.tell(seat, text, ref=reply_to, actor=actor, kind='dispatch')
+    resolved_chain, _, _ = _register_chain(mid, reply_to=reply_to, chain_id=chain_id)
+    short_trigger = (trigger or DEFAULT_TRIGGER.format(id=mid)).strip()
+    return _attempt_wakeup(
+        target_seat=seat,
+        item_id='',
+        notice_id=mid,
+        trigger=short_trigger,
+        direction='downstream',
+        source_seat=source_seat,
+        chain_id=resolved_chain,
+        text=text,
+        auto_open=auto_open,
+        cwd=cwd,
+        harness=harness,
+        env=env,
+        start_watcher=start_watcher,
+        now=now,
+    )
+
+
+def resolve_upstream_seat(item, reg=None):
+    """Resolve the legitimate upstream handler seat for a governance inbox item."""
+    reg = seats.registry(cache_import=False) if reg is None else reg
+    route = govern.handler(item, reg)
+    gov = seats.governance_of(reg)
+    if route == 'review':
+        return seats.reviewer(reg) or gov
+    if route == 'governance':
+        return gov
+    return seats.lead_of(route, reg) or gov
+
+
+def wake_upstream(item_id, *, source_seat='', reply_to='', chain_id='', trigger='',
+                  auto_open=False, cwd='', harness='', env=None, start_watcher=True, now=None):
+    """State-aware upstream wakeup for a governance/domain inbox item `I-xxxx`."""
+    item = _inbox_item(item_id)
+    if not item or item.get('status') != 'open':
+        return {
+            'notice_id': '',
+            'item_id': item_id,
+            'seat': '',
+            'source_seat': source_seat,
+            'direction': 'upstream',
+            'action': 'already-closed',
+            'run_state': '',
+            'window': '',
+            'queue_id': '',
+        }
+    reg = seats.registry(cache_import=False)
+    target = resolve_upstream_seat(item, reg)
+    sender = source_seat or item.get('seat', '')
+    if not target or target == sender:
+        return {
+            'notice_id': '',
+            'item_id': item_id,
+            'seat': target or '',
+            'source_seat': sender,
+            'direction': 'upstream',
+            'action': 'no-window',
+            'run_state': '',
+            'window': '',
+            'queue_id': '',
+        }
+    link = reply_to or item.get('reply_to', '')
+    resolved_chain, _, _ = _register_chain(item_id, reply_to=link, chain_id=chain_id)
+    short_trigger = (trigger or DEFAULT_UPSTREAM_TRIGGER.format(id=item_id)).strip()
+    return _attempt_wakeup(
+        target_seat=target,
+        item_id=item_id,
+        notice_id='',
+        trigger=short_trigger,
+        direction='upstream',
+        source_seat=sender,
+        chain_id=resolved_chain,
+        text='',
+        auto_open=auto_open,
+        cwd=cwd,
+        harness=harness,
+        env=env,
+        start_watcher=start_watcher,
+        now=now,
+    )
+
+
+def _format_merged_trigger(group):
+    if len(group) == 1:
+        return group[0].get('trigger') or DEFAULT_TRIGGER.format(id=_item_key(group[0]))
+    notices = [x['notice_id'] for x in group if x.get('notice_id')]
+    inboxes = [x['item_id'] for x in group if x.get('item_id')]
+    if notices and inboxes:
+        return f"请查收收件箱任务 {', '.join(notices)} 与治理收件 {', '.join(inboxes)} 并处理"
+    if inboxes:
+        return f"请查收治理收件箱 {', '.join(inboxes)} 并处理"
+    return f"请查收收件箱任务 {', '.join(notices)} 并按要求执行"
+
+
+def drain_queue(*, seat=None, env=None, now=None):
+    """Attempt to wake any queued seats that have become idle and passed cooldown; cancel handled items."""
     env = os.environ if env is None else env
+    now = time.time() if now is None else float(now)
     path = store.state(QUEUE_FILE)
     if not path.exists():
         return []
     reg = seats.registry(cache_import=False)
     session_states = antigravity_api.load_session_states()
+    guard = _read_guard()
+    limit = max_hops()
     events = []
     with store.update_json(path, within=store.state()) as d:
         items = d.get('items') or []
@@ -194,11 +509,48 @@ def drain_queue(*, seat=None, env=None):
             target = it.get('seat', '')
             if seat and target != seat:
                 continue
-            if it.get('notice_id') and not _notice_still_pending(target, it['notice_id']):
+            key = _item_key(it)
+            direction = it.get('direction') or ('upstream' if it.get('item_id') else 'downstream')
+            if key and key in (guard.get('woken_items') or {}):
+                it['status'] = 'already-woken'
+                it['closed'] = store.now()
+                it['note'] = 'already woken once'
+                events.append({'seat': target, 'notice_id': it.get('notice_id', ''), 'item_id': it.get('item_id', ''),
+                               'direction': direction, 'action': 'already-woken'})
+                continue
+            if direction == 'upstream' and it.get('item_id'):
+                if not _inbox_item_still_open(it['item_id']):
+                    it['status'] = 'closed'
+                    it['closed'] = store.now()
+                    it['note'] = 'already closed'
+                    events.append({'seat': target, 'notice_id': '', 'item_id': it['item_id'],
+                                   'direction': direction, 'action': 'already-closed'})
+                    continue
+            elif it.get('notice_id') and not _notice_still_pending(target, it['notice_id']):
                 it['status'] = 'delivered'
                 it['closed'] = store.now()
                 it['note'] = 'already delivered'
-                events.append({'seat': target, 'notice_id': it.get('notice_id'), 'action': 'already-delivered'})
+                events.append({'seat': target, 'notice_id': it['notice_id'], 'item_id': '',
+                               'direction': direction, 'action': 'already-delivered'})
+                continue
+            chain_id = it.get('chain_id') or (guard.get('item_chains') or {}).get(key) or key
+            if _chain_hops(guard, chain_id) >= limit:
+                it['status'] = 'degraded'
+                it['closed'] = store.now()
+                it['note'] = f'max_hops({limit}) exceeded'
+                _log_guard_warning(
+                    it.get('source_seat') or target,
+                    f'max_hops ({limit}) reached on chain {chain_id} for {key}; degraded queued wakeup to passive',
+                )
+                events.append({'seat': target, 'notice_id': it.get('notice_id', ''), 'item_id': it.get('item_id', ''),
+                               'direction': direction, 'chain_id': chain_id, 'action': 'degraded-max-hops'})
+                continue
+            not_before = float(it.get('not_before') or 0.0)
+            if not_before > now:
+                continue
+            rem, until = _cooldown_remaining(guard, it.get('source_seat', ''), target, now)
+            if rem > 0:
+                it['not_before'] = until
                 continue
             by_seat.setdefault(target, []).append(it)
 
@@ -211,16 +563,39 @@ def drain_queue(*, seat=None, env=None):
             _, run_state, busy, waiting_user = _seat_run_state(target, reg, session_states=session_states, env=env)
             if busy or waiting_user:
                 continue
-            ids = ', '.join(x['notice_id'] for x in group if x.get('notice_id'))
-            trigger = group[-1].get('trigger') if len(group) == 1 else f'请查收收件箱任务 {ids} 并按要求执行'
+            trigger = _format_merged_trigger(group)
             ok = tmux.send_wakeup(win['pane_id'], trigger, env=env)
+            woken_keys = []
+            chain_map = {}
+            sources = set()
             for x in group:
                 x['attempts'] = int(x.get('attempts') or 0) + 1
                 if ok:
                     x['status'] = 'woken'
                     x['closed'] = store.now()
+                    k = _item_key(x)
+                    if k:
+                        woken_keys.append(k)
+                        chain_map[k] = x.get('chain_id') or k
+                    sources.add(x.get('source_seat', ''))
             if ok:
-                events.append({'seat': target, 'notice_id': ids, 'action': 'woken', 'run_state': run_state})
+                _record_wakeup(
+                    woken_keys,
+                    source_seats=sources or {''},
+                    target_seat=target,
+                    chain_ids=chain_map,
+                    now=now,
+                )
+                guard = _read_guard()
+                ids = ', '.join(woken_keys)
+                events.append({
+                    'seat': target,
+                    'notice_id': ', '.join(x['notice_id'] for x in group if x.get('notice_id')),
+                    'item_id': ', '.join(x['item_id'] for x in group if x.get('item_id')),
+                    'ids': ids,
+                    'action': 'woken',
+                    'run_state': run_state,
+                })
     if events:
         _best_effort_sync(env)
     return events
@@ -272,12 +647,17 @@ def watch_queue(*, poll_interval=3.0, max_seconds=3600, env=None):
         deadline = time.time() + max_seconds
         try:
             while time.time() < deadline:
-                if not queue_items('queued'):
+                queued = queue_items('queued')
+                if not queued:
                     break
                 drain_queue(env=env)
-                if not queue_items('queued'):
+                queued = queue_items('queued')
+                if not queued:
                     break
-                time.sleep(poll_interval)
+                now = time.time()
+                future = [float(x.get('not_before') or 0.0) - now for x in queued if float(x.get('not_before') or 0.0) > now]
+                sleep_s = min(poll_interval, max(0.5, min(future))) if future else poll_interval
+                time.sleep(sleep_s)
         finally:
             _best_effort_sync(env)
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)

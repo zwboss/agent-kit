@@ -98,9 +98,10 @@ or any names you like. The window ID in `agent-kit seat list` is the reference t
   Governance can move a registered work window with `seat move <window> --parent <lead|governance>`.
   See the hierarchy with `agent-kit seat list --tree`, or open the interactive clickable CLI + tmux
   collaboration graph with `agent-kit org` (`--popup`, `--sidebar`, `--install-tmux`).
-- For cross-seat messaging, `agent-kit tell <seat> "<msg>"` queues a passive notice for the seat’s next turn;
-  use `agent-kit dispatch <seat> "<task>"` (or `agent-kit tell <seat> "<task>" --now`) to actively wake an
-  idle seat in tmux or queue cleanly without interrupting while it is running.
+- For bidirectional cross-seat messaging, `agent-kit tell <seat> "<msg>"` (downstream) and `agent-kit propose "<text>"`
+  (upstream) are passive by default; use `agent-kit dispatch <seat> "<task>"` (or `tell --now`) and
+  `agent-kit propose "<text>" --wakeup [--reply-to <N-xxxx>]` for state-aware tmux wakeup (wakes when idle,
+  queues without interrupting when busy, with single-shot, `max_hops=3`, and `30s` same-pair cooldown guardrails).
 
 For a guided walkthrough, use `/agent-kit:setup` in Claude Code or ask your agent to guide you. To skip the guide, run `agent-kit setup --skip`.
 

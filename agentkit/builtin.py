@@ -370,7 +370,7 @@ def delegated_cmd(c, ctx):
         if sub[:1] == ['dispatch'] and '--status' in c.argv and not any(
                 f in c.argv for f in ('--drain', '--watch-queue')):
             return bool(seats.lead_domain(*actor, reg=reg))
-        value_flags = {'--trigger', '--cwd', '--harness', '--poll', '--max-seconds'}
+        value_flags = {'--trigger', '--cwd', '--harness', '--poll', '--max-seconds', '--reply-to'}
         pos = []
         idx = 2
         while idx < len(c.argv):

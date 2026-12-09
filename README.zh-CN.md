@@ -49,7 +49,7 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 - 在 Claude Code 或 Codex 中，由总控运行 `agent-kit seat new memory-review --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal` 获取启动命令，Codex 加 `--harness codex`。登记已有窗口用 `agent-kit seat admit <窗口> --tags journal`，可同时设置 `--name` 和 `--duty`。
 - 已登记的窗口可以用 `agent-kit seat admit <窗口标识> --name "<新显示名>"` 改名。
 - 总控可用 `agent-kit seat new backend-lead --lead --name "后端主管"` 新建主管，或用 `agent-kit seat admit <窗口> --lead` 任命已有窗口。可选 `--scope <目录>` 限制写入范围。用 `seat new <工作窗口> --parent <主管>` 或 `seat admit <工作窗口> --parent <主管>` 登记下属。已登记的工作窗口由总控用 `seat move <工作窗口> --parent <主管|governance>` 迁移。用 `agent-kit seat list --tree` 查看席位关系，在 CLI + tmux 中可用 `agent-kit org` 打开可鼠标点击切窗的协作图（支持 `--popup` / `--sidebar` / `--install-tmux`）。
-- 跨席位沟通默认用 `agent-kit tell <席位> "<内容>"`（被动写入收件箱，不打断对方）；需要主动派单并状态感知唤醒时用 `agent-kit dispatch <席位> "<任务>"`（或 `agent-kit tell <席位> "<任务>" --now`）：对方空闲即刻唤醒，运行中自动排队待空闲后唤醒。
+- 跨席位双向沟通默认均为被动投递：向下用 `agent-kit tell <席位> "<内容>"`，向上用 `agent-kit propose "<内容>"`（不打断对方）；需要主动状态感知唤醒时，向下用 `agent-kit dispatch <席位> "<任务>"`（或 `tell --now`），向上用 `agent-kit propose "<内容>" --wakeup [--reply-to <N-xxxx>]`：对方空闲即刻唤醒，运行中自动排队待空闲后合并唤醒，并内置三条防乒乓护栏（单条仅唤醒一次且关单回执绝不反向唤醒、默认 `max_hops=3` 跳数上限降级告警、同对席位默认 30s 冷却合并）。
 
 在 Claude Code 中用 `/agent-kit:setup` 可以逐步配置，也可以直接请 agent 引导。随时可用 `agent-kit setup --skip` 跳过引导。
 
