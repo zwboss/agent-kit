@@ -696,8 +696,8 @@ def on_before_tool(e, s, ctx):
     s['tool_started'] = time.time()
     tl = e.get('tool') or {}
     pol = store.path('policy.json')
-    if pol.exists() and (any(store.rel(p) == 'policy.json' for p in tl.get('paths', [])) or 'policy.json' in tl.get('command', '')):
-        s['policy_before'] = pol.read_text(errors='replace')
+    if any(store.rel(p) == 'policy.json' for p in tl.get('paths', [])) or 'policy.json' in tl.get('command', ''):
+        s['policy_before'] = pol.read_text(errors='replace') if pol.exists() else None
     blocks, reminders, trials = rules.run(e, ctx)
     if not blocks and tl.get('kind') == 'shell' and tl.get('name') != 'Monitor':
         from . import shell
@@ -951,6 +951,8 @@ def on_after_tool(e, s, ctx):
         session.queue(s, f'[{rule}] {msg}')
     for rule, msg in trials:
         rules.log_block(e, ctx, rule, 'trial', msg)
+    if ctx.get('policy_rollback_msgs'):
+        feedback.extend(ctx.pop('policy_rollback_msgs'))
     told = s.pop('notes', [])  # warnings: said, without stopping the agent
     if e['harness'] == 'antigravity':  # PostToolUse cannot reach the model: hold for the next step
         for f in feedback + told:
@@ -1008,11 +1010,16 @@ def after_write(p, s, ctx, me, tl, *, work_observed):
                 keep(ctx, p, 'domain norms')
         elif store.rel(p) == 'policy.json':
             s['touched_durable'] = True
-            # agent-kit's own commands (a rename, a grant) check their change themselves: only edits are put back
-            problems = [] if ctx.get('by_agent_kit') else govern.guard_policy_write(p, s.get('policy_before'))
-            out += problems
-            if not any(x.startswith(t('policy.bad-json', err='')[:12]) for x in problems):
-                keep(ctx, p, 'policy')
+            if ctx.get('policy_rollback_msgs'):
+                out += ctx.pop('policy_rollback_msgs')
+            else:
+                # agent-kit's own commands (a rename, a grant) check their change themselves: only edits are put back
+                problems = [] if ctx.get('by_agent_kit') else govern.guard_policy_write(p, s.get('policy_before'))
+                out += problems
+                bad_prefix = t('policy.bad-json', err='').split('（')[0].split('(')[0]
+                reg_prefix = t('policy.registry-invalid', err='').split('（')[0].split('(')[0]
+                if not any(x.startswith((bad_prefix, reg_prefix)) for x in problems):
+                    keep(ctx, p, 'policy')
         elif (store.rel(p) or '').startswith('rules/'):
             s['touched_durable'] = True
             keep(ctx, p, f'rules: {Path(p).name}')
@@ -1387,6 +1394,7 @@ def run_event(harness, ad, e, started):
                           e.get('turn_id') and e['turn_id'] != s.get('turn_id'))
         if pause and remember_consent:
             begin_turn(e, s)  # `agent-kit on --quote` must still find the user's words
+        policy_rollback_msgs = []
         try:
             if pause == 'project':
                 seats.identify_ephemeral(e, s)
@@ -1394,11 +1402,31 @@ def run_event(harness, ad, e, started):
             else:
                 ctx = context(e, s)
         except seats.RegistryError as exc:
-            if remember_consent and known_session:
-                if not pause:
-                    begin_turn(e, s)
-                session.save_state(state_key, s)
-            return render_registry_failure(ad, e, exc, saved_state=(state_key, s) if known_session else None)
+            pol = store.path('policy.json')
+            tl = e.get('tool') or {}
+            touched_pol = (
+                event == 'after_tool'
+                and 'policy_before' in s
+                and (any(store.rel(p) == 'policy.json' for p in tl.get('paths', []))
+                     or 'policy.json' in tl.get('command', ''))
+                and pol.exists()
+            )
+            recovered = False
+            if touched_pol:
+                policy_rollback_msgs = govern.guard_policy_write(pol, s.pop('policy_before', None))
+                try:
+                    ctx = context(e, s)
+                    recovered = True
+                except seats.RegistryError as exc2:
+                    exc = exc2
+            if not recovered:
+                if remember_consent and known_session:
+                    if not pause:
+                        begin_turn(e, s)
+                    session.save_state(state_key, s)
+                return render_registry_failure(ad, e, exc, saved_state=(state_key, s) if known_session else None)
+        if policy_rollback_msgs:
+            ctx['policy_rollback_msgs'] = list(policy_rollback_msgs)
         for warning in config.policy_warnings():
             if session.once(s, 'policy:' + warning):
                 session.queue(s, warning)

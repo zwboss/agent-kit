@@ -685,5 +685,245 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertIn('dispatch-guard', act_log)
         self.assertIn('max_hops', act_log)
 
+    def test_n0007_global_notice_seq_real_sender_and_24h_unified_timeline(self):
+        gov_seat = f'dir:{self.project}'
+        # 3(c) Global monotonic N-xxxx sequence across distinct seats (no per-seat N-0001 collisions)
+        m1 = govern.tell('name:frontend-lead', '来自 CEO 的通知', actor=(gov_seat, self.gov_sid), kind='dispatch')
+        m2 = govern.tell('name:frontend-worker', '来自主管的派单', actor=('name:frontend-lead', self.lead_sid), kind='dispatch')
+        m3 = govern.tell('name:frontend-lead', '系统自动提醒', actor=None, kind='notice')
+        self.assertEqual((m1, m2, m3), ('N-0001', 'N-0002', 'N-0003'))
+
+        # 3(a) Real sender recorded on each notice (CEO, lead, system)
+        box_lead = store.read_json(govern.seatbox('name:frontend-lead'), {})
+        box_worker = store.read_json(govern.seatbox('name:frontend-worker'), {})
+        senders = {it['id']: it.get('from') for it in box_lead['items'] + box_worker['items']}
+        self.assertEqual(senders[m1], gov_seat)
+        self.assertEqual(senders[m2], 'name:frontend-lead')
+        self.assertEqual(senders[m3], 'system')
+
+        # 1. Unified 24h timeline includes delivered notices AND closed inbox items with clear states
+        delivered = govern.deliver('name:frontend-lead', 4000, session_id=self.lead_sid)
+        self.assertEqual(len(delivered), 2)
+        iid = govern.add('proposal', '[policy] 已完成的提案', 'name:frontend-lead', str(self.project),
+                         session=self.lead_sid, target='global')
+        self.assertEqual(govern.close(iid, 'reason', '已核对完成并正式关闭该提案', actor=(gov_seat, self.gov_sid)), '')
+        # Mark frontend-lead running so its latest delivered dispatch shows state='running'
+        self.ls.set_conv(self.lead_sid, title='前端主管', summary='你好', run_state='RUN_STATE_RUNNING')
+        snap = antigravity_api.collect_org_snapshot(include_tmux=False)
+        flows_by_id = {f['id']: f for f in snap['flows']}
+        self.assertIn(m1, flows_by_id)
+        self.assertIn(m2, flows_by_id)
+        self.assertIn(m3, flows_by_id)
+        self.assertIn(iid, flows_by_id)
+        self.assertEqual(flows_by_id[m2]['from'], 'name:frontend-lead')
+        self.assertEqual(flows_by_id[m2]['state'], 'pending')
+        self.assertEqual(flows_by_id[m3]['from'], 'system')
+        self.assertEqual(flows_by_id[iid]['state'], 'done')
+
+    def test_n0007_seat_drop_auto_closes_admit_and_admit_accepts_reason(self):
+        gov_seat = f'dir:{self.project}'
+        # Register a temporary seat with an open admit-review item
+        seats.admit('name:temp-seat', '临时任务', name='临时席位', actor=(gov_seat, self.gov_sid))
+        iid1 = govern.add('admit-review', 'New window temp-seat auto-admitted', 'name:temp-seat',
+                          str(self.project), ref='name:temp-seat')
+        iid2 = govern.add('admit', 'New window ghost waiting', 'name:ghost-seat',
+                          str(self.project), ref='name:ghost-seat')
+        # Dropping temp-seat auto-closes iid1
+        seats.drop('name:temp-seat', actor=(gov_seat, self.gov_sid))
+        items_by_id = {it['id']: it for it in govern.inbox()['items']}
+        self.assertEqual(items_by_id[iid1]['status'], 'closed')
+        self.assertEqual(items_by_id[iid1]['left'], 'reason:seat-dropped')
+        # Orphaned admit iid2 can also be closed explicitly with --left reason
+        err = govern.close(iid2, 'reason', 'seat was already dropped earlier', actor=(gov_seat, self.gov_sid))
+        self.assertEqual(err, '')
+        items_by_id = {it['id']: it for it in govern.inbox()['items']}
+        self.assertEqual(items_by_id[iid2]['status'], 'closed')
+
+    def test_n0007_compact_34col_flow_format_and_non_greeting_seat_summary(self):
+        gov_seat = f'dir:{self.project}'
+        # 2. Compact 34-col labels: 2-char Chinese tags + short dir: basename + clean prefix stripping
+        name_map = {gov_seat: 'CEO', 'name:frontend-lead': '前端主管'}
+        fl_admit = {
+            'id': 'I-0005', 'kind': 'admit-review', 'state': 'pending',
+            'from': 'dir:/Users/example/sample-repo', 'to': gov_seat,
+            'text': 'New window sample-repo auto admitted', 'blocking': False,
+        }
+        line_compact = org_tui.format_flow_line(fl_admit, name_map, compact=True, max_cols=32)
+        self.assertIn('[准入]', line_compact)
+        self.assertIn('sample-repo→CEO', line_compact)
+        self.assertNotIn('admit-review', line_compact)
+        self.assertNotIn('/Users/example', line_compact)
+        self.assertLessEqual(org_tui.disp_width(line_compact), 32)
+
+        fl_prop = {
+            'id': 'I-0006', 'kind': 'proposal', 'state': 'done',
+            'from': 'name:frontend-lead', 'to': gov_seat,
+            'text': '[policy] 启用新规则包', 'blocking': False,
+        }
+        line_prop = org_tui.format_flow_line(fl_prop, name_map, compact=True, max_cols=32)
+        self.assertTrue(line_prop.startswith('✓[提案] 前端主管→CEO: 启用新规'))
+        self.assertLessEqual(org_tui.disp_width(line_prop), 32)
+        line_prop_wide = org_tui.format_flow_line(fl_prop, name_map, compact=True, max_cols=36)
+        self.assertTrue(line_prop_wide.startswith('✓[提案] 前端主管→CEO: 启用新规则包'))
+
+        # 4. Seat summary must NOT stay stuck on first-turn greeting "你好"
+        self.ls.set_conv(self.gov_sid, title='CEO', summary='你好', run_state='RUN_STATE_IDLE')
+        today = store.today()
+        jfile = store.state('journal', f'{today}.jsonl')
+        jfile.parent.mkdir(parents=True, exist_ok=True)
+        jfile.write_text(
+            json.dumps({'seat': gov_seat, 'prompt': '你好', 'reply': '你好！'}) + '\n'
+            + json.dumps({'seat': gov_seat, 'prompt': '评审并合入最新规则包', 'reply': '已完成'}) + '\n',
+            encoding='utf-8',
+        )
+        snap = antigravity_api.collect_org_snapshot(include_tmux=False)
+        by_id = {r['id']: r for r in snap['seats']}
+        self.assertEqual(by_id[gov_seat]['summary'], '评审并合入最新规则包')
+
+        # When only a greeting exists in LS and no journal turns exist, fall back to registered duty
+        self.ls.set_conv(self.child_sid, title='前端专员', summary='你好', run_state='RUN_STATE_IDLE')
+        snap2 = antigravity_api.collect_org_snapshot(include_tmux=False)
+        by_id2 = {r['id']: r for r in snap2['seats']}
+        self.assertEqual(by_id2['name:frontend-worker']['summary'], '前端执行')
+
+    def test_n0014_policy_write_registry_error_auto_rolls_back(self):
+        """Writing an L3 domain child into policy.json permissions must auto-rollback instead of locking out."""
+        from agentkit import config, hook
+        gov_seat = f'dir:{self.project}'
+        seats.admit(
+            'name:frontend-ui',
+            '前端组件开发',
+            name='前端组件',
+            parent='name:frontend-lead',
+            actor=(gov_seat, self.gov_sid),
+        )
+        store.ensure_repo()
+        pol_path = store.path('policy.json')
+        original = {'strict': True, 'permissions': {'ops': ['frontend-lead']}}
+        store.write_json(pol_path, original)
+        store.commit('test: seed valid policy', 'governance', [pol_path])
+        config._cache.clear()
+        self.assertIn('name:frontend-ui', seats.registry(cache_import=False)['seats'])
+
+        # Grant policy write so protected_part allows permissions edits, then write a conflicting L3 child.
+        store.write_json(store.state('grant.json'), {'until': time.time() + 1800, 'quote': 'approved policy edit'})
+        before_text = pol_path.read_text(encoding='utf-8')
+        broken = {'strict': True, 'permissions': {'ops': ['frontend-lead', 'frontend-ui']}}
+        store.write_json(pol_path, broken)
+        msgs = govern.guard_policy_write(pol_path, before_text)
+        self.assertTrue(any('回滚' in m or 'rolled back' in m.lower() for m in msgs), msgs)
+        # File is rolled back and registry stays valid (no AK-seat-registry lockout).
+        self.assertEqual(json.loads(pol_path.read_text(encoding='utf-8')), original)
+        self.assertIn('name:frontend-ui', seats.registry(cache_import=False)['seats'])
+
+        # Also verify end-to-end through hook.handle before_tool + after_tool without committing the broken file.
+        head_before = store.git('rev-parse', 'HEAD').stdout.strip()
+        store.write_json(store.state('grant.json'), {'until': time.time() + 1800, 'quote': 'approved policy edit 2'})
+        hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': self.gov_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'write_file', 'args': {'Path': str(pol_path)}},
+        })
+        store.write_json(pol_path, broken)
+        hook.handle('antigravity', {
+            'hookEventName': 'PostToolUse',
+            'conversationId': self.gov_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'write_file', 'args': {'Path': str(pol_path)}},
+        })
+        self.assertEqual(json.loads(pol_path.read_text(encoding='utf-8')), original)
+        self.assertEqual(store.git('rev-parse', 'HEAD').stdout.strip(), head_before)
+        pending_text = json.dumps(session.load(self.gov_sid).get('pending', []), ensure_ascii=False)
+        self.assertTrue('回滚' in pending_text or 'rolled back' in pending_text.lower(), pending_text)
+        # Subsequent tool call must NOT hit AK-seat-registry lockout.
+        next_out = hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': self.gov_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'echo ok'}},
+        })
+        self.assertNotIn('AK-seat-registry', json.dumps(next_out, ensure_ascii=False))
+
+    def test_n0014_domain_lead_can_dispatch_and_tell_own_children_by_slug_or_display_name(self):
+        """L2 domain lead can dispatch/tell its own L3 children directly (by slug, name:, or display name),
+        while sibling domains and governance stay blocked by AK-governance-files."""
+        from agentkit import cli, hook
+        gov_seat = f'dir:{self.project}'
+        child_sid = 'aaaaaaaa-1111-2222-3333-444444444444'
+        sibling_sid = 'bbbbbbbb-1111-2222-3333-444444444444'
+        seats.admit(
+            'name:frontend-ui',
+            '负责前端组件与页面落地',
+            name='前端组件',
+            session_id=child_sid,
+            parent='name:frontend-lead',
+            actor=(gov_seat, self.gov_sid),
+        )
+        seats.admit(
+            'name:backend-lead',
+            '负责后端服务开发',
+            name='后端主管',
+            session_id=sibling_sid,
+            lead=True,
+            actor=(gov_seat, self.gov_sid),
+        )
+
+        # Allowed: own L3 child via slug, name:<slug>, display name, name:<display>, and flags before/after seat.
+        allowed_cmds = [
+            'agent-kit dispatch frontend-ui "请实现按钮组件"',
+            'agent-kit dispatch name:frontend-ui "请实现按钮组件"',
+            'agent-kit dispatch 前端组件 "请实现按钮组件"',
+            'agent-kit dispatch name:前端组件 "请实现按钮组件"',
+            'agent-kit dispatch --no-open --trigger "请查收" 前端组件 "请实现按钮组件"',
+            'agent-kit tell frontend-ui "同步设计稿"',
+            'agent-kit tell 前端组件 "同步设计稿"',
+            'agent-kit tell --now 前端组件 "立即处理"',
+            'agent-kit dispatch --status',
+        ]
+        for cmd in allowed_cmds:
+            blocks, _, _ = hook.judge(
+                'name:frontend-lead',
+                str(self.project),
+                command=cmd,
+                harness='antigravity',
+                session_id=self.lead_sid,
+            )
+            self.assertEqual(blocks, [], f'unexpected block for {cmd!r}: {blocks}')
+
+        # Blocked: sibling domain, governance seat, and global queue drain.
+        blocked_cmds = [
+            'agent-kit dispatch backend-lead "越权派单"',
+            'agent-kit dispatch 后端主管 "越权派单"',
+            'agent-kit tell 后端主管 "越权通知"',
+            f'agent-kit dispatch {gov_seat} "越权给CEO"',
+            'agent-kit dispatch CEO "越权给CEO"',
+            'agent-kit dispatch --drain',
+        ]
+        for cmd in blocked_cmds:
+            blocks, _, _ = hook.judge(
+                'name:frontend-lead',
+                str(self.project),
+                command=cmd,
+                harness='antigravity',
+                session_id=self.lead_sid,
+            )
+            self.assertTrue(any(rule_id == 'AK-governance-files' for rule_id, _ in blocks),
+                            f'expected AK-governance-files block for {cmd!r}, got {blocks}')
+
+        # Runtime execution: cli.resolve_seat resolves display name and dispatch.dispatch succeeds for L2 lead.
+        self.assertEqual(cli.resolve_seat('前端组件'), 'name:frontend-ui')
+        self.assertEqual(cli.resolve_seat('name:前端组件'), 'name:frontend-ui')
+        self.ls.set_conv(child_sid, title='前端组件', run_state='RUN_STATE_IDLE')
+        res = dispatch.dispatch(
+            cli.resolve_seat('前端组件'),
+            '请完成表单组件单测',
+            actor=('name:frontend-lead', self.lead_sid),
+            auto_open=False,
+        )
+        self.assertEqual(res['seat'], 'name:frontend-ui')
+        self.assertTrue(res['notice_id'].startswith('N-'))
+
+
 if __name__ == '__main__':
     unittest.main()

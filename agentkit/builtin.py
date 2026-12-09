@@ -360,7 +360,7 @@ def delegated_cmd(c, ctx):
     if sub == ['rules', 'try']:
         return bool(seats.domain(*actor, reg=reg))
     if sub[:1] == ['transcript'] and len(words) > 1:
-        return seats.authorize(*actor, 'history_target', cli.resolve_seat(words[1]), reg=reg)
+        return seats.authorize(*actor, 'history_target', cli.resolve_seat(words[1], reg=reg), reg=reg)
     if sub in (['inbox', 'close'], ['inbox', 'escalate']) and len(words) > 2:
         action = 'inbox_handle' if sub[1] == 'close' else 'inbox_escalate'
         return any(x['id'] == words[2] and govern.allowed(actor, x, action, reg) for x in govern.inbox()['items'])
@@ -372,9 +372,18 @@ def delegated_cmd(c, ctx):
             return bool(seats.lead_domain(*actor, reg=reg))
         value_flags = {'--trigger', '--cwd', '--harness', '--poll', '--max-seconds', '--reply-to'}
         pos = []
-        idx = 2
+        idx = c.argv.index(sub[0], 1) + 1
+        end_opts = False
         while idx < len(c.argv):
             arg = c.argv[idx]
+            if end_opts:
+                pos.append(arg)
+                idx += 1
+                continue
+            if arg == '--':
+                end_opts = True
+                idx += 1
+                continue
             if arg in value_flags:
                 idx += 2
                 continue
@@ -384,12 +393,12 @@ def delegated_cmd(c, ctx):
             pos.append(arg)
             idx += 1
         if pos:
-            return seats.authorize(*actor, 'tell', cli.resolve_seat(pos[0]), reg=reg)
+            return seats.authorize(*actor, 'tell', cli.resolve_seat(pos[0], reg=reg), reg=reg)
         return False
     if sub == ['todo', 'assign'] and len(words) > 2:
-        return seats.authorize(*actor, 'assign', cli.resolve_seat(words[2]), reg=reg)
+        return seats.authorize(*actor, 'assign', cli.resolve_seat(words[2], reg=reg), reg=reg)
     if sub in (['seat', 'admit'], ['seat', 'new'], ['seat', 'duty']) and len(words) > 2 and '--lead' not in c.argv:
-        target = ('name:' + words[2].removeprefix('name:') if sub[1] == 'new' else cli.resolve_seat(words[2]))
+        target = ('name:' + words[2].removeprefix('name:') if sub[1] == 'new' else cli.resolve_seat(words[2], reg=reg))
         return seats.authorize(*actor, 'manage_child' if sub[1] == 'duty' else 'admit_child', target, reg=reg)
     return False
 

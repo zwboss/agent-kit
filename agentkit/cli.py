@@ -12,8 +12,23 @@ from . import __version__, config, govern, memory, norms, rules, seats, store, t
 from .i18n import scope_policy_lines, t
 
 
+def _match_display_name(label_text, reg):
+    matches = [s for s, entry in (reg.get('seats') or {}).items()
+               if isinstance(entry, dict) and entry.get('name') == label_text]
+    if not matches:
+        matches = [s for s, entry in (reg.get('pending') or {}).items()
+                   if isinstance(entry, dict) and entry.get('name') == label_text]
+    return matches[0] if len(matches) == 1 else ''
+
+
 def resolve_seat(text, reg=None):
     if ':' in text and not os.path.exists(text):
+        if text.startswith('name:'):
+            reg = seats.registry() if reg is None else reg
+            if text not in (reg.get('seats') or {}) and text not in (reg.get('pending') or {}):
+                by_name = _match_display_name(text[5:], reg)
+                if by_name:
+                    return by_name
         return text
     if os.path.isdir(os.path.expanduser(text)):
         return f'dir:{seats.project_root(os.path.expanduser(text))}' 
@@ -22,6 +37,9 @@ def resolve_seat(text, reg=None):
         kind, _, key = s.partition(':')
         if (kind == 'name' and key == text) or (kind == 'dir' and os.path.basename(key) == text):
             return s
+    by_name = _match_display_name(text, reg)
+    if by_name:
+        return by_name
     return f'name:{text}'
 
 

@@ -188,6 +188,8 @@ M = {
     'grant.not-found': ('最近 30 分钟本窗口里没有用户说过这句话，或者这句话没有说到要改什么。',
                         'The user did not say this in this window in the last 30 minutes, or it does not say what is to change.'),
     'policy.bad-json': ('policy.json 读取失败（{err}）。', 'Could not read policy.json ({err}).'),
+    'policy.registry-invalid': ('policy.json 的改动会导致席位注册表校验失败（{err}），为防止全局锁死已自动回滚到修改前内容。请先调整席位层级或改用规则/领域授权后再试。',
+                                'This policy.json change breaks seat registry validation ({err}); rolled back automatically to avoid locking out all windows. Adjust the seat hierarchy or use a rule/domain permission instead.'),
     'policy.bad-pack-list': ('策略项 packs 应为包名列表。', 'The packs setting must be a list of pack names.'),
     'policy.bad-pack-entry': ('已跳过 packs[{index}]，请填写已安装的策略包目录名。',
                               'Skipped packs[{index}]. Use the name of an installed pack directory.'),

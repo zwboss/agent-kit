@@ -1,7 +1,9 @@
 """CLI+tmux interactive collaboration graph (Scheme 3A): curses TUI with mouse click, popup/sidebar, and text output."""
 import curses
 import os
+import re
 import shlex
+from pathlib import Path
 import sys
 import time
 import unicodedata
@@ -10,6 +12,87 @@ from . import antigravity_api, dispatch, seats, store, tmux
 from .i18n import t
 
 STATUS_ORDER = ('running', 'confirm', 'error', 'done', 'idle', 'paused', 'unbound')
+
+KIND_LABELS = {
+    'dispatch': '派单',
+    'dispatch-queued': '派单',
+    'proposal': '提案',
+    'crossseat': '跨窗',
+    'daily-review': '巡检',
+    'digest': '周报',
+    'admit': '准入',
+    'admit-review': '准入',
+    'notice': '通知',
+    'error': '异常',
+    'escalate': '升级',
+    'confirm': '确认',
+    'unapproved': '待批',
+    'selfcheck': '自检',
+}
+
+FLOW_STATE_BADGES = {
+    'pending': '待',
+    'running': '▶',
+    'queued': '排',
+    'done': '✓',
+}
+
+FLOW_STATE_LABELS = {
+    'pending': '待处理',
+    'running': '执行中',
+    'queued': '排队',
+    'done': '已完成',
+}
+
+_FLOW_PREFIX_RE = re.compile(
+    r'^(?:\[(?:policy|proposal|rule|norm|memory|skill|crossseat)\]\s*|'
+    r'(?:CEO|总控)\s*(?:派单|交办任务|追加交办任务)(?:[（(][^）)]*[）)])?\s*[：:]\s*)',
+    re.I,
+)
+
+
+def short_seat_name(seat_id, name_by_id=None):
+    """Compact display name for a seat ID, shortening dir:/path/to/repo to repo basename."""
+    if not seat_id:
+        return '-'
+    if name_by_id and seat_id in name_by_id:
+        return name_by_id[seat_id]
+    if seat_id == 'system':
+        return '系统'
+    if seat_id == 'governance':
+        return '总控'
+    if seat_id.startswith('dir:'):
+        return Path(seat_id[4:]).name or seat_id[4:]
+    if seat_id.startswith('name:'):
+        return seat_id[5:]
+    return seat_id
+
+
+def compact_kind_label(kind):
+    return KIND_LABELS.get(str(kind or '').lower(), str(kind or '通知')[:4])
+
+
+def clean_flow_text(text):
+    s = ' '.join(str(text or '').splitlines()).strip()
+    return _FLOW_PREFIX_RE.sub('', s).strip() or s
+
+
+def format_flow_line(fl, name_by_id, *, compact=False, max_cols=None):
+    """Format a unified collaboration timeline line for compact 34-col sidebar or wide text output."""
+    frm = short_seat_name(fl.get('from', ''), name_by_id)
+    to = short_seat_name(fl.get('to', ''), name_by_id)
+    kind_zh = compact_kind_label(fl.get('kind', ''))
+    state = fl.get('state', 'pending')
+    body = clean_flow_text(fl.get('text', ''))
+    bang = '!' if fl.get('blocking') else ''
+    if compact:
+        badge = FLOW_STATE_BADGES.get(state, '·')
+        line = f"{badge}{bang}[{kind_zh}] {frm}→{to}: {body}"
+        return clip_text(line, max_cols) if max_cols else line
+    st_label = FLOW_STATE_LABELS.get(state, state)
+    fid = fl.get('id', '')
+    clipped = clip_text(body, max_cols or 64)
+    return f"  - [{st_label}] {fid}{bang} [{kind_zh}] {frm} -> {to}: {clipped}" 
 
 
 def disp_width(text):
@@ -121,11 +204,8 @@ def render_text(snapshot):
         name_by_id = {r['id']: r['name'] for r in rows}
         lines.append('')
         lines.append('最近协作流:')
-        for fl in flows[:6]:
-            frm = name_by_id.get(fl.get('from', ''), fl.get('from', '') or '-')
-            to = name_by_id.get(fl.get('to', ''), fl.get('to', '') or '-')
-            bang = '!' if fl.get('blocking') else ''
-            lines.append(f"  - {fl.get('id', '')}{bang} [{fl.get('kind', '')}] {frm} -> {to}: {clip_text(fl.get('text', ''), 64)}")
+        for fl in flows[:8]:
+            lines.append(format_flow_line(fl, name_by_id, compact=False, max_cols=64))
     return '\n'.join(lines)
 
 
@@ -404,10 +484,24 @@ def run_tui(*, close_on_select=False, compact=False, refresh_s=2.0, env=None):
                 for fl in flows:
                     if y >= body_bottom:
                         break
-                    frm = name_by_id.get(fl.get('from', ''), fl.get('from', '') or '-')
-                    to = name_by_id.get(fl.get('to', ''), fl.get('to', '') or '-')
-                    line = f"• {fl.get('id', '')} [{fl.get('kind', '')}] {frm}→{to}: {fl.get('text', '')}"
-                    _safe_addstr(stdscr, y, 1, clip_text(line, left_w - 2), curses.A_DIM)
+                    fl_state = fl.get('state', 'pending')
+                    if compact:
+                        line = format_flow_line(fl, name_by_id, compact=True, max_cols=left_w - 2)
+                    else:
+                        frm = short_seat_name(fl.get('from', ''), name_by_id)
+                        to = short_seat_name(fl.get('to', ''), name_by_id)
+                        st_b = FLOW_STATE_BADGES.get(fl_state, '·')
+                        line = f"{st_b} {fl.get('id', '')} [{compact_kind_label(fl.get('kind', ''))}] {frm}→{to}: {clean_flow_text(fl.get('text', ''))}"
+                    if curses.has_colors():
+                        if fl_state == 'running':
+                            f_attr = curses.color_pair(1)
+                        elif fl_state in ('pending', 'queued'):
+                            f_attr = curses.color_pair(2)
+                        else:
+                            f_attr = curses.color_pair(3) | curses.A_DIM
+                    else:
+                        f_attr = curses.A_DIM if fl_state == 'done' else 0
+                    _safe_addstr(stdscr, y, 1, clip_text(line, left_w - 2), f_attr)
                     y += 1
 
             # Right detail pane

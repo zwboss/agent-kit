@@ -337,9 +337,80 @@ ROLE_META = {
     'direct': '直属',
 }
 
+FLOW_WINDOW_SECS = 24 * 3600
+TRIVIAL_GREETINGS = {'你好', '您好', 'hi', 'hello', 'hey', '嗨', '在吗', '哈喽', '早上好', '晚上好', '测试', 'test'}
+_WAKEUP_TRIGGER_RE = re.compile(r'^请查收(?:治理)?收件箱(?:任务)?\s+([NI]-\d+)')
+
+
+def _is_trivial_greeting(text):
+    cleaned = re.sub(r'[\s。！!？?，,、.~～]+', '', str(text or '')).lower()
+    return not cleaned or cleaned in TRIVIAL_GREETINGS
+
+
+def _resolve_trigger_text(prompt, delivered_items):
+    m = _WAKEUP_TRIGGER_RE.match(str(prompt or '').strip())
+    if not m:
+        return ''
+    ref_id = m.group(1)
+    for item in reversed(delivered_items or ()):
+        if item.get('id') == ref_id and item.get('text'):
+            return str(item['text']).strip()
+    return ''
+
+
+def _parse_iso_unix(ts_str):
+    if not ts_str or not isinstance(ts_str, str):
+        return 0.0
+    try:
+        return time.mktime(time.strptime(ts_str[:19], '%Y-%m-%dT%H:%M:%S'))
+    except ValueError:
+        return 0.0
+
+
+def _recent_journal_by_seat(now=None):
+    """Read today/yesterday journal turns and map each seat to its latest substantive summary."""
+    now = time.time() if now is None else float(now)
+    days = [time.strftime('%Y-%m-%d', time.localtime(now - offset * 86400)) for offset in (0, 1)]
+    latest = {}
+    fallback = {}
+    for day in days:
+        p = store.state('journal', f'{day}.jsonl')
+        if not p.is_file():
+            continue
+        try:
+            lines = p.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            seat_id = rec.get('seat') or ''
+            if not seat_id:
+                continue
+            prompt = str(rec.get('prompt') or '').strip()
+            reply = str(rec.get('reply') or '').strip()
+            writes = rec.get('writes') or []
+            candidate = ''
+            if prompt and not _is_trivial_greeting(prompt):
+                candidate = prompt
+            elif reply and not _is_trivial_greeting(reply):
+                candidate = reply
+            elif writes:
+                candidate = '改动: ' + ', '.join(str(w) for w in writes[:3])
+            if candidate and seat_id not in latest:
+                latest[seat_id] = candidate
+            elif (prompt or reply) and seat_id not in fallback:
+                fallback[seat_id] = prompt or reply
+    return latest, fallback
+
 
 def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, paused=None,
-                    brain_dirs=None, open_inbox=None, queue_items=None, now=None):
+                    brain_dirs=None, open_inbox=None, queue_items=None, recent_delivered=None,
+                    journal_latest=None, now=None):
     """Compute unified live status for one seat: running | confirm | done | error | paused | idle | unbound."""
     now = time.time() if now is None else now
     session_states = load_session_states() if session_states is None else session_states
@@ -423,11 +494,36 @@ def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, pause
     meta = STATUS_META[status]
     pending_count = len(notices) + len(queued)
     badge = meta['badge'] + (f'·{pending_count}' if pending_count else '')
-    summary = (primary_conv or {}).get('summary') or ''
-    if not summary and notices:
+    # Pick the most recent substantive task/activity summary instead of getting stuck on a first-turn greeting.
+    open_turn_prompt = str((st.get('j') or {}).get('prompt') or '').strip() if j_open else ''
+    conv_summary = str((primary_conv or {}).get('summary') or '').strip()
+    j_summary = (journal_latest or {}).get(seat_id, '')
+    recent_seat_delivered = [m for m in (recent_delivered or ()) if m.get('to') == seat_id]
+    summary = ''
+    resolved_open = _resolve_trigger_text(open_turn_prompt, recent_seat_delivered)
+    resolved_j = _resolve_trigger_text(j_summary, recent_seat_delivered)
+    if resolved_open:
+        summary = resolved_open
+    elif open_turn_prompt and not _is_trivial_greeting(open_turn_prompt):
+        summary = open_turn_prompt
+    elif status == 'running' and recent_seat_delivered:
+        summary = recent_seat_delivered[-1].get('text', '')
+    elif notices:
         summary = f"待处理: {notices[-1].get('text', '')[:80]}"
-    if not summary:
-        summary = entry.get('duty') or ''
+    elif resolved_j:
+        summary = resolved_j
+    elif j_summary:
+        summary = j_summary
+    elif recent_seat_delivered:
+        summary = recent_seat_delivered[-1].get('text', '')
+    elif handling_inbox:
+        summary = handling_inbox[-1].get('text', '')
+    elif conv_summary and not _is_trivial_greeting(conv_summary):
+        summary = conv_summary
+    elif entry.get('duty'):
+        summary = entry.get('duty')
+    else:
+        summary = conv_summary
     return {
         'status': status,
         'status_label': meta['label'],
@@ -494,8 +590,12 @@ def collect_org_snapshot(*, env=None, include_tmux=True):
     session_states = load_session_states()
     paused = store.read_json(store.state('paused.json'), {})
     brain_dirs = brain_directories(env)
-    open_inbox = govern.open_items()
+    all_inbox = govern.inbox().get('items') or []
+    open_inbox = [it for it in all_inbox if isinstance(it, dict) and it.get('status') == 'open']
     queue_items = _dispatch_queue()
+    now = time.time()
+    recent_delivered = govern.recent_delivered_notices(FLOW_WINDOW_SECS, now=now)
+    journal_latest, _ = _recent_journal_by_seat(now=now)
 
     all_sids = []
     for seat_id in reg['seats']:
@@ -504,7 +604,6 @@ def collect_org_snapshot(*, env=None, include_tmux=True):
     tmux_map = tmux_mod.map_seats_to_windows(reg, session_states=session_states, env=env) if include_tmux else {}
     in_tmux = tmux_mod.in_tmux(env) if include_tmux else False
 
-    now = time.time()
     seat_rows = {}
     for seat_id, entry in sorted(reg['seats'].items()):
         role = 'direct'
@@ -522,7 +621,8 @@ def collect_org_snapshot(*, env=None, include_tmux=True):
         live = seat_live_state(
             seat_id, reg, live_convs=live_convs, session_states=session_states,
             paused=paused, brain_dirs=brain_dirs, open_inbox=open_inbox,
-            queue_items=queue_items, now=now,
+            queue_items=queue_items, recent_delivered=recent_delivered,
+            journal_latest=journal_latest, now=now,
         )
         win = tmux_map.get(seat_id)
         display = entry.get('name') or (Path(seat_id[4:]).name if seat_id.startswith('dir:') else seat_id[5:])
@@ -576,42 +676,114 @@ def collect_org_snapshot(*, env=None, include_tmux=True):
         if sid not in visited:
             push(sid, 1 if gov else 0, '└─ ' if gov else '')
 
-    # Recent collaboration flows (open inbox + undelivered notices + queued dispatches).
-    flows = []
-    for it in open_inbox[-15:]:
+    # Unified recent collaboration timeline: pending/queued/running + recently completed (24h).
+    cutoff_24h = now - FLOW_WINDOW_SECS
+    state_priority = {'queued': 4, 'pending': 3, 'running': 2, 'done': 1}
+    flow_map = {}
+
+    def add_flow(item):
+        key = (item.get('id', ''), item.get('to', ''))
+        prev = flow_map.get(key)
+        if prev is None:
+            flow_map[key] = item
+            return
+        prev_prio = state_priority.get(prev.get('state', 'done'), 0)
+        new_prio = state_priority.get(item.get('state', 'done'), 0)
+        if new_prio > prev_prio or (new_prio == prev_prio and item.get('sort_ts', 0) >= prev.get('sort_ts', 0)):
+            flow_map[key] = item
+
+    # 1. Open and recently closed (24h) governance/domain inbox items.
+    for it in all_inbox:
+        if not isinstance(it, dict):
+            continue
+        status_it = it.get('status', 'open')
+        created_ts = float(it.get('created_unix') or _parse_iso_unix(it.get('created', '')) or 0.0)
+        closed_ts = float(it.get('closed_unix') or _parse_iso_unix(it.get('closed', '')) or created_ts)
+        if status_it == 'open':
+            fl_state = 'pending'
+            sort_ts = created_ts
+            ts_str = it.get('created', '')
+        else:
+            if closed_ts < cutoff_24h:
+                continue
+            fl_state = 'done'
+            sort_ts = closed_ts
+            ts_str = it.get('closed') or it.get('created', '')
         h = govern.handler(it, reg)
         to_seat = gov if h == 'governance' else (rev or gov) if h == 'review' else (seats.lead_of(h, reg) or gov)
-        flows.append({
+        add_flow({
             'id': it.get('id', ''),
             'kind': it.get('kind', ''),
+            'state': fl_state,
             'from': it.get('seat', '') or 'system',
             'to': to_seat or '',
             'text': redact.clean(it.get('text', ''), 120),
-            'blocking': bool(it.get('blocking')),
-            'created': it.get('created', ''),
+            'blocking': bool(it.get('blocking')) and status_it == 'open',
+            'created': ts_str,
+            'sort_ts': sort_ts,
         })
+
+    # 2. Active undelivered notices and queued dispatches/wakeups.
     for row in ordered:
         for n in row['notices']:
-            flows.append({
+            ts_val = float(n.get('created_unix') or _parse_iso_unix(n.get('created', '')) or 0.0)
+            sender = n.get('from') or ('system' if n.get('kind') == 'system' else (gov or 'governance'))
+            add_flow({
                 'id': n.get('id', ''),
                 'kind': n.get('kind', 'notice'),
-                'from': gov or 'governance',
+                'state': 'pending',
+                'from': sender,
                 'to': row['id'],
                 'text': redact.clean(n.get('text', ''), 120),
                 'blocking': False,
                 'created': n.get('created', ''),
+                'sort_ts': ts_val,
             })
         for q in row['queued_dispatches']:
-            flows.append({
-                'id': q.get('notice_id') or q.get('id', ''),
-                'kind': 'dispatch-queued',
-                'from': gov or 'governance',
+            ts_val = float(q.get('created_unix') or _parse_iso_unix(q.get('created', '')) or 0.0)
+            q_id = q.get('notice_id') or q.get('item_id') or q.get('id', '')
+            q_kind = 'proposal' if q.get('direction') == 'upstream' else 'dispatch'
+            add_flow({
+                'id': q_id,
+                'kind': q_kind,
+                'state': 'queued',
+                'from': q.get('source_seat') or gov or 'governance',
                 'to': row['id'],
                 'text': redact.clean(q.get('trigger', ''), 120),
                 'blocking': False,
                 'created': q.get('created', ''),
+                'sort_ts': ts_val,
             })
-    flows.sort(key=lambda x: x.get('created', ''), reverse=True)
+
+    # 3. Recently delivered notices/dispatches (last 24h) from notice-history.json.
+    latest_delivered_by_seat = {}
+    for m in recent_delivered:
+        to_seat = m.get('to', '')
+        if to_seat:
+            latest_delivered_by_seat[to_seat] = m.get('id', '')
+    for m in recent_delivered:
+        to_seat = m.get('to', '')
+        seat_row = seat_rows.get(to_seat)
+        is_active_run = bool(
+            seat_row and seat_row.get('status') == 'running'
+            and m.get('kind') == 'dispatch'
+            and latest_delivered_by_seat.get(to_seat) == m.get('id', '')
+        )
+        ts_val = float(m.get('delivered_unix') or m.get('created_unix') or _parse_iso_unix(m.get('delivered_at', '')) or 0.0)
+        sender = m.get('from') or ('system' if m.get('kind') == 'system' else (gov or 'governance'))
+        add_flow({
+            'id': m.get('id', ''),
+            'kind': m.get('kind', 'notice'),
+            'state': 'running' if is_active_run else 'done',
+            'from': sender,
+            'to': to_seat,
+            'text': redact.clean(m.get('text', ''), 120),
+            'blocking': False,
+            'created': m.get('delivered_at') or m.get('created', ''),
+            'sort_ts': ts_val,
+        })
+
+    flows = sorted(flow_map.values(), key=lambda x: (x.get('sort_ts', 0.0), x.get('created', '')), reverse=True)
 
     counts = {k: 0 for k in STATUS_META}
     for row in ordered:
