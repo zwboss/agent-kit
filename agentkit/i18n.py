@@ -483,6 +483,8 @@ M = {
                            'Configured tmux seat status badges and org chart bindings (prefix + g or click [Org] on status-right).'),
     'org.tmux-synced': ('已同步 {n} 个 tmux 窗口的实时席位状态。',
                         'Synced live seat status to {n} tmux window(s).'),
+    'todo.after-no-trigger': ('提示：新增了带 after 依赖的待办「{title}」（after: {after}），但本轮尚未挂载主动触发器。跨席交接建议用 `agent-kit dispatch` / `propose --wakeup`，本窗延迟跟进建议挂 `schedule` 定时巡检；若仅为业务排期依赖可忽略此提示。',
+                              'Reminder: added an `after:` to-do "{title}" (after: {after}) without an active wakeup/timer this turn. Prefer `agent-kit dispatch` / `propose --wakeup` for cross-seat handoffs or `schedule` for local follow-ups; ignore if this is purely a business schedule dependency.'),
     'todo.pointer': ('本窗口有 {n} 条未完成的待办，见 {file}。',
                      'This window has {n} open to-dos, see {file}.'),
     'todo.approved': ('已批准：{cmd}',

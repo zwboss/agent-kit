@@ -698,6 +698,15 @@ def on_before_tool(e, s, ctx):
     pol = store.path('policy.json')
     if any(store.rel(p) == 'policy.json' for p in tl.get('paths', [])) or 'policy.json' in tl.get('command', ''):
         s['policy_before'] = pol.read_text(errors='replace') if pol.exists() else None
+    todo_paths = [p for p in tl.get('paths', []) if todo.is_todo_file(p)]
+    if todo_paths:
+        snap = s.setdefault('todo_after_before', {})
+        for tp in todo_paths:
+            snap[os.path.realpath(tp)] = [
+                [it['title'], it.get('after', '')]
+                for it in todo.parse(Path(tp))
+                if it.get('after') and not it.get('waiting')
+            ]
     blocks, reminders, trials = rules.run(e, ctx)
     if not blocks and tl.get('kind') == 'shell' and tl.get('name') != 'Monitor':
         from . import shell
@@ -999,6 +1008,17 @@ def after_write(p, s, ctx, me, tl, *, work_observed):
             out += problems
             if not problems:
                 keep(ctx, p, f'todo: {Path(p).parent.name}')
+                before_after = (s.get('todo_after_before') or {}).pop(os.path.realpath(p), [])
+                before_set = {tuple(x) for x in before_after if isinstance(x, (list, tuple)) and len(x) == 2}
+                new_after = [
+                    it for it in todo.parse(Path(p))
+                    if it.get('after') and not it.get('waiting')
+                    and (it['title'], it['after']) not in before_set
+                ]
+                if new_after and not s.get('background_wait'):
+                    s.setdefault('notes', []).append(
+                        t('todo.after-no-trigger', title=new_after[0]['title'][:60], after=new_after[0]['after'][:40])
+                    )
     else:
         k = norms.kind(p, ctx['project']) if config.feature('norms') else None
         if k:

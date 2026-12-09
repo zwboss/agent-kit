@@ -1373,5 +1373,111 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertEqual(lead_row2['badge'], '✓·1')
 
 
+    def test_n0067_unified_background_wait_todo_after_remind_and_tell_must_wakeup(self):
+        """N-0067: schedule / dispatch / propose --wakeup / tell --now set background_wait;
+        adding a new after: to-do without background_wait emits a gentle remind (never block);
+        PK-tell-must-wakeup recognizes CLI+tmux wakeup commands."""
+        from agentkit import todo
+        gov_seat = f'dir:{self.project}'
+
+        # 1. Unified background_wait recognition for schedule tool & dispatch/propose --wakeup/tell --now commands.
+        self.assertTrue(hook.background_wait({'name': 'schedule', 'kind': 'other', 'exit_code': None}))
+        self.assertTrue(hook.background_wait({'name': 'run_command', 'kind': 'shell',
+                                              'command': 'agent-kit dispatch frontend-lead "执行任务"', 'exit_code': 0}))
+        self.assertTrue(hook.background_wait({'name': 'run_command', 'kind': 'shell',
+                                              'command': 'agent-kit propose --target global --wakeup "汇报完成"', 'exit_code': 0}))
+        self.assertTrue(hook.background_wait({'name': 'run_command', 'kind': 'shell',
+                                              'command': 'agent-kit tell --now frontend-lead "立即处理"', 'exit_code': 0}))
+        # Read-only status or passive propose/tell must NOT set background_wait.
+        self.assertFalse(hook.background_wait({'name': 'run_command', 'kind': 'shell',
+                                               'command': 'agent-kit dispatch --status', 'exit_code': 0}))
+        self.assertFalse(hook.background_wait({'name': 'run_command', 'kind': 'shell',
+                                               'command': 'agent-kit propose --target global "被动提案"', 'exit_code': 0}))
+        self.assertFalse(hook.background_wait({'name': 'run_command', 'kind': 'shell',
+                                               'command': 'agent-kit tell frontend-lead "被动通知"', 'exit_code': 0}))
+
+        # 2. Writing todo.md with a new after: item (no waiting: user) when background_wait=False emits gentle remind (no block).
+        tfile = todo.file_of(gov_seat)
+        tfile.parent.mkdir(parents=True, exist_ok=True)
+        tfile.write_text('', encoding='utf-8')
+        s0 = session.load(self.gov_sid)
+        s0['background_wait'] = False
+        s0['pending'] = []
+        session.save(self.gov_sid, s0)
+
+        hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': self.gov_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'write_file', 'args': {'Path': str(tfile)}},
+        })
+        tfile.write_text('- [ ] 等待下游任务完成并验收\n  due: 2026-12-20\n  after: 下游构建完成\n', encoding='utf-8')
+        hook.handle('antigravity', {
+            'hookEventName': 'PostToolUse',
+            'conversationId': self.gov_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'write_file', 'args': {'Path': str(tfile)}},
+        })
+        pending1 = json.dumps(session.load(self.gov_sid).get('pending', []), ensure_ascii=False)
+        self.assertTrue('schedule' in pending1 and 'dispatch' in pending1, pending1)
+
+        # 3. Calling `schedule` sets s['background_wait']=True, so adding another after: item emits ZERO reminder!
+        s1 = session.load(self.gov_sid)
+        s1['pending'] = []
+        session.save(self.gov_sid, s1)
+        hook.handle('antigravity', {
+            'hookEventName': 'PostToolUse',
+            'conversationId': self.gov_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'schedule', 'args': {'DurationSeconds': 60, 'Prompt': 'check'}},
+        })
+        self.assertTrue(session.load(self.gov_sid)['background_wait'])
+        hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': self.gov_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'write_file', 'args': {'Path': str(tfile)}},
+        })
+        tfile.write_text(
+            '- [ ] 等待下游任务完成并验收\n  due: 2026-12-20\n  after: 下游构建完成\n'
+            '- [ ] 定时复查第二项\n  due: 2026-12-21\n  after: 巡检完成\n',
+            encoding='utf-8',
+        )
+        hook.handle('antigravity', {
+            'hookEventName': 'PostToolUse',
+            'conversationId': self.gov_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'write_file', 'args': {'Path': str(tfile)}},
+        })
+        pending2 = json.dumps(session.load(self.gov_sid).get('pending', []), ensure_ascii=False)
+        self.assertNotIn('after', pending2)
+
+        # 4. PK-tell-must-wakeup recognizes agent-kit dispatch / propose --wakeup / dispatch-queue.
+        import importlib.util
+        mod_path = REPO / 'policy/packs/multi-window/seat_reuse_guard.py'
+        spec = importlib.util.spec_from_file_location('seat_reuse_guard_n0067', mod_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        reg = seats.registry()
+        self.assertIsNone(mod.tell_must_wakeup(
+            {'event': 'turn_stop', 'reply': '已通过 agent-kit dispatch 唤醒 name:frontend-lead，请点进该窗口继续处理。'},
+            {'registry': reg},
+        ))
+        self.assertIsNone(mod.tell_must_wakeup(
+            {'event': 'turn_stop', 'reply': '已通过 agent-kit propose --wakeup 唤醒 CEO，请点进总控窗口继续处理。'},
+            {'registry': reg},
+        ))
+        self.assertIsNone(mod.tell_must_wakeup(
+            {'event': 'turn_stop', 'reply': '已通过 dispatch-queue 入队等待 name:frontend-lead，请点进该窗口继续处理。'},
+            {'registry': reg},
+        ))
+        blocked = mod.tell_must_wakeup(
+            {'event': 'turn_stop', 'reply': '请点进 name:frontend-lead 窗口继续处理。'},
+            {'registry': reg},
+        )
+        self.assertIsNotNone(blocked)
+        self.assertIn('agent-kit dispatch', blocked)
+
+
 if __name__ == '__main__':
     unittest.main()
