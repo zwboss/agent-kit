@@ -1,7 +1,9 @@
 import re
+import shlex
+import subprocess
 
 from helpers import Home
-from agentkit import builtin, config, govern, memory, rules, seats, session
+from agentkit import builtin, config, govern, hook as hook_core, memory, rules, seats, session
 
 
 GUIDE = 'AK-norm-landing-guide'
@@ -29,9 +31,11 @@ class NormLanding(Home):
             with self.subTest(phrase=phrase):
                 self.assertIsNotNone(standing.fullmatch(phrase))
                 self.assertEqual(builtin.norm_landing_request(phrase), phrase)
-        for phrase in ('以后', '每次都', 'always', 'from now on'):
+        for phrase in ('以后', '每次都', 'always', 'from now on', '后续都', '后续一律',
+                       '后续统一', '后续全部', '后续不再', '后续不要', '后续别'):
             with self.subTest(legacy=phrase):
                 self.assertIsNotNone(standing.fullmatch(phrase))
+                self.assertEqual(builtin.standing_instruction(phrase), phrase)
         for phrase in ('add a validation rule for SQL queries', '给数据监控加个规则'):
             with self.subTest(business=phrase):
                 self.assertIsNone(standing.search(phrase))
@@ -72,7 +76,8 @@ class NormLanding(Home):
             return next(line for line in out.splitlines() if f'[{GUIDE}]' in line)
 
         single = prompt('single')
-        for command in ('agent-kit norms check', 'agent-kit rules test'):
+        for command in ('agent-kit norms check', 'agent-kit rules test', 'before_tool', 'user_turn',
+                        'turn_stop', 'Prefer a Hook guard', 'explain why'):
             self.assertIn(command, single)
         seats.set_governance(CONTROL)
         seats.admit(CONTROL, session_id='control')
@@ -82,7 +87,9 @@ class NormLanding(Home):
         self.assertIn('agent-kit norms check', prompt('control'))
         self.assertIn('domain’s `norms.md`', prompt('lead'))
         self.assertIn('agent-kit propose --kind norm --target global', prompt('lead'))
+        self.assertIn('agent-kit propose --kind rule --target global', prompt('lead'))
         self.assertIn('agent-kit propose --kind norm --target domain', prompt('worker'))
+        self.assertIn('agent-kit propose --kind rule --target global', prompt('worker'))
         self.assertIn('agent-kit propose --kind norm "<content>"', prompt('direct-worker'))
         config.set_config(language='zh')
         self.assertIn('窗口记忆', prompt('worker'))
@@ -97,7 +104,12 @@ class NormLanding(Home):
                 msg = builtin.rule_landed(result, dict(ctx, state=state))
                 self.assertIn('Local window memory alone does not land a norm', msg)
                 self.assertIn('agent-kit propose --kind norm --target domain', msg)
-        self.assertIsNone(builtin.rule_landed(result, dict(ctx, state={'proposed': True})))
+        self.assertIn('Hook guard', builtin.rule_landed(result, dict(ctx, state={'proposed': True})))
+        self.assertIn('Hook guard', builtin.rule_landed(dict(result, reply='Proposed a Hook guard.'),
+                                                       dict(ctx, state={'proposed': True})))
+        self.assertIsNone(builtin.rule_landed(dict(result, reply='Cannot be checked mechanically.'),
+                                             dict(ctx, state={'proposed': True})))
+        self.assertIsNone(builtin.rule_landed(result, dict(ctx, state={'proposed': True, 'touched_rule': True})))
         config.set_config(language='zh')
         self.assertIn('单写窗口记忆不能落成规范', builtin.rule_landed(result, ctx))
 
@@ -112,6 +124,9 @@ class NormLanding(Home):
         self.assertIsNone(builtin.rule_landed({'prompt': background + '怎么落成规范？'}, ctx))
         self.assertIsNone(builtin.rule_landed({'prompt': '以后都要跑测试。'},
                                              dict(ctx, state={'touched_durable': True})))
+        self.assertIn('后续都', builtin.rule_landed({'prompt': '后续都要跑测试。'}, ctx))
+        self.assertIsNone(builtin.rule_landed({'prompt': '后续都要跑测试。'},
+                                             dict(ctx, state={'touched_durable': True})))
 
     def test_stop_accepts_durable_write_or_proposal_from_lead(self):
         registry = {'seats': {LEAD: {'leads_domain': 'domain-a'}}}
@@ -120,13 +135,44 @@ class NormLanding(Home):
         self.assertIn('domain’s `norms.md`', builtin.rule_landed(event, ctx))
         for state in ({'touched_durable': True}, {'proposed': True}):
             with self.subTest(state=state):
+                self.assertIn('Hook guard', builtin.rule_landed(event, dict(ctx, state=state)))
+                for reply in ('The constraint cannot be checked mechanically.', '无法程序校验。'):
+                    with self.subTest(reply=reply):
+                        self.assertIsNone(builtin.rule_landed(dict(event, reply=reply), dict(ctx, state=state)))
+
+    def test_stop_requires_rule_evidence_or_infeasibility_after_landing(self):
+        event = {'prompt': PROMPT, 'reply': 'Saved the norm.'}
+        cases = (
+            {'tier': 0, 'state': {'touched_durable': True}},
+            {'tier': 0, 'state': {'proposed': True}},
+            {'tier': 1, 'seat': WORK, 'state': {'proposed': True}},
+        )
+        claims = ('Added a before_tool guard.', 'Proposed a turn_stop rule.',
+                  'Using user_turn to check this.', 'Added a 代码守卫。', '已经设置硬拦截。',
+                  '已新增Hook守卫。', '已在rules/check.py中落地。', '已提交--kind rule提案。',
+                  'Checked webhook processing.', 'Updated before_tooltip text.',
+                  'Updated rules/check.python.', 'Updated hook_config.')
+        reasons = ('不能做hook因为需要判断。', '无法用hook校验。', '不适合做hook。', '无法机械检查。',
+                   '只能靠人工判断。', 'This cannot be enforced by a Hook.',
+                   '不能做 Hook，因为需要人工判断。', 'The constraint cannot be checked mechanically.')
+        for ctx in cases:
+            with self.subTest(ctx=ctx):
+                self.assertIn('Hook guard', builtin.rule_landed(event, ctx))
+                for reply in claims:
+                    with self.subTest(reply=reply):
+                        self.assertIn('Hook guard', builtin.rule_landed(dict(event, reply=reply), ctx))
+                for reply in reasons:
+                    with self.subTest(reply=reply):
+                        self.assertIsNone(builtin.rule_landed(dict(event, reply=reply), ctx))
+                state = dict(ctx['state'], touched_rule=True)
                 self.assertIsNone(builtin.rule_landed(event, dict(ctx, state=state)))
 
     def test_directory_lead_role_only_applies_to_its_bound_session(self):
         seat = 'dir:/repo'
         registry = {'seats': {seat: {'leads_domain': 'domain-a', 'lead_sessions': ['lead']}}}
-        ctx = {'tier': 1, 'seat': seat, 'registry': registry, 'state': {'touched_durable': True}}
-        event = {'prompt': PROMPT}
+        ctx = {'tier': 1, 'seat': seat, 'registry': registry,
+               'state': {'touched_durable': True, 'touched_rule': True}}
+        event = {'prompt': PROMPT, 'reply': 'Added a Hook guard.'}
         self.assertIsNone(builtin.rule_landed(event, dict(ctx, session='lead', domain='domain-a')))
         self.assertIn('agent-kit propose', builtin.rule_landed(event, dict(ctx, session='other')))
 
@@ -167,8 +213,174 @@ class NormLanding(Home):
         hook('PostToolUse', tool_name='Bash', tool_input={'command': f'agent-kit propose --kind norm --target domain "{text}"'},
              tool_response=out)
         self.assertTrue(session.load('worker')['proposed'])
-        _, err, code = hook('Stop', last_assistant_message='Submitted the domain proposal.')
+        _, err, code = hook('Stop', last_assistant_message='已新增Hook守卫。')
+        self.assertEqual(code, 2)
+        self.assertIn('Hook guard', err)
+
+        # A blocked stop is suppressed on repeat within a turn, so start a fresh turn
+        # and submit a rule proposal before checking the passing response.
+        hook('UserPromptSubmit', prompt=PROMPT)
+        args = ('propose', '--kind', 'rule', '--target', 'global', text)
+        code, out, err = self.cli(*args, env={'CLAUDE_CODE_SESSION_ID': 'worker'})
+        self.assertEqual(code, 0, err)
+        hook('PostToolUse', tool_name='Bash', tool_input={'command': f'agent-kit propose --kind rule --target global "{text}"'},
+             tool_response=out)
+        self.assertTrue(session.load('worker')['proposed'])
+        self.assertTrue(session.load('worker')['touched_rule'])
+        self.assertNotIn(LANDED, session.load('worker')['stop_blocked'])
+        _, err, code = hook('Stop', last_assistant_message='已提交提案。')
         self.assertEqual((err, code), ('', 0))
+
+    def test_confirmed_rule_write_satisfies_stop_and_resets_next_turn(self):
+        seats.set_governance(CONTROL)
+        seats.admit(CONTROL, session_id='control')
+
+        def hook(event, **kwargs):
+            return self.run_hook('claude', self.claude(event, 'control', **kwargs))
+
+        hook('UserPromptSubmit', prompt=PROMPT)
+        path = self.home() / 'rules' / 'example.py'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('RULES = []\n')
+        hook('PostToolUse', tool_name='Write', tool_input={'file_path': str(path)})
+        self.assertTrue(session.load('control')['touched_rule'])
+        _, err, code = hook('Stop', last_assistant_message='Done.')
+        self.assertEqual((err, code), ('', 0))
+
+        hook('UserPromptSubmit', prompt=PROMPT)
+        self.assertFalse(session.load('control')['touched_rule'])
+        _, err, code = hook('Stop', last_assistant_message='已新增Hook守卫。')
+        self.assertEqual(code, 2)
+        self.assertIn(f'[{LANDED}]', err)
+
+    def test_shell_rule_write_requires_a_real_file_change(self):
+        seats.set_governance(CONTROL)
+        seats.admit(CONTROL, session_id='control')
+
+        def hook(event, **kwargs):
+            return self.run_hook('claude', self.claude(event, 'control', **kwargs))
+
+        path = self.home() / 'rules' / 'example.py'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('RULES = []\n')
+        hook('UserPromptSubmit', prompt=PROMPT)
+        command = f'agent-kit propose --kind norm "Inspect {path}"'
+        hook('PreToolUse', tool_name='Bash', tool_input={'command': command})
+        hook('PostToolUse', tool_name='Bash', tool_input={'command': command},
+             tool_response={'stdout': '', 'stderr': '', 'exit_code': 0})
+        self.assertFalse(session.load('control')['touched_rule'])
+
+        hook('UserPromptSubmit', prompt=PROMPT)
+        command = f"printf 'RULES = []\\n# updated\\n' > {shlex.quote(str(path))}"
+        _, err, code = hook('PreToolUse', tool_name='Bash', tool_input={'command': command})
+        self.assertEqual((err, code), ('', 0))
+        result = subprocess.run(command, shell=True, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        hook('PreToolUse', tool_name='Bash', tool_input={'command': 'pwd'})
+        hook('PostToolUse', tool_name='Bash', tool_input={'command': 'pwd'}, tool_response={'exit_code': 0})
+        hook('PostToolUse', tool_name='Bash', tool_input={'command': command},
+             tool_response={'stdout': result.stdout, 'stderr': result.stderr, 'exit_code': result.returncode})
+        self.assertTrue(session.load('control')['touched_rule'])
+        _, err, code = hook('Stop', last_assistant_message='Done.')
+        self.assertEqual((err, code), ('', 0))
+
+    def test_confirmed_declarative_rule_write_counts_as_rule_evidence(self):
+        seats.set_governance(CONTROL)
+        seats.admit(CONTROL, session_id='control')
+
+        def hook(event, **kwargs):
+            return self.run_hook('claude', self.claude(event, 'control', **kwargs))
+
+        hook('UserPromptSubmit', prompt=PROMPT)
+        path = memory.global_dir() / 'guard-example.md'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('---\nname: guard-example\ndescription: Guard an example command\n'
+                        'metadata:\n  type: rule\nsource: user\nwhen:\n  event: shell\n'
+                        '  pattern: forbidden-example\naction: block\n'
+                        'fields: {"reversible": "yes", "evidence": "example", "detect": "command"}\n'
+                        'examples: {"block": ["forbidden-example"], "pass": ["safe-example"]}\n'
+                        '---\nAvoid the forbidden example.\n')
+        _, err, code = hook('PostToolUse', tool_name='Write', tool_input={'file_path': str(path)})
+        self.assertEqual((err, code), ('', 0))
+        self.assertTrue(session.load('control')['touched_rule'])
+        _, err, code = hook('Stop', last_assistant_message='Done.')
+        self.assertEqual((err, code), ('', 0))
+
+    def test_rule_evidence_rejects_read_only_and_unexecuted_commands(self):
+        seats.set_governance(CONTROL)
+        seats.admit(WORK, session_id='worker')
+
+        def hook(event, **kwargs):
+            return self.run_hook('claude', self.claude(event, 'worker', **kwargs))
+
+        commands = (
+            'agent-kit rules test',
+            'agent-kit rules list',
+            'echo "agent-kit propose --kind rule example"',
+            'agent-kit propose --kind norm "The words --kind rule are content"',
+            'agent-kit propose --kind norm -- "--kind=rule"',
+            'true || agent-kit propose --kind rule example',
+            'agent-kit propose --kind rule example; true',
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                hook('UserPromptSubmit', prompt=PROMPT)
+                hook('PostToolUse', tool_name='Bash', tool_input={'command': command},
+                     tool_response={'stdout': '', 'stderr': '', 'exit_code': 0})
+                self.assertFalse(session.load('worker')['touched_rule'])
+                _, err, code = hook('Stop', last_assistant_message='已新增Hook守卫。')
+                self.assertEqual(code, 2)
+                self.assertIn(f'[{LANDED}]', err)
+
+        hook('UserPromptSubmit', prompt=PROMPT)
+        hook('PostToolUse', tool_name='Bash', tool_input={'command': 'agent-kit propose --kind rule example'},
+             tool_response={'stdout': '', 'stderr': 'failed', 'exit_code': 1})
+        self.assertFalse(session.load('worker')['proposed'])
+        self.assertFalse(session.load('worker')['touched_rule'])
+
+        state = {'proposed': False, 'touched_durable': False, 'touched_rule': False}
+        context = {'seat': WORK, 'cwd': '/workspace'}
+        for cmd in ('agent-kit propose --kind rule example', 'agent-kit seat propose-duty example'):
+            hook_core.shell_effects(cmd, state, context, set(), execution_confirmed=False)
+            self.assertFalse(any(state.values()), cmd)
+            hook_core.shell_effects('true || ' + cmd, state, context, set(), execution_confirmed=True)
+            self.assertFalse(any(state.values()), cmd)
+
+    def test_compound_proposal_uses_confirmed_execution_or_inbox_receipt(self):
+        seats.set_governance(CONTROL)
+        seats.admit(WORK, session_id='worker')
+
+        def hook(event, **kwargs):
+            return self.run_hook('claude', self.claude(event, 'worker', **kwargs))
+
+        hook('UserPromptSubmit', prompt=PROMPT)
+        hook('PostToolUse', tool_name='Bash',
+             tool_input={'command': 'cd /workspace && agent-kit propose --kind=rule example'},
+             tool_response={'stdout': '', 'stderr': '', 'exit_code': 0})
+        self.assertTrue(session.load('worker')['touched_rule'])
+
+        hook('UserPromptSubmit', prompt=PROMPT)
+        code, out, err = self.cli('propose', '--kind', 'rule', 'example',
+                                  env={'CLAUDE_CODE_SESSION_ID': 'worker'})
+        self.assertEqual(code, 0, err)
+        self.assertTrue(any(item['text'] == '[rule] example' for item in govern.open_items()))
+        hook('PostToolUse', tool_name='Bash',
+             tool_input={'command': 'agent-kit propose --kind rule example; true'},
+             tool_response={'stdout': out, 'stderr': '', 'exit_code': 0})
+        self.assertTrue(session.load('worker')['proposed'])
+        self.assertTrue(session.load('worker')['touched_rule'])
+        _, err, code = hook('Stop', last_assistant_message='Done.')
+        self.assertEqual((err, code), ('', 0))
+
+        hook('UserPromptSubmit', prompt=PROMPT)
+        code, out, err = self.cli('propose', '--kind', 'rule', 'second example',
+                                  env={'CLAUDE_CODE_SESSION_ID': 'worker'})
+        self.assertEqual(code, 0, err)
+        hook('PostToolUse', tool_name='Bash',
+             tool_input={'command': 'agent-kit propose --kind rule "second example"; false'},
+             tool_response={'stdout': out, 'stderr': '', 'exit_code': 1})
+        self.assertTrue(session.load('worker')['proposed'])
+        self.assertTrue(session.load('worker')['touched_rule'])
 
     def test_rule_catalog_examples(self):
         guide = next(rule for rule in rules.builtin() if rule.id == GUIDE)

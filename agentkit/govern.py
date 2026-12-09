@@ -17,6 +17,8 @@ from .i18n import t
 
 INBOX = ('governance', 'inbox.json')
 ERRORS = ('governance', 'errors.json')
+AUTO_EXPIRED = 'reason:auto-expired'
+EXPIRABLE_KINDS = ('error', 'unapproved')
 BLOCKING = ('admit', 'selfcheck')
 LEAVES = {
     'admit': ['seat'], 'admit-review': ['seat'],
@@ -24,7 +26,7 @@ LEAVES = {
     'error': ['memory', 'norm', 'reason'],
     'escalate': ['memory', 'norm', 'reason'],
     'daily-review': ['done'], 'selfcheck': ['memory', 'fix', 'retire', 'todo', 'reason'],
-    'crossseat': ['todo'], 'digest': ['relayed'], 'unapproved': ['reason', 'done'],
+    'crossseat': ['todo', 'reason'], 'digest': ['relayed'], 'unapproved': ['reason', 'done'],
     'confirm': ['done'],
 }
 PROTECTED_KEYS = ('strict', 'strict_scope', 'governance_seat', 'permissions', 'inherit_dir_sessions', 'confirm_new_rules',
@@ -41,7 +43,8 @@ def inbox():
     return d
 
 
-def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', target=None, origin=None):
+def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', target=None, origin=None,
+        fingerprint='', command_digests=()):
     """New inbox item; with `dedupe`, an open item with the same key is reused instead."""
     reg = seats.registry()
     origin = seats.domain(seat, session, reg) if origin is None else origin
@@ -57,25 +60,62 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
             route = 'governance'  # the domain may have retired while this item was being queued
         d.setdefault('next', 1)
         d.setdefault('items', [])
+        reopened_error = False
         if ref.startswith('E-'):
             errors = store.read_json(store.path(*ERRORS), {}).get('items', [])
-            key = next((e.get('key', '') for e in errors if e['id'] == ref), '')
+            error = next((e for e in errors if e['id'] == ref), {})
+            if kind == 'escalate' and error.get('landed_as') == AUTO_EXPIRED:
+                with store.update_json(store.path(*ERRORS)) as ledger:
+                    for entry in ledger.get('items', []):
+                        if entry['id'] == ref and entry['status'] == 'closed' and entry.get('landed_as') == AUTO_EXPIRED:
+                            entry['status'] = 'open'
+                            entry.pop('landed_as', None)
+                            entry.pop('closed', None)
+                            reopened_error = True
+                            break
+            key = error.get('key', '')
             matching = [e for e in errors if key and e.get('key') == key]
             if repeated_error_is_global(key, origin, matching):
                 route, requested = 'governance', 'global'
                 escalate_errors(d, matching, key)
         if dedupe:
             for it in d['items']:
+                if reopened_error and ref != it.get('ref'):
+                    continue
                 if it['status'] == 'open' and it.get('dedupe') == dedupe and it.get('origin_domain', '') == origin and (
                         not it.get('requested_scope') or it['requested_scope'] == requested):
-                    it['count'] = it.get('count', 1) + 1
+                    only_removed = False
+                    if kind == 'unapproved' and fingerprint:
+                        if not it.get('fingerprint'):
+                            continue
+                        if it['fingerprint'] != fingerprint:
+                            only_removed = not set(command_digests).difference(it.get('command_digests') or [])
+                            if not only_removed:
+                                it.update(created_unix=time.time(), created=store.now())
+                        it['command_digests'] = command_digests
+                    if fingerprint:
+                        it['fingerprint'] = fingerprint
+                    if not only_removed:
+                        it['count'] = it.get('count', 1) + 1
                     it['text'] = text[:1500]
                     return it['id']
+        if kind == 'unapproved' and fingerprint:
+            for it in reversed(d['items']):
+                if it['kind'] != kind or it.get('dedupe') != dedupe:
+                    continue
+                if it['status'] == 'closed' and it.get('left') == AUTO_EXPIRED and it.get('fingerprint') == fingerprint:
+                    return it['id']
+                break  # a change since the latest reminder is a new approval list
         iid = f"I-{d['next']:04d}"
         d['next'] += 1
-        d['items'].append(dict(id=iid, kind=kind, text=text[:1500], seat=seat, project=project, ref=ref, dedupe=dedupe,
-                               created=store.now(), created_unix=time.time(), status='open', blocking=kind in BLOCKING,
-                               origin_domain=origin, requested_scope=requested, handler=route))
+        item = dict(id=iid, kind=kind, text=text[:1500], seat=seat, project=project, ref=ref, dedupe=dedupe,
+                    created=store.now(), created_unix=time.time(), status='open', blocking=kind in BLOCKING,
+                    origin_domain=origin, requested_scope=requested, handler=route)
+        if fingerprint:
+            item['fingerprint'] = fingerprint
+            if kind == 'unapproved':
+                item['command_digests'] = command_digests
+        d['items'].append(item)
     store.commit(f'inbox: {iid} {kind}', 'agent-kit', [store.path(*INBOX), store.path(*ERRORS)])
     if kind in BLOCKING or kind == 'daily-review' and not seats.reviewer(reg):
         receiver = (seats.reviewer(reg) if route == 'review' else seats.lead_of(route, reg)) or seats.governance_of(reg)
@@ -106,11 +146,15 @@ def open_items():
     return [it for it in inbox()['items'] if it['status'] == 'open']
 
 
-def check_left(item, left, note):
+def check_left(item, left, note, *, actor=None):
     """Is what the closer names as left behind real? Returns an error message or ''."""
     kind, _, ref = left.partition(':')
-    if kind not in LEAVES.get(item['kind'], ['reason']):
-        return t('inbox.bad-left', kind=item['kind'], allowed=', '.join(LEAVES.get(item['kind'], ['reason'])))
+    allowed = LEAVES.get(item['kind'], ['reason'])
+    if kind not in allowed:
+        return t('inbox.bad-left', kind=item['kind'], allowed=', '.join(allowed))
+    err = evidence_scope(actor, item, left)
+    if err:
+        return err
     created = item.get('created_unix', 0)
     if kind == 'seat':
         from . import seats
@@ -141,7 +185,7 @@ def close(iid, left, note='', who='governance', *, actor=None):
         origin = it.get('origin_domain')
         if actor is not None and it['kind'] == 'confirm' and origin and seats.lead_of(origin):
             return t('confirm.use-command')
-        err = evidence_scope(actor, it, left) or check_left(it, left, note)
+        err = check_left(it, left, note, actor=actor)
         if err:
             return err
         it.update(status='closed', left=left, note=note, closed=store.now(), by=who)
@@ -209,18 +253,73 @@ def _escalate(item, note, who):
     item['handler'] = 'governance'
 
 
-def prune_inbox(days=90, tier0_days=30):
-    """Closed items older than `days` go. With no governance seat (tier 0) nobody works through the inbox,
-    so open items older than `tier0_days` are closed as expired instead of piling up."""
-    from . import seats
-    cutoff = time.time() - days * 86400
-    stale = time.time() - tier0_days * 86400
+def auto_expiry_note(item, reg, known_seats, ttl_days, now):
+    seat = item.get('seat')
+    if seat and (known_seats or reg.get('retired_domains')):
+        canonical = seats.canonical_seat(seat, reg)
+        if canonical not in known_seats and not (seats.strict() and not seats.strict_applies(canonical)):
+            return f'source seat offline: {seat}'
+    created = item.get('created_unix')
+    if ttl_days > 0 and created and created < now - ttl_days * 86400:
+        return f'auto-expired after {ttl_days} days without action'
+    return ''
+
+
+def prune_inbox(days=90, tier0_days=30, auto_expire_days=None):
+    """Only errors and approval reminders can expire, including at tier 0."""
+    now = time.time()
+    cutoff = now - days * 86400
+    stale = now - tier0_days * 86400
+    ttl = auto_expire_days
+    if ttl is None:
+        budgets = config.policy().get('budgets', {})
+        ttl = budgets.get('inbox_auto_expire_days', 7) if isinstance(budgets, dict) else 7
+        if type(ttl) is not int or ttl < 0:
+            ttl = 7
+    elif type(ttl) is not int or ttl < 0:
+        raise ValueError('auto_expire_days must be a non-negative integer')
+    try:
+        reg = seats.registry()
+        known = (reg.get('seats', {}).keys() | reg.get('pending', {}).keys() |
+                 seats.named_in_policy() | getattr(reg, 'invalid_imports', set()))
+        tier_zero = not seats.strict() and not seats.governance_of(reg)
+    except seats.RegistryError:
+        reg = {}
+        known = set()
+        tier_zero = False
+    expired_errors = set()
+    previous_errors = set()
     with store.update_json(store.path(*INBOX)) as d:
-        if seats.tier() == 0:
-            for x in d.get('items', []):
-                if x['status'] == 'open' and x.get('created_unix', 0) < stale:
-                    x.update(status='closed', left='reason:expired', note='tier 0: nobody governs', closed=store.now())
-        d['items'] = [x for x in d.get('items', []) if x['status'] == 'open' or x.get('created_unix', 0) > cutoff]
+        kept = []
+        for item in d.get('items', []):
+            created = item.get('created_unix') or 0
+            if item['status'] == 'open' and item['kind'] in EXPIRABLE_KINDS:
+                note = auto_expiry_note(item, reg, known, ttl, now)
+                if note:
+                    item.update(status='closed', left=AUTO_EXPIRED, note=note, closed=store.now(),
+                                closed_unix=now, by='agent-kit')
+                    if item['kind'] == 'error' and item.get('ref', '').startswith('E-'):
+                        expired_errors.add(item['ref'])
+                elif tier_zero and created < stale:
+                    item.update(status='closed', left='reason:expired', note='tier 0: nobody governs', closed=store.now())
+            elif item.get('left') == AUTO_EXPIRED and item['kind'] == 'error' and item.get('ref', '').startswith('E-'):
+                previous_errors.add(item['ref'])
+            if item['status'] == 'open' or item.get('closed_unix', created) > cutoff:
+                kept.append(item)
+        d['items'] = kept
+        open_refs = {item.get('ref') for item in kept if item['status'] == 'open'}
+        expired_errors -= open_refs
+        previous_errors -= open_refs
+    if previous_errors:
+        # A later prune can finish a ledger update interrupted after the inbox write.
+        for error in store.read_json(store.path(*ERRORS), {}).get('items', []):
+            if error['id'] in previous_errors and error['status'] == 'open':
+                expired_errors.add(error['id'])
+    if expired_errors:
+        with store.locked(store.path(*INBOX)):
+            open_refs = {item.get('ref') for item in open_items()}
+            for eid in expired_errors - open_refs:
+                land_error(eid, AUTO_EXPIRED)
 
 
 def notify(text):
@@ -354,7 +453,7 @@ def record_error(source, seat, project, said='', context='', key='', *, session=
     if landed:
         add('escalate', t('error.escalate', key=key, n=len(landed) + 1, layer=landed[-1].get('landed_as', '')),
             seat, project, ref=eid, dedupe=f'escalate:{key}', origin=origin)
-    else:
+    elif source in config.policy()['inbox_error_sources']:
         add('error', t('error.new', source=source, said=said[:300] or context[:300]), seat, project, ref=eid,
             dedupe=f'error:{source}:{key}:{seat}' if key else '', origin=origin)
     return eid
@@ -364,6 +463,10 @@ def land_error(eid, left):
     with store.update_json(store.path(*ERRORS)) as d:
         for it in d.get('items', []):
             if it['id'] == eid:
+                if left == AUTO_EXPIRED:
+                    if it['status'] != 'open':
+                        return
+                    it['closed'] = store.now()
                 kind, _, ref = left.partition(':')
                 it['status'] = 'closed' if kind == 'reason' else 'landed'
                 it['landed_as'] = left
@@ -427,7 +530,7 @@ def prune_errors():
     days = config.budget('errors_days') or 90
     cutoff = time.strftime('%Y-%m-%d', time.localtime(time.time() - days * 86400))
     with store.update_json(store.path(*ERRORS)) as d:
-        d['items'] = [x for x in d.get('items', []) if x['status'] == 'open' or x['at'][:10] >= cutoff]
+        d['items'] = [x for x in d.get('items', []) if x['status'] == 'open' or x.get('closed', x['at'])[:10] >= cutoff]
 
 
 # ------------------------------------------------------------ the user's own words unlock a protected change

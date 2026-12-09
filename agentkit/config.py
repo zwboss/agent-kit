@@ -2,7 +2,7 @@
 
 config.json holds machine settings the installer writes (language, harnesses, daily time). policy.json is
 the user's personal policy: only the governance session changes it. Packs are optional bundles of rules
-shipped with the plugin (policy/packs/*.json) that a user switches on by name.
+shipped with the plugin (policy/packs/<name>/) that a user switches on by name.
 """
 import json
 import os
@@ -62,6 +62,59 @@ def test_tool_regex(pattern):
 
 def string_list(value):
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+WORKFLOW_FIELDS = {
+    'git_workflow': {'main_branches': 'list[str]'},
+    'github_privacy': {'public_remotes': 'list[str]', 'blocked_identity_patterns': 'list[str]',
+                       'require_noreply_email': 'bool', 'scan_home_path': 'bool', 'sensitive_patterns': 'patterns'},
+    'ceo_guard': dict.fromkeys(('allowed_write_paths', 'allowed_git_repos', 'blocked_commands'), 'list[str]'),
+}
+
+HOST_LABEL = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?')
+
+
+def validate_workflow_fields(values, warnings):
+    """Drop malformed fields before merging so the previous layer supplies the default."""
+    from .i18n import t
+    for section, fields in WORKFLOW_FIELDS.items():
+        if section not in values:
+            continue
+        if not isinstance(values[section], dict):
+            warnings.append(t('policy.bad-override', key=section, field=section, expected='dict'))
+            del values[section]
+            continue
+        for key, expected in fields.items():
+            if key not in values[section]:
+                continue
+            value = values[section][key]
+            if not isinstance(value, bool if expected == 'bool' else list):
+                warnings.append(t('policy.bad-override', key=section, field=key, expected=expected))
+                del values[section][key]
+            elif isinstance(value, list):
+                valid = []
+                for i, item in enumerate(value):
+                    pattern = item
+                    if expected == 'patterns' and isinstance(item, dict) and isinstance(item.get('label', ''), str):
+                        pattern = item.get('pattern')
+                    field = f'{section}.{key}[{i}]'
+                    if key == 'public_remotes':
+                        host = item.strip().removesuffix('.') if isinstance(item, str) else ''
+                        if len(host) <= 253 and all(HOST_LABEL.fullmatch(label) for label in host.split('.')):
+                            valid.append(host)
+                        else:
+                            warnings.append(t('policy.bad-override', key=section, field=field, expected='hostname'))
+                    elif not isinstance(pattern, str) or not pattern.strip():
+                        warnings.append(t('policy.bad-override', key=section, field=field, expected='nonempty string'))
+                    elif key in ('blocked_identity_patterns', 'sensitive_patterns') and (err := regex_error(
+                            pattern, lambda p: re.compile(p, re.I | re.M))):
+                        warnings.append(t('policy.bad-regex', key=field, err=err))
+                    else:
+                        valid.append(item)
+                if key == 'public_remotes' and value and not valid:
+                    del values[section][key]
+                else:
+                    values[section][key] = valid
 
 
 def rule_field_problems(fields):
@@ -153,9 +206,22 @@ def validated_patterns(pol, defaults):
 
 
 def validated_overrides(pol, warnings, ids):
+    from .i18n import t
+    if 'inbox_error_sources' in pol and not string_list(pol['inbox_error_sources']):
+        warnings.append(t('policy.bad-override', key='inbox_error_sources', field='inbox_error_sources',
+                          expected='list[str]'))
+        pol = dict(pol)
+        del pol['inbox_error_sources']
+    budgets = pol.get('budgets')
+    if isinstance(budgets, dict) and 'inbox_auto_expire_days' in budgets:
+        value = budgets['inbox_auto_expire_days']
+        if type(value) is not int or value < 0:
+            warnings.append(t('policy.bad-override', key='budgets', field='inbox_auto_expire_days',
+                              expected='non-negative int'))
+            pol = dict(pol, budgets=dict(budgets))
+            del pol['budgets']['inbox_auto_expire_days']
     if 'rule_overrides' not in pol:
         return pol
-    from .i18n import t
     if isinstance(pol['rule_overrides'], dict):
         ids.update(pol['rule_overrides'])
     valid, bad = rule_overrides(pol['rule_overrides'])
@@ -168,8 +234,33 @@ def default_policy():
     return json.loads(DEFAULT_POLICY.read_text())
 
 
+def pack_dirs(names, warnings=None):
+    """Only immediate, installed pack directories can contribute settings or executable rules."""
+    from .i18n import t
+    if not isinstance(names, list):
+        if warnings is not None:
+            warnings.append(t('policy.bad-pack-list'))
+        return
+    seen = set()
+    for index, name in enumerate(names):
+        if isinstance(name, str) and name and name not in ('.', '..') and Path(name).name == name:
+            directory = PACKS / name
+            try:
+                installed = not directory.is_symlink() and directory.is_dir()
+            except (OSError, ValueError):
+                installed = False
+            if installed:
+                if name not in seen:
+                    seen.add(name)
+                    yield directory
+                continue
+        if warnings is not None:
+            warnings.append(t('policy.bad-pack-entry', index=index))
+
+
 def policy():
     """Default policy, then each enabled pack, then the user's policy.json; later wins, rule lists add up."""
+    from .i18n import t
     user_file = Path(PREVIEW['dir']) / 'policy.json' if PREVIEW.get('dir') else store.path('policy.json')
     try:
         mtime = user_file.stat().st_mtime_ns
@@ -179,14 +270,30 @@ def policy():
     if _cache.get('key') == key:
         return _cache['value']
     defaults = default_policy()
+    # These optional containers need a known type even before a pack supplies them.
+    container_types = {'rule_overrides': dict, 'codex_collab': dict, 'rules': list,
+                       'git_workflow': dict, 'github_privacy': dict, 'ceo_guard': dict}
+    container_types.update({k: type(v) for k, v in defaults.items() if isinstance(v, (dict, list))})
     merged = defaults
     warnings = []
     override_ids = set()
     user = user_policy(user_file, warnings)
-    for name in user.get('packs', merged.get('packs', [])):
-        settings = PACKS / name / 'settings.json'
-        if settings.exists():
-            merged = _merge(merged, validated_overrides(json.loads(settings.read_text()), warnings, override_ids))
+    validate_workflow_fields(user, warnings)
+    for directory in pack_dirs(user.get('packs', merged.get('packs', [])), warnings):
+        settings = directory / 'settings.json'
+        try:
+            values = decode_policy(settings.read_text())
+            for field, expected in container_types.items():
+                if field in values and not isinstance(values[field], expected):
+                    warnings.append(t('policy.bad-pack-field', pack=directory.name,
+                                      key=field, expected=expected.__name__))
+                    del values[field]
+            validate_workflow_fields(values, warnings)
+            merged = _merge(merged, validated_overrides(values, warnings, override_ids))
+        except FileNotFoundError:
+            pass  # packs can ship rules without settings
+        except (OSError, ValueError, TypeError) as exc:
+            warnings.append(t('policy.bad-pack-settings', pack=directory.name, err=str(exc)[:200]))
     merged, regex_warnings = validated_patterns(_merge(merged, validated_overrides(user, warnings, override_ids)), defaults)
     _cache.update(key=key, value=merged, warnings=warnings + regex_warnings, override_ids=frozenset(override_ids))
     return merged
@@ -244,9 +351,15 @@ def extra_match(path, key):
         pattern = expanded_path(g)
         if not pattern:
             continue
-        pat = str(Path(pattern)) if wildcards.has_magic(g) else os.path.realpath(pattern)
+        is_glob = wildcards.has_magic(g)
+        pat = str(Path(pattern)) if is_glob else os.path.realpath(pattern)
         if (g.endswith('/') and (p + '/').startswith(pat.rstrip('/') + '/')) or wildcards.matches(p, pat) or p == pat:
             return True
+        if not is_glob and key in ('todo_files_extra', 'ephemeral_paths'):
+            from . import journal
+            matches = journal.under_path(Path(p), pat) if g.endswith('/') else journal.same_path(p, pat)
+            if matches:
+                return True
     return False
 
 

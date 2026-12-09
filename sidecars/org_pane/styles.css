@@ -577,6 +577,7 @@ code {
   border: 1px solid var(--border-col);
   border-radius: var(--r-md);
   background: var(--surface);
+  user-select: none;
   transition: border-color 120ms ease, background-color 120ms ease, opacity 120ms ease;
 }
 .seat-card:hover {

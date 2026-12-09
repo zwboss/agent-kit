@@ -1,0 +1,6 @@
+{
+  "codex_collab": {
+    "work_model": "gpt-6.2-astra",
+    "review_model": "gpt-6.2-sol"
+  }
+}

@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import time
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -1530,11 +1531,13 @@ class Core(Home):
         self.assertEqual(code, 0)  # the user asked for English in this message
 
     def test_corrections_and_repeats_become_errors(self):
+        from agentkit import govern, journal, store
         self.start()
         self.prompt("that's wrong, redo it")
-        from agentkit import govern, store
         errs = store.read_json(store.path(*govern.ERRORS), {})['items']
         self.assertEqual(errs[0]['source'], 'correction')
+        self.stop('Fixed.')
+        self.assertIn("[correction] that's wrong, redo it", '\n'.join(journal.lookback(0)))
         self.prompt('push it')
         self.bash('git push --force')
         self.bash('git push -f origin main')
@@ -1542,6 +1545,118 @@ class Core(Home):
         self.assertTrue(any(x['source'] == 'repeated-block' and x['key'] == 'AK-force-push' for x in errs))
         log = (store.path('governance', 'blocks.jsonl')).read_text()
         self.assertEqual(log.count('AK-force-push'), 2)
+        self.assertFalse(any(x['kind'] == 'error' for x in govern.inbox()['items']))
+
+    def test_only_repeated_code_edits_record_rework(self):
+        from agentkit import govern, memory, session, store, todo
+        checklist = self.project / 'checklist.txt'
+        scratch = self.project / 'scratch.py'
+        temp_dir = self.other('scratch').resolve()
+        self.policy(todo_files_extra=[str(checklist)], ephemeral_paths=[str(scratch)], scope_temp=[str(temp_dir)],
+                    features={'memory': False, 'todo': False})
+        self.start()
+        self.prompt('Update the files')
+        excluded = [todo.file_of(self.me()), self.project / 'todo.md', self.project / 'MEMORY.md',
+                    memory.global_dir() / 'fact.md', store.state('progress.json'), store.path('journal', 'page.md'),
+                    store.path('governance', 'report.md'), checklist, scratch, temp_dir / 'draft.py',
+                    self.project / 'Todo.MD', self.project / r'notes\MeMoRy.md', store.path('STATE', 'data.json'),
+                    store.path(r'JoUrNaL\page.md'), store.path('Governance', 'record.json')]
+        code = self.project / 'main.py'
+        for path in [*excluded, code]:
+            for _ in range(4):
+                self.assertEqual(self.write(path)[2], 0, path.name)
+        errors = store.read_json(store.path(*govern.ERRORS))['items']
+        self.assertEqual([(x['source'], x['key']) for x in errors], [('rework', 'rework:main.py')])
+        edits = session.load('s1')['edits']
+        self.assertEqual(edits[str(code.resolve())], 4)
+        self.assertEqual(edits[str((memory.global_dir() / 'fact.md').resolve())], 4)
+        self.assertFalse(any(x['kind'] == 'error' for x in govern.inbox()['items']))
+
+        self.policy(inbox_error_sources=['rework'])
+        for _ in range(4):
+            self.write(self.project / 'other.py')
+        errors = store.read_json(store.path(*govern.ERRORS))['items']
+        self.assertEqual(errors[-1]['key'], 'rework:other.py')
+        self.assertEqual([x['ref'] for x in govern.open_items() if x['kind'] == 'error'], [errors[-1]['id']])
+
+    def test_rework_and_temporary_paths_follow_filesystem_case(self):
+        from agentkit import govern, journal, session, store
+        scratch = self.other('Scratch').resolve()
+        self.policy(scope_temp=[str(scratch)])
+        self.start()
+        self.prompt('Update the files')
+        upper = self.project.resolve() / 'Main.py'
+        lower = upper.with_name('main.py')
+        upper.touch()
+        case_insensitive = lower.exists()
+        lower.touch()
+        scratch_alias = scratch.with_name('scratch')
+        scratch_alias.mkdir(exist_ok=True)
+        draft = scratch_alias / 'draft.py'
+        self.assertEqual(journal.temporary(draft), case_insensitive)
+        self.assertFalse(journal.temporary(draft, str(scratch_alias)))
+        for path in [upper, lower, upper, lower, draft, draft, draft, draft]:
+            self.write(path)
+        edits = session.load('s1')['edits']
+        self.assertEqual((edits[str(upper)], edits[str(lower)], edits[str(draft)]), (2, 2, 4))
+        errors = store.read_json(store.path(*govern.ERRORS))['items']
+        self.assertEqual([x['key'] for x in errors], ['rework:main.py' if case_insensitive else 'rework:draft.py'])
+
+        # Exercise the opposite volume behavior on the same runner.
+        with mock.patch('os.path.samefile', return_value=not case_insensitive):
+            self.assertEqual(journal.temporary(draft), not case_insensitive)
+            self.assertEqual(journal.same_path(upper, lower), not case_insensitive)
+
+    def test_rework_matches_literal_extra_paths_by_filesystem_case_and_preserves_globs(self):
+        from agentkit import config, govern, session, store
+        root = self.project.resolve()
+        checklist = root / 'checklist.txt'
+        scratch = root / 'sandbox'
+        scratch.mkdir()
+        checklist.touch()
+        case_insensitive = (root / 'CHECKLIST.txt').exists()
+        self.policy(todo_files_extra=[str(checklist)], ephemeral_paths=[str(scratch) + '/', str(root / '*.log')])
+        self.start()
+        self.prompt('Update the files')
+        paths = [root / 'CHECKLIST.txt', root / 'SANDBOX' / 'data.py', root / 'test.log']
+        for path in paths:
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
+            for _ in range(4):
+                self.write(path)
+        self.assertEqual(session.load('s1')['edits'], {str(p): 4 for p in paths})
+        errors = store.read_json(store.path(*govern.ERRORS), {}).get('items', [])
+        expected = set() if case_insensitive else {'rework:CHECKLIST.txt', 'rework:data.py'}
+        self.assertEqual({x['key'] for x in errors}, expected)
+        with mock.patch('os.path.samefile', return_value=not case_insensitive):
+            self.assertEqual(config.extra_match(paths[0], 'todo_files_extra'), not case_insensitive)
+            self.assertEqual(config.extra_match(paths[1], 'ephemeral_paths'), not case_insensitive)
+            self.assertTrue(config.extra_match(paths[2], 'ephemeral_paths'))
+
+    def test_inbox_error_sources_defaults_empty_and_invalid_settings(self):
+        from agentkit import config, govern
+        for source in ('reported', 'revert', 'retraction'):
+            eid = govern.record_error(source, self.me(), '')
+            self.assertIn(eid, [x['ref'] for x in govern.open_items() if x['kind'] == 'error'])
+        self.policy(inbox_error_sources=[])
+        self.assertEqual(config.policy()['inbox_error_sources'], [])
+        eid = govern.record_error('reported', self.me(), '')
+        self.assertNotIn(eid, [x['ref'] for x in govern.inbox()['items']])
+        for invalid in ('rework', ['rework', 1], None):
+            with self.subTest(invalid=invalid):
+                self.policy(inbox_error_sources=invalid)
+                self.assertEqual(config.policy()['inbox_error_sources'], ['reported', 'revert', 'retraction'])
+                self.assertTrue(any('inbox_error_sources' in msg for msg in config.policy_warnings()))
+
+    def test_landed_error_escalates_even_with_empty_source_list(self):
+        from agentkit import govern
+        self.policy(inbox_error_sources=[])
+        for source in ('correction', 'repeated-block'):
+            with self.subTest(source=source):
+                first = govern.record_error(source, self.me(), '', key=source)
+                govern.land_error(first, 'norm:check')
+                repeat = govern.record_error(source, self.me(), '', key=source)
+                self.assertEqual([x['kind'] for x in govern.open_items() if x['ref'] == repeat], ['escalate'])
 
     def test_push_detection(self):
         self.policy(packs=['coding'])
@@ -2461,6 +2576,378 @@ class Core(Home):
         self.assertNotIn('Other window item', out)
         out, _, _ = self.prompt('Anything else?')
         self.assertNotIn('[invalid]', out)
+
+    def test_daily_expires_only_errors_and_approval_reminders_before_review(self):
+        from agentkit import daily, govern, store, todo
+        self.govern_here()
+        gone = 'name:retired'
+        active = self.me()
+        offline_error = govern.record_error('reported', gone, '')
+        stale_error = govern.record_error('reported', active, '')
+        offline_check = govern.add('unapproved', 'offline check', gone)
+        todo_file = todo.file_of(active)
+        todo_file.write_text('- [ ] check build\n  verify: echo ready\n')
+        daily.run()
+        stale_check = next(x['id'] for x in govern.open_items() if x['dedupe'] == 'unapproved')
+        todo.approve('echo ready')
+        protected = ('proposal', 'crossseat', 'escalate', 'admit', 'admit-review', 'selfcheck', 'confirm',
+                     'daily-review', 'digest')
+        protected_ids = {govern.add(kind, 'still needs attention', gone) for kind in protected}
+        old = time.time() - 100 * 86400
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            for item in data['items']:
+                if item['id'] in protected_ids or item['id'] == stale_check or item['ref'] == stale_error:
+                    item['created_unix'] = old
+        with store.update_json(store.path(*govern.ERRORS)) as data:
+            data['items'][-1]['at'] = datetime.fromtimestamp(old).isoformat()
+        daily.run()
+        items = govern.inbox()['items']
+        by_id = {x['id']: x for x in items}
+        by_ref = {x['ref']: x for x in items if x['ref']}
+        self.assertTrue(all(by_id[i]['status'] == 'open' for i in protected_ids))
+        overdue = '\n'.join(store.read_json(store.state('daily.json'))['review']['inbox'])
+        self.assertTrue(all(i in overdue for i in protected_ids))
+        for item, reason in ((by_ref[offline_error], f'source seat offline: {gone}'),
+                             (by_id[offline_check], f'source seat offline: {gone}'),
+                             (by_ref[stale_error], 'auto-expired after 7 days without action'),
+                             (by_id[stale_check], 'auto-expired after 7 days without action')):
+            with self.subTest(item=item['id']):
+                self.assertEqual((item['status'], item['left'], item['note'], item['by']),
+                                 ('closed', 'reason:auto-expired', reason, 'agent-kit'))
+                self.assertTrue(item['closed'])
+                self.assertNotIn(item['id'], overdue)
+        self.assertFalse(any(x['kind'] == 'unapproved' for x in govern.open_items()))
+        self.assertEqual({(x['id'], x['status'], x['landed_as']) for x in store.read_json(store.path(*govern.ERRORS))['items']},
+                         {(ref, 'closed', 'reason:auto-expired') for ref in (offline_error, stale_error)})
+
+    def test_inbox_expiry_uses_policy_and_respects_cutoff_and_missing_dates(self):
+        from agentkit import govern, store
+        self.govern_here()
+        now = int(time.time())
+        self.policy(budgets={'inbox_auto_expire_days': 0})
+        ids = [govern.add('unapproved', 'check') for _ in range(3)]
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            for item, age in zip(data['items'], (3 * 86400 + 1, 3 * 86400, None)):
+                if age is None:
+                    del item['created_unix']
+                else:
+                    item['created_unix'] = now - age
+        offline = govern.add('unapproved', 'check', 'name:gone')
+        with mock.patch.object(time, 'time', return_value=now):
+            govern.prune_inbox()
+            self.assertEqual({x['id'] for x in govern.open_items()}, set(ids))
+            self.assertEqual(govern.inbox()['items'][-1]['id'], offline)
+            self.policy(budgets={'inbox_auto_expire_days': 3})
+            govern.prune_inbox()
+            self.assertEqual({x['id'] for x in govern.open_items()}, set(ids[1:]))
+            self.assertEqual(govern.inbox()['items'][0]['note'], 'auto-expired after 3 days without action')
+            govern.prune_inbox(auto_expire_days=2)
+            self.assertEqual([x['id'] for x in govern.open_items()], ids[2:])
+
+    def test_named_strict_scope_directory_report_expires_only_by_age(self):
+        from agentkit import daily, govern, seats, store
+        seats.set_governance('name:control')
+        self.policy(strict=True, strict_scope='named')
+        self.assertEqual(self.start()[2], 0)
+        code, out, err = self.cli('error', 'report', 'sample mistake', env={'CLAUDE_CODE_SESSION_ID': 's1'})
+        self.assertEqual(code, 0, err)
+        ref = out.strip()
+        item, = [x for x in govern.open_items() if x.get('ref') == ref]
+        self.assertEqual(item['seat'], self.me())
+        reg = seats.registry()
+        self.assertNotIn(self.me(), reg['seats'].keys() | reg['pending'].keys())
+        daily.run()
+        self.assertIn(item['id'], [x['id'] for x in govern.open_items()])
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            next(x for x in data['items'] if x['id'] == item['id'])['created_unix'] -= 8 * 86400
+        daily.run()
+        closed = next(x for x in govern.inbox()['items'] if x['id'] == item['id'])
+        self.assertEqual((closed['status'], closed['note']), ('closed', 'auto-expired after 7 days without action'))
+
+    def test_offline_expiry_requires_a_usable_nonempty_registry(self):
+        from agentkit import govern, seats, store
+        pending = 'name:waiting'
+        waiting = govern.add('unapproved', 'check', pending)
+        gone = govern.add('unapproved', 'check', 'name:gone')
+        stale = govern.add('unapproved', 'old check', pending)
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            data['items'][-1]['created_unix'] -= 8 * 86400
+        with mock.patch.object(seats, 'registry', side_effect=seats.RegistryError('seats.json', 'invalid')):
+            govern.prune_inbox()
+        self.assertEqual({x['id'] for x in govern.open_items()}, {waiting, gone})
+        self.assertEqual(next(x for x in govern.inbox()['items'] if x['id'] == stale)['left'], 'reason:auto-expired')
+        govern.prune_inbox()  # an empty registry gives no evidence that a seat was retired
+        self.assertEqual({x['id'] for x in govern.open_items()}, {waiting, gone})
+        with mock.patch.object(seats, 'registry', return_value=dict(seats={}, pending={pending: {}}, governance='')):
+            govern.prune_inbox()
+        self.assertEqual([x['id'] for x in govern.open_items()], [waiting])
+
+    def test_tier_zero_only_expires_errors_and_approval_reminders_after_thirty_days(self):
+        from agentkit import govern, store
+        protected = ('proposal', 'crossseat', 'escalate', 'admit', 'admit-review', 'selfcheck', 'confirm',
+                     'daily-review', 'digest')
+        for kind in (*protected, 'error', 'unapproved'):
+            govern.add(kind, 'review this')
+        old = govern.add('proposal', 'already handled')
+        self.assertEqual(govern.close(old, 'reason', 'already resolved'), '')
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            for item in data['items']:
+                item['created_unix'] -= (91 if item['id'] == old else 31) * 86400
+        govern.prune_inbox(auto_expire_days=0)
+        self.assertEqual({x['kind'] for x in govern.open_items()}, set(protected))
+        closed = [x for x in govern.inbox()['items'] if x['status'] == 'closed']
+        self.assertEqual([(x['kind'], x['left']) for x in closed],
+                         [('error', 'reason:expired'), ('unapproved', 'reason:expired')])
+
+    def test_offline_expiry_resolves_aliases_policy_and_invalid_imports(self):
+        from agentkit import govern, seats
+        self.policy(permissions={'review': ['policy-holder']})
+        reg = seats.EffectiveRegistry(dict(seats={'name:current': {}}, pending={'name:pending': {}}, governance='',
+                                           renamed={'name:old': 'name:middle', 'name:middle': 'name:current'}))
+        reg.invalid_imports.add('name:imported')
+        active = ('name:current', 'name:pending', 'name:policy-holder', 'name:imported', 'name:old')
+        for seat in (*active, 'name:gone'):
+            govern.add('unapproved', 'check', seat)
+        with mock.patch.object(seats, 'registry', return_value=reg):
+            govern.prune_inbox(auto_expire_days=0)
+        self.assertEqual({x['seat'] for x in govern.open_items()}, set(active))
+        self.policy(permissions={})
+        with mock.patch.object(seats, 'registry', return_value=dict(seats={}, pending={}, governance='',
+                                                                    retired_domains=['d-old'])):
+            govern.prune_inbox(auto_expire_days=0)
+        self.assertFalse(govern.open_items())
+
+    def test_shared_error_reference_survives_until_no_open_item_references_it(self):
+        from agentkit import govern, store
+        ref = govern.record_error('reported', self.me(), '')
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            data['items'][0]['created_unix'] -= 8 * 86400
+        escalation = govern.add('escalate', 'follow up', self.me(), ref=ref)
+        with mock.patch.object(govern, 'land_error', wraps=govern.land_error) as land:
+            govern.prune_inbox()
+            govern.prune_inbox()  # also covers retrying a previously expired reference
+            land.assert_not_called()
+        self.assertEqual([x['id'] for x in govern.open_items()], [escalation])
+        self.assertEqual(store.read_json(store.path(*govern.ERRORS))['items'][0]['status'], 'open')
+        self.assertEqual(govern.inbox()['items'][0]['left'], govern.AUTO_EXPIRED)
+        self.assertEqual(govern.close(escalation, 'reason', 'resolved after review'), '')
+        govern.prune_inbox()
+        self.assertEqual(store.read_json(store.path(*govern.ERRORS))['items'][0]['landed_as'], 'reason')
+
+    def test_escalation_between_expiry_and_ledger_sync_keeps_error_open(self):
+        from agentkit import govern, store
+        inbox = store.path(*govern.INBOX)
+        ref = govern.record_error('reported', self.me(), '')
+        other = govern.record_error('reported', self.me(), '')
+        with store.update_json(inbox) as data:
+            for item in data['items']:
+                item['created_unix'] -= 8 * 86400
+        update = store.update_json
+        inserted = False
+
+        @contextmanager
+        def update_then_escalate(path, *args, **kwargs):
+            nonlocal inserted
+            with update(path, *args, **kwargs) as data:
+                yield data
+            if path == inbox and not inserted:
+                inserted = True
+                govern.add('escalate', 'inspect this report', ref=ref)
+
+        land = govern.land_error
+
+        def check_lock(eid, left):
+            with self.assertRaises(store.LockTimeout), store.locked(inbox, timeout=0):
+                pass
+            land(eid, left)
+
+        with mock.patch.object(store, 'update_json', update_then_escalate), mock.patch.object(govern, 'land_error', check_lock):
+            govern.prune_inbox()
+        self.assertTrue(inserted)
+        self.assertEqual({e['id']: e['status'] for e in store.read_json(store.path(*govern.ERRORS))['items']},
+                         {ref: 'open', other: 'closed'})
+        self.assertEqual([x['ref'] for x in govern.open_items()], [ref])
+
+    def test_open_errors_share_escalation_but_a_reopened_error_keeps_its_reference(self):
+        from agentkit import govern, store
+        prior = govern.record_error('correction', self.me(), '', key='repeat')
+        govern.land_error(prior, 'norm:check')
+        first = govern.record_error('reported', self.me(), '')
+        second = govern.record_error('reported', self.me(), '')
+        self.assertNotEqual(first, second)
+        for ref in (first, second):
+            self.assertEqual(govern.classify(ref, 'repeat'), 1)
+        merged, = [x for x in govern.open_items() if x['kind'] == 'escalate']
+        self.assertEqual((merged['ref'], merged['count']), (first, 2))
+
+        expired = govern.record_error('reported', self.me(), '')
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            next(x for x in data['items'] if x['ref'] == expired)['created_unix'] -= 8 * 86400
+        govern.prune_inbox()
+        self.assertEqual(govern.classify(expired, 'repeat'), 1)
+        self.assertEqual([x['ref'] for x in govern.open_items() if x['kind'] == 'escalate'], [first, expired])
+        govern.prune_inbox()
+        self.assertEqual(store.read_json(store.path(*govern.ERRORS))['items'][-1]['status'], 'open')
+
+    def test_classifying_expired_error_reopens_ledger_for_escalation(self):
+        from agentkit import govern, store
+        prior = govern.record_error('correction', self.me(), '', key='repeat')
+        govern.land_error(prior, 'norm:check')
+        ref = govern.record_error('reported', self.me(), '')
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            data['items'][-1]['created_unix'] -= 8 * 86400
+        govern.prune_inbox()
+        self.assertEqual(store.read_json(store.path(*govern.ERRORS))['items'][-1]['landed_as'], govern.AUTO_EXPIRED)
+        self.assertEqual(govern.classify(ref, 'repeat'), 1)
+        govern.prune_inbox()
+        self.assertEqual([(x['kind'], x['ref']) for x in govern.open_items()], [('escalate', ref)])
+        reopened = store.read_json(store.path(*govern.ERRORS))['items'][-1]
+        self.assertEqual(reopened['status'], 'open')
+        self.assertNotIn('closed', reopened)
+        self.assertNotIn('landed_as', reopened)
+
+    def test_expiry_days_reject_invalid_arguments_and_fall_back_for_invalid_policy(self):
+        from agentkit import config, govern, store
+        govern.add('unapproved', 'check')
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            data['items'][0]['created_unix'] -= 8 * 86400
+        for invalid in (-1, 1.5, '3', True):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    govern.prune_inbox(auto_expire_days=invalid)
+                self.policy(budgets={'inbox_auto_expire_days': invalid})
+                self.assertEqual(config.policy()['budgets']['inbox_auto_expire_days'], 7)
+                self.assertTrue(any('inbox_auto_expire_days' in msg for msg in config.policy_warnings()))
+        self.assertEqual(len(govern.open_items()), 1)
+        govern.prune_inbox()
+        self.assertEqual(govern.inbox()['items'][0]['note'], 'auto-expired after 7 days without action')
+
+    def test_daily_keeps_expired_approval_list_closed_until_commands_change(self):
+        from agentkit import daily, govern, store, todo
+        todo_file = todo.file_of(self.me())
+        first = '- [ ] check build\n  verify: echo ready\n'
+        second = '- [ ] check tests\n  verify: echo passed\n'
+        todo_file.write_text(first + second)
+        daily.run()
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            reminder = next(x for x in data['items'] if x['kind'] == 'unapproved')
+            reminder['created_unix'] -= 8 * 86400
+        todo_file.write_text(second + first)
+        daily.run()
+        daily.run()
+        closed, = [x for x in govern.inbox()['items'] if x['kind'] == 'unapproved']
+        self.assertEqual((closed['id'], closed['status'], closed['left']),
+                         (reminder['id'], 'closed', govern.AUTO_EXPIRED))
+        todo_file.write_text(second + first + '- [ ] check docs\n  verify: echo checked\n')
+        daily.run()
+        new, = [x for x in govern.open_items() if x['kind'] == 'unapproved']
+        self.assertNotEqual(closed['fingerprint'], new['fingerprint'])
+        self.assertIn('check docs', new['text'])
+
+        todo_file.write_text('- [ ] check release\n  verify: echo released\n')
+        daily.run()
+        updated, = [x for x in govern.open_items() if x['kind'] == 'unapproved']
+        self.assertEqual(updated['id'], new['id'])
+        self.assertNotEqual(updated['fingerprint'], new['fingerprint'])
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            reminder = next(x for x in data['items'] if x['id'] == updated['id'])
+            del reminder['fingerprint']  # reminder written before fingerprints were recorded
+            reminder['created_unix'] -= 8 * 86400
+        daily.run()
+        replacement, = [x for x in govern.open_items() if x['kind'] == 'unapproved']
+        self.assertNotEqual(replacement['id'], updated['id'])
+        self.assertNotIn('fingerprint', next(x for x in govern.inbox()['items'] if x['id'] == updated['id']))
+        todo_file.write_text(first + second)  # these commands are new again relative to the latest reminder
+        daily.run()
+        renewed, = [x for x in govern.open_items() if x['kind'] == 'unapproved']
+        self.assertEqual(renewed['fingerprint'], closed['fingerprint'])
+        self.assertNotEqual(renewed['id'], closed['id'])
+
+    def test_approval_fingerprint_uses_the_complete_command(self):
+        from agentkit import daily, govern, store, todo
+        todo_file = todo.file_of(self.me())
+        prefix = '- [ ] check build\n  verify: echo ' + 'x' * 200
+        todo_file.write_text(prefix + 'first\n')
+        daily.run()
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            old = next(x for x in data['items'] if x['kind'] == 'unapproved')
+            old['created_unix'] -= 8 * 86400
+        todo_file.write_text(prefix + 'second\n')
+        daily.run()
+        new, = [x for x in govern.open_items() if x['kind'] == 'unapproved']
+        self.assertEqual(old['text'], new['text'])
+        self.assertNotEqual(old['id'], new['id'])
+        self.assertNotEqual(old['fingerprint'], new['fingerprint'])
+
+    def test_open_legacy_approval_reminder_keeps_its_age_and_replacement_gets_full_ttl(self):
+        from agentkit import daily, govern, store, todo
+        f = todo.file_of(self.me())
+        f.write_text('- [ ] inspect\n  verify: echo first\n')
+        daily.run()
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            legacy = next(x for x in data['items'] if x['kind'] == 'unapproved')
+            del legacy['fingerprint'], legacy['command_digests']
+            legacy['created_unix'] -= 5 * 86400
+        f.write_text('- [ ] inspect\n  verify: echo second\n')
+        daily.run()
+        old, new = [x for x in govern.open_items() if x['kind'] == 'unapproved']
+        self.assertEqual(old, legacy)
+        self.assertNotEqual(new['id'], old['id'])
+        self.assertGreaterEqual(new['created_unix'], old['created_unix'] + 5 * 86400)
+        self.assertTrue(new['fingerprint'])
+        self.assertIn('echo second', new['text'])
+        with mock.patch.object(time, 'time', return_value=new['created_unix'] + 2 * 86400 + 1):
+            daily.run()
+        remaining, = [x for x in govern.open_items() if x['kind'] == 'unapproved']
+        self.assertEqual((remaining['id'], remaining['created_unix']), (new['id'], new['created_unix']))
+        self.assertEqual(next(x for x in govern.inbox()['items'] if x['id'] == old['id'])['left'], govern.AUTO_EXPIRED)
+
+    def test_approving_a_subset_keeps_remaining_commands_original_expiry(self):
+        from agentkit import daily, govern, store, todo
+        f = todo.file_of(self.me())
+        f.write_text('- [ ] build\n  verify: echo build\n- [ ] test\n  verify: echo test\n')
+        daily.run()
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            old = next(x for x in data['items'] if x['kind'] == 'unapproved')
+            old['created_unix'] -= 6 * 86400
+            old['created'] = datetime.fromtimestamp(old['created_unix']).isoformat()
+        self.assertEqual(old['command_digests'], sorted(old['command_digests']))
+        self.assertEqual(len(old['command_digests']), 2)
+        todo.approve('echo build')
+        daily.run()
+        updated, = [x for x in govern.open_items() if x['kind'] == 'unapproved']
+        for key in ('id', 'created', 'created_unix'):
+            self.assertEqual(updated[key], old[key])
+        self.assertEqual(updated.get('count'), old.get('count'))
+        self.assertNotIn('echo build', updated['text'])
+        self.assertIn('echo test', updated['text'])
+        self.assertNotEqual(updated['fingerprint'], old['fingerprint'])
+        self.assertEqual(len(updated['command_digests']), 1)
+        self.assertIn(updated['command_digests'][0], old['command_digests'])
+        with mock.patch.object(time, 'time', return_value=old['created_unix'] + 7 * 86400 + 1):
+            daily.run()
+        self.assertFalse(any(x['kind'] == 'unapproved' for x in govern.open_items()))
+        self.assertEqual(next(x for x in govern.inbox()['items'] if x['id'] == old['id'])['left'], govern.AUTO_EXPIRED)
+
+    def test_new_approval_command_gets_the_full_ttl(self):
+        from agentkit import daily, govern, store, todo
+        todo_file = todo.file_of(self.me())
+        todo_file.write_text('- [ ] check build\n  verify: echo ready\n')
+        daily.run()
+        with store.update_json(store.path(*govern.INBOX)) as data:
+            old = next(x for x in data['items'] if x['kind'] == 'unapproved')
+            old['created_unix'] -= 6 * 86400
+            old['created'] = datetime.fromtimestamp(old['created_unix']).isoformat()
+        todo_file.write_text(todo_file.read_text() + '- [ ] check docs\n  verify: echo checked\n')
+        daily.run()
+        updated, = [x for x in govern.open_items() if x['kind'] == 'unapproved']
+        self.assertEqual(old['id'], updated['id'])
+        self.assertGreaterEqual(updated['created_unix'], old['created_unix'] + 6 * 86400)
+        self.assertNotEqual(updated['created'], old['created'])
+        with mock.patch.object(time, 'time', return_value=updated['created_unix'] + 86401):
+            daily.run()
+        next_day, = [x for x in govern.open_items() if x['kind'] == 'unapproved']
+        self.assertEqual((next_day['id'], next_day['created_unix']), (updated['id'], updated['created_unix']))
 
     def test_daily_run(self):
         self.start()
@@ -3433,6 +3920,7 @@ class Core(Home):
             self.assertTrue(govern.deliver(self.me()))  # not given, so still waiting
 
     def test_one_inbox_item_per_window_for_the_same_kind_of_mistake(self):
+        self.policy(inbox_error_sources=['rework'])
         self.start()
         from agentkit import govern
         govern.record_error('rework', 'dir:/a', '', key='rework:main.py')

@@ -294,7 +294,10 @@ def script_files():
 
 def script_ids():
     """IDs declared in literal RULES lists and tuples, without running the scripts."""
-    for f in script_files():
+    files = script_files()
+    for directory in config.pack_dirs(config.policy().get('packs')):
+        files.extend(sorted(directory.glob('*.py')))
+    for f in files:
         try:
             tree = ast.parse(store.managed_path(f, f.parent).read_bytes())
         except (OSError, ValueError, SyntaxError):
@@ -333,30 +336,34 @@ def script_rule(spec, source):
                 spec.get('fields'), examples, source, spec.get('title', ''), spec.get('norm', ''))
 
 
-def scripts():
-    """Rules written as Python by the user: ~/.agent-kit/rules/*.py, each with RULES = [dict(...)] whose
-    'check' is a function (event, ctx) -> message or None."""
+def load_script(f, source):
+    """Load one RULES export. Isolate import failures and malformed entries from other rules."""
+    label = source if source.startswith('script:') else f'{source}:{f.name}'
+    try:
+        store.managed_path(f, f.parent)
+        spec = importlib.util.spec_from_file_location(f'agentkit_user_{f.stem}', f)
+        mod = importlib.util.module_from_spec(spec)
+        with time_limit(3), contextlib.redirect_stdout(io.StringIO()):
+            exec(compile(f.read_bytes(), str(f), 'exec'), mod.__dict__)
+            if not hasattr(mod, 'RULES') or not isinstance(mod.RULES, (list, tuple)):
+                raise ValueError('script must export RULES as a list')
+            entries = list(mod.RULES)
+    except RULE_ERRORS as exc:
+        return [broken_rule(label, source, exc)]
     out = []
-    d = config.user_rules_dir()
-    for f in script_files():
+    for r in entries:
         try:
-            store.managed_path(f, d)
-            spec = importlib.util.spec_from_file_location(f'agentkit_user_{f.stem}', f)
-            mod = importlib.util.module_from_spec(spec)
-            with time_limit(3), contextlib.redirect_stdout(io.StringIO()):
-                exec(compile(f.read_bytes(), str(f), 'exec'), mod.__dict__)
-                entries = list(getattr(mod, 'RULES', []))
-        except RULE_ERRORS as exc:  # a broken user script must not take every hook down
-            out.append(broken_rule(f'script:{f.name}', f'script:{f.name}', exc))
-            continue
-        for r in entries:
-            try:
-                out.append(script_rule(r, f'script:{f.name}'))
-            except RULE_ERRORS as exc:
-                rid = dict.get(r, 'id') if isinstance(r, dict) else None
-                rid = rid if isinstance(rid, str) else '?'
-                out.append(broken_rule(f'script:{f.name}:{rid}', f'script:{f.name}', exc))
+            out.append(script_rule(r, source))
+        except RULE_ERRORS as exc:
+            rid = dict.get(r, 'id') if isinstance(r, dict) else None
+            rid = rid if isinstance(rid, str) else '?'
+            out.append(broken_rule(f'{label}:{rid}', source, exc))
     return out
+
+
+def scripts():
+    """User rule scripts in the governance rules directory."""
+    return [rule for f in script_files() for rule in load_script(f, f'script:{f.name}')]
 
 
 def error_detail(exc):
@@ -391,19 +398,22 @@ def from_entry(spec, source):
     return r
 
 
-def pack_rules():
-    """Rules shipped in the enabled packs: policy/packs/<pack>/*.md, same format as global memory."""
+def pack_rules(executable=True):
+    """Declarative entries and, when enabled for this caller, Python rules in installed packs."""
     from . import memory
     out = []
-    for name in config.policy().get('packs') or []:
-        d = config.PACKS / name
+    for d in config.pack_dirs(config.policy().get('packs')):
+        source = f'pack:{d.name}'
         for p in memory.notes(d):
             try:
                 raw, body = memory.parse_raw(p)
                 if raw is not None and memory.triggered(memory.front.flat(raw)):
-                    out.append(from_entry(memory.spec_of(memory.front.flat(raw), body, p), f'pack:{name}'))
+                    out.append(from_entry(memory.spec_of(memory.front.flat(raw), body, p), source))
             except Exception as exc:
-                out.append(broken_rule(p.stem, f'pack:{name}', exc))
+                out.append(broken_rule(p.stem, source, exc))
+        if executable:
+            for f in sorted(d.glob('*.py')):
+                out.extend(load_script(f, source))
     return out
 
 
@@ -484,12 +494,17 @@ def all_rules(*, domains=(), executable=True):
     """Built-in rules, the rules in global memory, the enabled packs, and the user's rule scripts."""
     pol = config.policy()
     rules = builtin()
-    loaders = (global_rule_list, local_rule_list, pack_rules)
-    for part in (*loaders, scripts) if executable else loaders:
+    def load(part, **options):
         try:
-            rules += part()
+            rules.extend(part(**options))
         except Exception as exc:
             rules.append(broken_rule(part.__name__, 'agent-kit', exc))
+
+    load(global_rule_list)
+    load(local_rule_list)
+    load(pack_rules, executable=executable)
+    if executable:
+        load(scripts)
     overrides = pol.get('rule_overrides') or {}
     for r in rules:
         o = overrides.get(r.id) or {}
@@ -577,7 +592,7 @@ def self_test(rules=None, only=None, *, domains=None, registry=None):
     for r in rules if rules is not None else all_rules(domains=active_domains(registry) if domains is None else domains):
         if r.action == 'off' or (only is not None and r.id not in only):
             continue
-        if r.domain and getattr(r, 'broken', ''):
+        if getattr(r, 'broken', ''):
             failures.append((r.id, 'valid rule', r.broken))
         elif hasattr(r, 'failures'):
             failures += r.failures

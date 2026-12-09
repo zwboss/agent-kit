@@ -15,6 +15,7 @@ governance's (norms, rules, the registry, the policy) it hands over with `agent-
 Seats see their own to-do changes on their next message. The rule self-test and the weekly digest run too,
 and the journal's page for each finished day (see journal). Verify commands run only when the user approved them.
 """
+import hashlib
 import json
 import subprocess
 import time
@@ -168,12 +169,16 @@ def run(weekly_day=0):
     store.ensure_repo()
     UNAPPROVED.clear()
     rows = todo.check_all() if config.feature('todo') else []
+    govern.prune_inbox()
     r = review()
     rows += UNAPPROVED  # verify commands in memory wait for the same approval
     unapproved = [x for x in rows if x['state'] == 'unapproved']
     if unapproved:
+        commands = sorted((x['title'], x.get('cmd') or x['output']) for x in unapproved)
+        fingerprint = hashlib.sha256(json.dumps(commands).encode()).hexdigest()
+        command_digests = sorted(hashlib.sha256(json.dumps(command).encode()).hexdigest() for command in commands)
         govern.add('unapproved', t('daily.unapproved') + ''.join(f"\n- {x['title']}: {x['output']}" for x in unapproved),
-                   dedupe='unapproved')
+                   dedupe='unapproved', fingerprint=fingerprint, command_digests=command_digests)
     catalog = rules.all_rules(domains=rules.active_domains())
     fails = rules.self_test(catalog)
     rules.record_domain_health(catalog, fails, lambda domain: True)
@@ -206,8 +211,8 @@ def run(weekly_day=0):
     brief_reader(review_id, journal.write_pages())
     journal.prune()
     govern.rotate_blocks()
-    govern.prune_errors()
     govern.prune_inbox()
+    govern.prune_errors()
     prune_prompts()
     session.prune()
     activity.prune()

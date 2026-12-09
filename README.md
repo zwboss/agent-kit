@@ -216,6 +216,44 @@ as a trial until you confirm that version. Optional packs add ready-made rules: 
 staged secrets, no `curl | sh`, confirm CI after pushing), `"research"` (raw data is read-only,
 claims name their result files), `"ops"` (production commands only from the window holding the ops permission).
 
+The `multi-window` pack requires a reuse check before creating a conversation or seat, caps the
+number of work seats per lead, and asks for wake-up evidence when handing work to an existing window.
+For a shell command, provide `AGENT_KIT_REUSE_CHECKED` with a reason of at least eight characters.
+For an MCP conversation call, include `reuse_reason`, `reuse_checked`, or `AGENT_KIT_REUSE_CHECKED`
+in its arguments. If the tool does not accept such an argument, use `agentapi new-conversation` with
+the shell variable instead. `PK-ceo-no-hands-on-work` reserves project edits, task execution and Git
+changes outside governance repositories for workers. Extend the governance exceptions with
+`ceo_guard.allowed_write_paths` and `allowed_git_repos`. Add executable names or command prefixes
+to `ceo_guard.blocked_commands`.
+
+The `git-workflow` pack keeps development on `git_workflow.main_branches` (default `main` and
+`master`, case-sensitive) with `PK-prefer-main-branch`. Its `PK-github-privacy-guard` checks identities, messages and
+added lines before commits and pushes involving `github_privacy.public_remotes` (default `github.com`).
+It also checks outgoing annotated tags. A push scans the full candidate history unless local
+`FETCH_HEAD` evidence confirms that the destination already has a cached tip.
+For a public remote, replace a matching push (`:` or `push.default=matching`) with an explicit
+refspec such as `git push origin main` so the guard can identify the outgoing branch locally.
+Within `github_privacy`, configure `blocked_identity_patterns` and `sensitive_patterns` with regexes.
+Content patterns also accept objects with `label` and `pattern`. Both lists start empty.
+`require_noreply_email` and `scan_home_path` default to true.
+
+The `codex-collab` pack routes backend edits from Antigravity to Codex, reminds Antigravity to use
+Codex for browser tasks, and checks the model on `codex-task start` for implementation and review.
+`PK-codex-work-verify-remind` reminds Antigravity to include `--verify-cmd` for implementation tasks.
+Enable these packs in `policy.json` as shown below. The seat limit and model names shown are the defaults.
+You can override each setting independently.
+
+```json
+{
+  "packs": ["git-workflow", "multi-window", "codex-collab"],
+  "max_l3_per_lead": 4,
+  "codex_collab": {
+    "work_model": "gpt-6.2-astra",
+    "review_model": "gpt-6.2-sol"
+  }
+}
+```
+
 The coding pack's `AK-push-ci` records updated branches and their head SHAs after a successful push.
 Push calls with incomplete tool results or unresolved targets, including pushes over SSH, remain pending.
 At the end of the turn it queries the destination repository's GitHub Actions for that branch and SHA,
@@ -271,9 +309,11 @@ including deletions allowed by `delete_extra`. Request changes with `agent-kit p
 configured paths and patterns in `agent-kit doctor`, `agent-kit seat list`, and the session duty summary.
 
 **The governance inbox.** Code files anything that needs judgment: new windows, proposed rules,
-corrections, failed self-tests, work for another window, rules and verify commands waiting for your OK,
+reported errors, reverts, retractions, failed self-tests, work for another window, rules and verify commands waiting for your OK,
 the daily review (norms, global memory, every window's memory, inbox items older than a
-week, and a look-back over every window's turns since the last review, from the journal), the weekly digest. **Two
+week, and a look-back over every window's turns since the last review, from the journal), the weekly digest.
+Daily closes open `error` and `unapproved` items when their source window leaves the registry or they are
+more than seven days old. Each closure records the reason. **Two
 windows, one writer each.** A window with the tag `journal` takes everything that is daily and takes a lot
 of reading, so the governance window's context does not fill up with it: the daily run hands it the review
 and yesterday's page, it briefs you, fixes memory itself (every window's, and the facts in global memory) and

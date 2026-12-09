@@ -117,7 +117,30 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 
 需要临时暂停时，用户可在代理会话外的终端进入项目目录，运行 `agent-kit off` 并确认，修复后在同一终端运行 `agent-kit on` 恢复。若只停用故障规则，可在策略的 `rule_overrides` 中把该规则的 `action` 设为 `off`。
 
-规则可用 `norm: 不要强推` 关联规范，`agent-kit norms list` 会列出执行力度。每日任务自测规则示例。打开 `"confirm_new_rules": true` 后，新规则和修改过的规则先试运行，等你确认当前版本才生效。复杂的全局检查可以写在 `~/.agent-kit/rules/` 下。可选的场景包包括 `coding`、`research` 和 `ops`。
+规则可用 `norm: 不要强推` 关联规范，`agent-kit norms list` 会列出执行力度。每日任务自测规则示例。打开 `"confirm_new_rules": true` 后，新规则和修改过的规则先试运行，等你确认当前版本才生效。复杂的全局检查可以写在 `~/.agent-kit/rules/` 下。除了 `coding`、`research` 和 `ops`，还可以启用两个协作规则包。
+
+`multi-window` 要求在新建会话或注册窗口前检查能否复用已有窗口，限制每个主管下的工作窗口数，并在移交任务时检查回复是否说明已唤醒目标窗口。Shell 命令通过 `AGENT_KIT_REUSE_CHECKED` 提供至少 8 个字符的复用检查理由。MCP 会话创建调用可在参数中提供 `reuse_reason`、`reuse_checked` 或 `AGENT_KIT_REUSE_CHECKED`。如果工具不接受这些参数，可使用 `agentapi new-conversation` 命令并设置该环境变量。
+
+`multi-window` 的 `PK-ceo-no-hands-on-work` 要求治理窗口将项目写入、任务执行和治理仓库以外的 Git 变更交给工作窗口。可用 `ceo_guard.allowed_write_paths` 和 `ceo_guard.allowed_git_repos` 扩充允许范围，用 `ceo_guard.blocked_commands` 添加需要委派的命令名或命令前缀。
+
+`git-workflow` 的 `PK-prefer-main-branch` 默认只允许创建 `main` 和 `master`。分支名区分大小写，可通过 `git_workflow.main_branches` 修改。`PK-github-privacy-guard` 在提交和推送前检查身份、提交说明和新增行，也检查待推送的附注标签。只有本地 `FETCH_HEAD` 能将缓存的提交与推送目标对应起来时，守卫才跳过该提交及其祖先。公开远端由 `github_privacy.public_remotes` 指定，默认是 `github.com`。同一配置下的 `blocked_identity_patterns` 和 `sensitive_patterns` 默认均为空，可填写正则表达式，后者也接受含 `label` 和 `pattern` 的对象。`require_noreply_email` 和 `scan_home_path` 默认开启。
+
+向公开远端推送时，若使用 `:` 或 `push.default=matching` 匹配分支，守卫会要求显式指定要推送的分支，例如 `git push origin main`，以便在本地核对待推送内容。
+
+`codex-collab` 要求 Antigravity 将后端代码修改交给 Codex，提醒它通过 Codex 操作浏览器，并检查 `codex-task start` 执行开发和审查任务时使用的模型。`PK-codex-work-verify-remind` 会在实现任务缺少 `--verify-cmd` 时提醒补充验证命令。
+
+在 `policy.json` 中按下面的示例启用这三个包。窗口上限和两个模型名均为默认值，每项都可以单独修改。
+
+```json
+{
+  "packs": ["git-workflow", "multi-window", "codex-collab"],
+  "max_l3_per_lead": 4,
+  "codex_collab": {
+    "work_model": "gpt-6.2-astra",
+    "review_model": "gpt-6.2-sol"
+  }
+}
+```
 
 `coding` 包的 `AK-push-ci` 在推送成功后记录更新的分支和完整 SHA，轮尾限时查询目标仓库的 GitHub Actions。从推送开始的那一秒起匹配分支和 SHA，并排除推送前已见过的同秒运行。至少有一次匹配且所有已出现的匹配运行都成功才算确认。运行还没出现时提示稍等后用 `gh run list --commit <sha>` 查询，运行中提示用 `gh run watch <id> --exit-status` 等待，失败时要求如实报告。查询不可用时，目标已知的推送仍须用工具输出核对同一个 SHA。目标不明的推送只由推送后完成的阻塞等待确认，命令集合由 `patterns.ci_wait_commands` 配置。列表和快照供查找对应运行。工具事件省略输出字段时，成功完成事件可确认等待。有输出时，`gh run watch` 取最后一帧，至少要有一条明确成功的结果，且所有报告的检查都须成功。没配置 CI 的仓库免查。钩子会列出更新的标签供手动确认，批量推送也可能需要手动确认。推送到 fork 时可自动查 fork 自己的 GitHub Actions，上游 PR 检查及目标仓库 GitHub Actions 之外的 CI 需要手动确认。
 
@@ -135,7 +158,7 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 
 在 `policy.json` 中设置 `"governance_files_extra": ["/mnt/private-policy/policy.json", "/mnt/private-policy/rules/*.py"]`，可将这些源文件交由总控窗口修改。默认是空列表，路径按 `scope_extra` 的规则展开。目录条目覆盖其内容，`*` 在一个路径分段内匹配。工作窗口仍可读取受保护的文件，并修改同仓库的测试等其他文件。写入、移动和删除均受保护，包括落在 `delete_extra` 下的文件。需要变更时用 `agent-kit propose`，可通过 `agent-kit doctor` 查看生效的路径和通配项。
 
-agent-kit 会将需要判断的事项放进**总控窗口的收件箱**，包括新窗口登记、规则提议、用户纠正、自测失败、跨窗口转交、待确认的规则和核对命令。总控窗口可以用 `agent-kit transcript <窗口>` 直接查看相关对话。处理完一件事项后，须写明结果才能关闭。暂停、批准或确认时，agent 会引用你在当前窗口中明确同意该操作的原话，减少误操作。
+agent-kit 会将需要判断的事项放进**总控窗口的收件箱**，包括新窗口登记、规则提议、主动报告的错误、回滚、收回说法、自测失败、跨窗口转交、待确认的规则和核对命令。每日巡检会关闭来源窗口已下线或创建超过 7 天的 `error`、`unapproved` 收件，并记下原因。总控窗口可以用 `agent-kit transcript <窗口>` 直接查看相关对话。处理完一件事项后，须写明结果才能关闭。暂停、批准或确认时，agent 会引用你在当前窗口中明确同意该操作的原话，减少误操作。
 
 登记记忆巡检窗口后，每日任务会把巡检事项和前一天的日志交给它，每周简报和工作窗口提交的记忆建议也由它处理。它会向你汇报各窗口的进展、决定和待关注事项，检查规范、各窗口的记忆及超过一周未处理的事项，并回看上次巡检后的工作日志。它可以直接更新各窗口的记忆和全局记忆里的事实。规范、规则、登记表或策略需要修改时，它会把简短建议交给总控窗口，由总控窗口决定。巡检所需的信息都在文件里，对话可以每天清空。
 

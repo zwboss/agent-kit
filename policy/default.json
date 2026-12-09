@@ -9,6 +9,7 @@
  "permissions": {},
  "packs": [],
  "notify_command": "",
+ "inbox_error_sources": ["reported", "revert", "retraction"],
  "budgets": {
   "session_total": 10000,
   "global_norms": 5000,
@@ -21,6 +22,7 @@
   "todo_item": 200,
   "norm_line": 340,
   "errors_days": 90,
+  "inbox_auto_expire_days": 7,
   "todo_stale_days": 7,
   "reinject_turns": 30,
   "diagram_visible_text": 120
@@ -73,7 +75,7 @@
    "^(?:\\S*/)?gcloud auth application-default login$",
    "^(?:\\S*/)?sudo (?:-v|--validate)$"
   ],
-  "standing": "(?:落(?:成|到|进)?|写(?:成|进)|沉淀[成为]|固化[成为]|定[成为]|做成|收进|纳入|加[个条]|补一条|提个|设为|作为)(?:全局|领域|长期|默认)?规范|(?:落[成到]|写[成进]|固化[成为])(?:全局|领域|长期|默认)?规则|(?:加[个条]|补一条|提个)(?:全局|领域|长期|默认|行为|守卫|代码)规则|立个?规矩|\\b(?:make|turn|save|add|codify|record)\\b[^.!?\\n]{0,30}\\b(?:norm|standing rule|guard rule)\\b|以后|今后|往后|从现在起|每次都?|一律|都要|都得|不要再|别再|不许|永远|记住|记得要|规定|\\bfrom now on\\b|\\balways\\b|\\bnever again\\b|\\bevery time\\b|\\bremember to\\b|\\bdon'?t ever\\b|\\bgoing forward\\b",
+  "standing": "(?:落(?:成|到|进)?|写(?:成|进)|沉淀[成为]|固化[成为]|定[成为]|做成|收进|纳入|加[个条]|补一条|提个|设为|作为)(?:全局|领域|长期|默认)?规范|(?:落[成到]|写[成进]|固化[成为])(?:全局|领域|长期|默认)?规则|(?:加[个条]|补一条|提个)(?:全局|领域|长期|默认|行为|守卫|代码)规则|立个?规矩|\\b(?:make|turn|save|add|codify|record)\\b[^.!?\\n]{0,30}\\b(?:norm|standing rule|guard rule)\\b|后续(?:都|一律|统一|全部|不再|不要|别)|以后|今后|往后|从现在起|每次都?|一律|都要|都得|不要再|别再|不许|永远|记住|记得要|规定|\\bfrom now on\\b|\\balways\\b|\\bnever again\\b|\\bevery time\\b|\\bremember to\\b|\\bdon'?t ever\\b|\\bgoing forward\\b",
   "correction": "不对|不合理|错了|不是这样|重来|搞错|别这样|不要这样|为什么又|又忘了|说过多少次|\\bthat'?s (?:wrong|not right|not what i)\\b|\\byou got it wrong\\b|\\bredo (?:it|this)\\b|\\bwhy did you\\b|\\bi told you\\b|\\bnot what i asked\\b",
   "retraction": "我(?:之前|刚才|上面)?说错了|我(?:之前|刚才)搞错了|更正一下|我刚才的(?:说法|结论)不对|\\bI was wrong\\b|\\bI made a mistake\\b|\\bmy mistake\\b|\\bI misspoke\\b|\\bcorrection:",
   "revert": "\\bgit\\s+(?:revert|reset\\s+--hard)\\b",

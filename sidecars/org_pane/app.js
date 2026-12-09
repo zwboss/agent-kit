@@ -1299,9 +1299,39 @@
     showToast('已恢复自动布局');
   });
 
-  // ---------- Drag & Resize Cards ----------
+  // ---------- Drag & Resize Cards (Hold-to-Drag) ----------
+  const HOLD_TO_DRAG_MS = 280;
+  const HOLD_CANCEL_PX = 8;
+
+  function clearInteractionTimer(it) {
+    if (it?.holdTimer) {
+      clearTimeout(it.holdTimer);
+      it.holdTimer = 0;
+    }
+  }
+
+  function activateDrag(it) {
+    if (!it || it.active || state.interaction !== it) return;
+    if (!state.customLayout) {
+      state.customLayout = snapshotAutoLayout();
+      renderMap();
+    }
+    const box = state.customLayout[it.seatId];
+    if (!box) {
+      clearInteractionTimer(it);
+      state.interaction = null;
+      return;
+    }
+    it.origX = box.x;
+    it.origY = box.y;
+    it.active = true;
+    const card = $('org-layers').querySelector(`.seat-card[data-seat-id="${CSS.escape(it.seatId)}"]`);
+    if (card) card.classList.add('is-dragging');
+  }
+
   $('org-layers').addEventListener('pointerdown', e => {
     if (e.button !== 0 || state.tab !== 'map') return;
+    finishInteraction();
     const resizeEl = e.target.closest('.seat-resize-handle[data-resize-seat]');
     if (resizeEl) {
       e.preventDefault();
@@ -1315,50 +1345,60 @@
       state.interaction = {
         mode: 'resize',
         seatId,
+        pointerId: e.pointerId,
         startX: e.clientX,
         startY: e.clientY,
         origW: box.w,
         origH: box.h,
         active: true,
+        holdTimer: 0,
       };
       const card = $('org-layers').querySelector(`.seat-card[data-seat-id="${CSS.escape(seatId)}"]`);
       if (card) card.classList.add('is-resizing');
       return;
     }
 
+    // Double-click / rapid multi-click must never enter drag mode.
+    if (e.detail > 1) return;
     if (e.target.closest('.seat-info-btn, .lane-toggle-btn')) return;
     const card = e.target.closest('.seat-card[data-seat-id]');
     if (!card) return;
     const seatId = card.dataset.seatId;
-    state.interaction = {
+    const it = {
       mode: 'drag',
       seatId,
+      pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
       origX: state.customLayout?.[seatId]?.x ?? 0,
       origY: state.customLayout?.[seatId]?.y ?? 0,
       active: false,
+      holdTimer: 0,
     };
+    it.holdTimer = setTimeout(() => {
+      it.holdTimer = 0;
+      activateDrag(it);
+    }, HOLD_TO_DRAG_MS);
+    state.interaction = it;
   });
 
   window.addEventListener('pointermove', e => {
     const it = state.interaction;
     if (!it) return;
+    if (it.pointerId !== undefined && e.pointerId !== it.pointerId) return;
+    if ((e.buttons & 1) === 0) {
+      finishInteraction();
+      return;
+    }
     const dx = e.clientX - it.startX;
     const dy = e.clientY - it.startY;
     if (it.mode === 'drag' && !it.active) {
-      if (Math.hypot(dx, dy) < 6) return;
-      if (!state.customLayout) {
-        state.customLayout = snapshotAutoLayout();
-        renderMap();
+      // Moving before the hold delay completes cancels drag so clicks/scrolls never misfire.
+      if (Math.hypot(dx, dy) > HOLD_CANCEL_PX) {
+        clearInteractionTimer(it);
+        state.interaction = null;
       }
-      const box = state.customLayout[it.seatId];
-      if (!box) { state.interaction = null; return; }
-      it.origX = box.x;
-      it.origY = box.y;
-      it.active = true;
-      const card = $('org-layers').querySelector(`.seat-card[data-seat-id="${CSS.escape(it.seatId)}"]`);
-      if (card) card.classList.add('is-dragging');
+      return;
     }
     if (!it.active || !state.customLayout?.[it.seatId]) return;
     const box = state.customLayout[it.seatId];
@@ -1383,6 +1423,7 @@
   function finishInteraction() {
     const it = state.interaction;
     if (!it) return;
+    clearInteractionTimer(it);
     state.interaction = null;
     if (!it.active) return;
     state.suppressClickUntil = Date.now() + 240;
@@ -1394,6 +1435,7 @@
   }
   window.addEventListener('pointerup', finishInteraction);
   window.addEventListener('pointercancel', finishInteraction);
+  window.addEventListener('blur', finishInteraction);
 
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && state.selectedSeatId) closeDetail();

@@ -69,11 +69,47 @@ def where(p, project):
     return '~' + p[len(home):] if p.startswith(home + '/') else p
 
 
+def same_path(left, right):
+    """Compare case variants using the filesystem that contains the path."""
+    left, right = str(left), str(right)
+    if left == right:
+        return True
+    if left.casefold() != right.casefold():
+        return False
+    try:
+        return os.path.samefile(left, right)
+    except FileNotFoundError:
+        if os.path.exists(left) or os.path.exists(right):
+            return False
+        # Hooks can name a missing file. Test a real entry on the directory's own volume.
+        parent = next((p for p in Path(left).parents if p.is_dir()), None)
+        if parent is not None:
+            try:
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        if entry.name != entry.name.swapcase():
+                            return os.path.samefile(entry.path, parent / entry.name.swapcase())
+                if parent.name != parent.name.swapcase() and parent.stat().st_dev == parent.parent.stat().st_dev:
+                    return os.path.samefile(parent, parent.with_name(parent.name.swapcase()))
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return False
+
+
+def under_path(path, root):
+    root = Path(root)
+    prefix = Path(*path.parts[:len(root.parts)])
+    return same_path(prefix, root)
+
+
 def temporary(p, project=''):
     """Scratch space (scope_temp), unless it is the window's own project (a project may live under /tmp)."""
-    if project and (str(p) + '/').startswith(project.rstrip('/') + '/'):
+    path = Path(p)
+    if project and under_path(path, project):
         return False
-    return any((str(p) + '/').startswith(x.rstrip('/') + '/') for x in config.policy_paths('scope_temp'))
+    return any(under_path(path, root) for root in config.policy_paths('scope_temp'))
 
 
 def wrote(s, ctx, p):
