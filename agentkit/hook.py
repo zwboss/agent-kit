@@ -1006,13 +1006,22 @@ def after_write(p, s, ctx, me, tl, *, work_observed):
     if work_observed and observed_write and not out and Path(p).is_file():
         if (store.rel(p) or '').startswith('rules/') or (d is not None and memory.triggered(memory.parse(p)[0])):
             s['touched_rule'] = True
-    if work_observed and not out and (is_todo or config.extra_match(p, 'todo_files_extra')):
+    tracks_todo = is_todo or config.extra_match(p, 'todo_files_extra')
+    if work_observed and not out and tracks_todo:
         record_turn_progress(s, ctx, 'touched_todo')
     if tl.get('kind') == 'write':
-        s['edits'][p] = s['edits'].get(p, 0) + 1
-        if s['edits'][p] == 4 and ctx['seat']:
-            store.audit(govern.record_error, 'rework', ctx['seat'], ctx['project'], context=t('error.rework', f=p),
-                        key=f'rework:{Path(p).name}', session=ctx['session'])
+        edits = s['edits']
+        edits[p] = edits.get(p, 0) + 1
+        normalized = str(p).replace('\\', '/')
+        if (ctx['seat'] and not tracks_todo and d is None
+                and Path(normalized).name.lower() not in ('todo.md', 'memory.md')
+                and not (store.rel(normalized) or '').replace('\\', '/').lower().startswith(('state/', 'journal/', 'governance/'))
+                and not journal.temporary(normalized, ctx.get('project', ''))
+                and not config.extra_match(p, 'ephemeral_paths')):
+            count = sum(n for path, n in edits.items() if journal.same_path(path, p))
+            if count == 4:
+                store.audit(govern.record_error, 'rework', ctx['seat'], ctx['project'], context=t('error.rework', f=p),
+                            key=f'rework:{Path(p).name}', session=ctx['session'])
     return out
 
 

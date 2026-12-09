@@ -288,9 +288,11 @@ including deletions allowed by `delete_extra`. Request changes with `agent-kit p
 configured paths and patterns in `agent-kit doctor`, `agent-kit seat list`, and the session duty summary.
 
 **The governance inbox.** Code files anything that needs judgment: new windows, proposed rules,
-corrections, failed self-tests, work for another window, rules and verify commands waiting for your OK,
+reported errors, reverts, retractions, failed self-tests, work for another window, rules and verify commands waiting for your OK,
 the daily review (norms, global memory, every window's memory, inbox items older than a
-week, and a look-back over every window's turns since the last review, from the journal), the weekly digest. **Two
+week, and a look-back over every window's turns since the last review, from the journal), the weekly digest.
+Daily closes open `error` and `unapproved` items when their source window leaves the registry or they are
+more than seven days old. Each closure records the reason. **Two
 windows, one writer each.** A window with the tag `journal` takes everything that is daily and takes a lot
 of reading, so the governance window's context does not fill up with it: the daily run hands it the review
 and yesterday's page, it briefs you, fixes memory itself (every window's, and the facts in global memory) and

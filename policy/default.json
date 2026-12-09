@@ -9,6 +9,7 @@
  "permissions": {},
  "packs": [],
  "notify_command": "",
+ "inbox_error_sources": ["reported", "revert", "retraction"],
  "budgets": {
   "session_total": 10000,
   "global_norms": 5000,
@@ -21,6 +22,7 @@
   "todo_item": 200,
   "norm_line": 340,
   "errors_days": 90,
+  "inbox_auto_expire_days": 7,
   "todo_stale_days": 7,
   "reinject_turns": 30,
   "diagram_visible_text": 120

@@ -153,9 +153,22 @@ def validated_patterns(pol, defaults):
 
 
 def validated_overrides(pol, warnings, ids):
+    from .i18n import t
+    if 'inbox_error_sources' in pol and not string_list(pol['inbox_error_sources']):
+        warnings.append(t('policy.bad-override', key='inbox_error_sources', field='inbox_error_sources',
+                          expected='list[str]'))
+        pol = dict(pol)
+        del pol['inbox_error_sources']
+    budgets = pol.get('budgets')
+    if isinstance(budgets, dict) and 'inbox_auto_expire_days' in budgets:
+        value = budgets['inbox_auto_expire_days']
+        if type(value) is not int or value < 0:
+            warnings.append(t('policy.bad-override', key='budgets', field='inbox_auto_expire_days',
+                              expected='non-negative int'))
+            pol = dict(pol, budgets=dict(budgets))
+            del pol['budgets']['inbox_auto_expire_days']
     if 'rule_overrides' not in pol:
         return pol
-    from .i18n import t
     if isinstance(pol['rule_overrides'], dict):
         ids.update(pol['rule_overrides'])
     valid, bad = rule_overrides(pol['rule_overrides'])
@@ -282,9 +295,15 @@ def extra_match(path, key):
         pattern = expanded_path(g)
         if not pattern:
             continue
-        pat = str(Path(pattern)) if wildcards.has_magic(g) else os.path.realpath(pattern)
+        is_glob = wildcards.has_magic(g)
+        pat = str(Path(pattern)) if is_glob else os.path.realpath(pattern)
         if (g.endswith('/') and (p + '/').startswith(pat.rstrip('/') + '/')) or wildcards.matches(p, pat) or p == pat:
             return True
+        if not is_glob and key in ('todo_files_extra', 'ephemeral_paths'):
+            from . import journal
+            matches = journal.under_path(Path(p), pat) if g.endswith('/') else journal.same_path(p, pat)
+            if matches:
+                return True
     return False
 
 
