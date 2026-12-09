@@ -305,7 +305,7 @@ def _check_active_window_guard(sid, win, session_states, *, conv=None, env=None,
     if max_client_act is None:
         return '', 0.0
     st = (session_states or {}).get(sid) or {}
-    if st.get('asked_user'):
+    if st.get('question_in_flight'):
         return 'waiting_user', 0.0
     quiet_s = active_quiet_seconds()
     if quiet_s <= 0:

@@ -730,6 +730,7 @@ def on_before_tool(e, s, ctx):
                         context=f'{rule}: {msg[:200]}', key=rule, session=ctx['session'])
     if not blocks and tl.get('name') in adapters.QUESTION_TOOLS[e['harness']]:
         s['asked_user'] = True
+        s['question_in_flight'] = True
     if not blocks and ctx['seat']:
         for st, f, name, desc in memory.recall(e.get('tool'), ctx['seat'], ctx['domain']):
             if session.once(s, f'recall:{st}/{f}'):
@@ -895,6 +896,7 @@ def on_after_tool(e, s, ctx):
     if name in adapters.QUESTION_TOOLS[e['harness']]:
         s['asked_user'] = True
         if name != 'request_user_input_async':  # the async tool returns a request receipt, not the user's answer
+            s['question_in_flight'] = False
             before = len(s.get('answers', []))
             session.remember_answers(s, tl.get('response'))
             if len(s.get('answers', [])) > before:
@@ -1180,6 +1182,7 @@ def on_turn_stop(e, s, ctx):
     for rule, _ in out:
         jot(journal.blocked, s, ctx, rule, at_stop=True)
     if not out:  # the turn ends here (sent back, it goes on and ends later)
+        s['question_in_flight'] = False
         s['last_turn_end'] = time.time()
         jot(journal.close, s, 'done', reply)
         if os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'):
@@ -1231,6 +1234,7 @@ def on_tool_failure(e, s, ctx):
         s['rule_write_snapshots'].pop(shell_tool_key(e), None)
     if tl['name'] in adapters.QUESTION_TOOLS[e['harness']]:
         s['asked_user'] = True
+        s['question_in_flight'] = False
     elif tl['kind'] == 'shell':
         from . import shell
         extra_reads = builtin.extra_reads()

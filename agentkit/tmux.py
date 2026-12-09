@@ -130,26 +130,156 @@ def list_panes(env=None):
     return out
 
 
+_BG_IGNORE_PATTERNS = (
+    re.compile(r'(?:org_pane[/\\]mcp_server\.mjs|\bmcp_server\b|[/\\]sidecars[/\\])', re.I),
+    re.compile(r'(?:language_server|antigravity-ls|cloudcode)', re.I),
+    re.compile(r'\bagent-kit\s+(?:hook|org|dispatch\s+--watch-queue)\b', re.I),
+    re.compile(r'^ps\s+-axo\b', re.I),
+)
+_HARNESS_PROC_NAMES = {'agy', 'claude', 'codex'}
+_SHELL_PROC_NAMES = {'sh', 'zsh', 'bash', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'login', 'tmux'}
+
+
+def _proc_basename(args):
+    tok = (args or '').strip().split(None, 1)[0] if args else ''
+    return os.path.basename(tok).lstrip('-').lower()
+
+
+def _is_shell_wrapper(args):
+    parts = (args or '').strip().split(None, 2)
+    if not parts:
+        return False
+    base = os.path.basename(parts[0]).lstrip('-').lower()
+    if base not in _SHELL_PROC_NAMES:
+        return False
+    return len(parts) == 1 or parts[1] in ('-c', '-lc', '-ic')
+
+
+def _is_bare_shell(args):
+    parts = (args or '').strip().split()
+    if not parts:
+        return True
+    base = os.path.basename(parts[0]).lstrip('-').lower()
+    if base not in _SHELL_PROC_NAMES:
+        return False
+    return not any(tok in ('-c', '-lc', '-ic') for tok in parts[1:])
+
+
+def _summarize_bg_task(args):
+    text = ' '.join((args or '').split()).strip()
+    if not text:
+        return ''
+    # Strip leading interpreter path for readability (e.g. /opt/.../Python /path/to/codex_task.py wait ...)
+    parts = text.split()
+    if len(parts) >= 2 and os.path.basename(parts[0]).lower().startswith('python'):
+        script = os.path.basename(parts[1])
+        rest = ' '.join(parts[2:])
+        text = f'{script} {rest}'.strip()
+    elif len(parts) >= 3 and _proc_basename(parts[0]) in _SHELL_PROC_NAMES and parts[1] in ('-c', '-lc', '-ic'):
+        text = ' '.join(parts[2:]).strip()
+    else:
+        parts[0] = os.path.basename(parts[0])
+        text = ' '.join(parts)
+    if len(text) > 72:
+        text = text[:69] + '…'
+    return text
+
+
 def _process_table():
-    """Return {ppid: [args, ...]} and {pid: args} for matching pane child commands."""
+    """Return ({pid: {'pid','ppid','stat','args'}}, {ppid: [child_pid, ...]}) filtering zombies."""
     try:
-        p = subprocess.run(['ps', '-axo', 'pid=,ppid=,args='], capture_output=True, text=True, timeout=3,
+        p = subprocess.run(['ps', '-axo', 'pid=,ppid=,stat=,args='], capture_output=True, text=True, timeout=3,
                            stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return {}, {}
-    by_ppid = {}
     by_pid = {}
+    by_ppid = {}
     for line in p.stdout.splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) < 3:
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
             continue
-        pid, ppid, args = parts
-        by_pid[pid] = args
-        by_ppid.setdefault(ppid, []).append(args)
+        pid, ppid, stat_s, args = parts
+        if 'Z' in stat_s.upper():
+            continue
+        by_pid[pid] = {'pid': pid, 'ppid': ppid, 'stat': stat_s, 'args': args}
+        by_ppid.setdefault(ppid, []).append(pid)
     return by_pid, by_ppid
 
 
-def _window_entry(win, pane):
+def extract_bg_tasks(pane_pid, proc_by_pid, proc_by_ppid):
+    """Extract live non-infra background tasks running under a tmux pane's harness PID.
+
+    Filters out zombies (stat containing Z), persistent MCP/sidecar servers (org_pane/mcp_server.mjs),
+    language_server, bare shells, and the harness binary itself.
+    """
+    if not pane_pid or not proc_by_pid:
+        return []
+    pane_pid = str(pane_pid)
+    root_pid = pane_pid
+    pane_info = proc_by_pid.get(pane_pid)
+    if pane_info and _proc_basename(pane_info.get('args', '')) not in _HARNESS_PROC_NAMES:
+        # Locate direct harness child (e.g. zsh -> agy / claude / codex) if pane root is a login shell.
+        for cpid in proc_by_ppid.get(pane_pid, ()):
+            cinfo = proc_by_pid.get(cpid)
+            if cinfo and _proc_basename(cinfo.get('args', '')) in _HARNESS_PROC_NAMES:
+                root_pid = cpid
+                break
+
+    def is_ignored(args, stat_s=''):
+        if 'Z' in (stat_s or '').upper():
+            return True
+        base = _proc_basename(args)
+        if base in _HARNESS_PROC_NAMES or _is_bare_shell(args):
+            return True
+        return any(pat.search(args or '') for pat in _BG_IGNORE_PATTERNS)
+
+    # Collect descendant tree under root_pid, preferring real leaf/child tasks over `zsh -c` wrappers.
+    visited = {root_pid}
+    queue = list(proc_by_ppid.get(root_pid, ()))
+    descendants = []
+    while queue:
+        pid = queue.pop(0)
+        if pid in visited:
+            continue
+        visited.add(pid)
+        info = proc_by_pid.get(pid)
+        if not info:
+            continue
+        stat_s = info.get('stat', '')
+        args = info.get('args', '')
+        if 'Z' in stat_s.upper():
+            continue
+        if any(pat.search(args) for pat in _BG_IGNORE_PATTERNS):
+            continue  # skip infra subtrees (MCP server, sidecar, language_server, agent-kit hook)
+        descendants.append(info)
+        for cpid in proc_by_ppid.get(pid, ()):
+            if cpid not in visited:
+                queue.append(cpid)
+
+    live_pids = {d['pid'] for d in descendants}
+    tasks = []
+    seen = set()
+    for info in descendants:
+        pid = info['pid']
+        args = info.get('args', '')
+        if is_ignored(args, info.get('stat', '')):
+            continue
+        # If this is a shell wrapper (`zsh -c ...`) that has an active non-ignored child, show the child instead.
+        if _is_shell_wrapper(args):
+            has_real_child = any(
+                cpid in live_pids and not is_ignored(proc_by_pid[cpid].get('args', ''), proc_by_pid[cpid].get('stat', ''))
+                for cpid in proc_by_ppid.get(pid, ())
+            )
+            if has_real_child:
+                continue
+        label = _summarize_bg_task(args)
+        if label and label not in seen:
+            seen.add(label)
+            tasks.append(label)
+    return tasks
+
+
+def _window_entry(win, pane, bg_tasks=None):
     return {
         'session': win['session'],
         'window_index': win['window_index'],
@@ -158,6 +288,7 @@ def _window_entry(win, pane):
         'active': win['active'],
         'pane_id': pane['pane_id'] if pane else '',
         'command': pane['command'] if pane else '',
+        'bg_tasks': list(bg_tasks or ()),
     }
 
 
@@ -200,7 +331,9 @@ def map_seats_to_windows(reg, *, session_states=None, env=None):
         if not win or win['window_id'] in used_windows:
             return False
         used_windows.add(win['window_id'])
-        mapped[seat_id] = _window_entry(win, pane_by_win.get(win['window_id']))
+        pane = pane_by_win.get(win['window_id'])
+        bg = extract_bg_tasks(pane['pane_pid'], by_pid, by_ppid) if pane and pane.get('pane_pid') else []
+        mapped[seat_id] = _window_entry(win, pane, bg_tasks=bg)
         return True
 
     def match_by_sids(sid_map):
@@ -218,7 +351,10 @@ def map_seats_to_windows(reg, *, session_states=None, env=None):
                 pane = pane_by_win.get(win['window_id'])
                 if not pane:
                     continue
-                cmds = [by_pid.get(pane['pane_pid'], '')] + by_ppid.get(pane['pane_pid'], [])
+                pane_pid = pane['pane_pid']
+                cmds = [by_pid.get(pane_pid, {}).get('args', '')] + [
+                    by_pid.get(cpid, {}).get('args', '') for cpid in by_ppid.get(pane_pid, ())
+                ]
                 if any(sid in cmd for cmd in cmds for sid in sids):
                     if claim(seat_id, win):
                         break

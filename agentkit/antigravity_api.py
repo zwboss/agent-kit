@@ -319,7 +319,7 @@ def _dispatch_queue():
     return [it for it in (items or []) if isinstance(it, dict) and it.get('status') == 'queued']
 
 
-PANE_CONFIRM_REASONS = ('user_typing', 'waiting_trust', 'ui_overlay', 'waiting_user')
+PANE_CONFIRM_REASONS = ('waiting_trust', 'ui_overlay', 'waiting_user')
 QUEUE_REASON_LABELS = {
     'user_typing': '用户输入中',
     'waiting_trust': '待信任确认',
@@ -430,7 +430,7 @@ def _recent_journal_by_seat(now=None):
 
 def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, paused=None,
                     brain_dirs=None, open_inbox=None, queue_items=None, recent_delivered=None,
-                    journal_latest=None, now=None):
+                    journal_latest=None, bg_tasks=None, now=None):
     """Compute unified live status for one seat: running | confirm | done | error | paused | idle | unbound."""
     now = time.time() if now is None else now
     session_states = load_session_states() if session_states is None else session_states
@@ -482,10 +482,11 @@ def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, pause
     has_error = bool(transcript and (
         transcript['model_error'] or (transcript['tool_error'] and now - transcript['mtime'] >= TOOL_ERROR_GRACE_SECS)
     ))
+    live_bg_tasks = list(bg_tasks or ())
     asked_waiting = bool(
         waiting_run_state
         or (transcript and transcript['waiting_question'])
-        or (st.get('asked_user') and not running_live)
+        or st.get('question_in_flight')
     )
     has_completed_turn = bool(
         (transcript and transcript['turn_ended'])
@@ -497,13 +498,13 @@ def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, pause
         status = 'paused'
     elif has_error:
         status = 'error'
-    elif asked_waiting or waiting_todos or confirm_inbox or queued_confirm:
+    elif asked_waiting or confirm_inbox or queued_confirm:
         # Running seat that is explicitly waiting on ask_question -> confirm; otherwise active work stays running.
-        if running_live and not (waiting_run_state or (transcript and transcript['waiting_question'])):
+        if running_live and not (waiting_run_state or (transcript and transcript['waiting_question']) or st.get('question_in_flight')):
             status = 'running'
         else:
             status = 'confirm'
-    elif running_live or (not primary_conv and local_active):
+    elif running_live or live_bg_tasks or (not primary_conv and local_active):
         status = 'running'
     elif not sids:
         status = 'unbound'
@@ -513,7 +514,11 @@ def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, pause
         status = 'idle'
 
     meta = STATUS_META[status]
-    pending_count = len(notices) + len(queued)
+    actionable_notices = [n for n in notices if n.get('kind') == 'dispatch']
+    queued_ids = {q.get('item_id') or q.get('notice_id') for q in queued if q.get('item_id') or q.get('notice_id')}
+    uncounted_notices = [n for n in actionable_notices if n.get('id') not in queued_ids]
+    uncounted_inbox = [it for it in handling_inbox if it.get('id') not in queued_ids]
+    pending_count = len(uncounted_notices) + len(queued) + len(uncounted_inbox)
     badge = meta['badge'] + (f'·{pending_count}' if pending_count else '')
     # Pick the most recent substantive task/activity summary instead of getting stuck on a first-turn greeting.
     open_turn_prompt = str((st.get('j') or {}).get('prompt') or '').strip() if j_open else ''
@@ -527,10 +532,12 @@ def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, pause
         summary = resolved_open
     elif open_turn_prompt and not _is_trivial_greeting(open_turn_prompt):
         summary = open_turn_prompt
+    elif live_bg_tasks:
+        summary = f"后台任务: {', '.join(live_bg_tasks[:2])}"
     elif status == 'running' and recent_seat_delivered:
         summary = recent_seat_delivered[-1].get('text', '')
-    elif notices:
-        summary = f"待处理: {notices[-1].get('text', '')[:80]}"
+    elif actionable_notices:
+        summary = f"待处理: {actionable_notices[-1].get('text', '')[:80]}"
     elif resolved_j:
         summary = resolved_j
     elif j_summary:
@@ -562,6 +569,7 @@ def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, pause
         'waiting_todos': waiting_todos,
         'inbox_handling': handling_inbox,
         'confirm_inbox': confirm_inbox,
+        'bg_tasks': live_bg_tasks,
     }
 
 
@@ -639,13 +647,13 @@ def collect_org_snapshot(*, env=None, include_tmux=True):
         elif entry.get('parent_domain'):
             role = 'work'
             domain_id = entry['parent_domain']
+        win = tmux_map.get(seat_id)
         live = seat_live_state(
             seat_id, reg, live_convs=live_convs, session_states=session_states,
             paused=paused, brain_dirs=brain_dirs, open_inbox=open_inbox,
             queue_items=queue_items, recent_delivered=recent_delivered,
-            journal_latest=journal_latest, now=now,
+            journal_latest=journal_latest, bg_tasks=(win.get('bg_tasks') if win else None), now=now,
         )
-        win = tmux_map.get(seat_id)
         display = entry.get('name') or (Path(seat_id[4:]).name if seat_id.startswith('dir:') else seat_id[5:])
         seat_rows[seat_id] = {
             'id': seat_id,

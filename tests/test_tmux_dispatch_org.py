@@ -1055,7 +1055,7 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertEqual(wakeup_sends(), [])
         snap = antigravity_api.collect_org_snapshot(env=os.environ, include_tmux=True)
         ceo_row = next(r for r in snap['seats'] if r['id'] == gov_seat)
-        self.assertEqual(ceo_row['status'], 'confirm')
+        self.assertNotEqual(ceo_row['status'], 'confirm')
         self.assertIn('用户输入中', org_tui.render_text(snap))
 
         set_pane_text("How's the CLI experience so far? Help us improve: 1: Bad 2: Fine 3: Good")
@@ -1064,6 +1064,9 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         q = dispatch.queued_for(gov_seat)
         self.assertEqual(len(q), 1)
         self.assertEqual(q[0]['reason'], 'ui_overlay')
+        snap_ov = antigravity_api.collect_org_snapshot(env=os.environ, include_tmux=True)
+        ceo_ov = next(r for r in snap_ov['seats'] if r['id'] == gov_seat)
+        self.assertEqual(ceo_ov['status'], 'confirm')
 
         s_gov = session.load(self.gov_sid)
         s_gov['inbox_told'] = f'open:{iid}'
@@ -1218,18 +1221,20 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertEqual(dispatch.drain_queue(env=os.environ, now=t3), [])
         self.assertEqual(len(wakeup_sends()), 1)
 
-        # 4. Double anchor satisfied (26s after last_turn_end), BUT asked_user=True -> blocked with waiting_user!
+        # 4. Double anchor satisfied (26s after last_turn_end):
+        #    question_in_flight=True blocks with waiting_user, while answered asked_user=True + question_in_flight=False does NOT!
         t4 = t3 + 21.0
         s_gov = session.load(self.gov_sid)
         s_gov['asked_user'] = True
+        s_gov['question_in_flight'] = True
         session.save(self.gov_sid, s_gov)
         self.assertEqual(dispatch.drain_queue(env=os.environ, now=t4), [])
         self.assertEqual(dispatch.queued_for(gov_seat)[0]['reason'], 'waiting_user')
         self.assertEqual(len(wakeup_sends()), 1)
 
-        # 5. Clear asked_user -> both anchors >= 25s quiet -> drains & wakes independently!
+        # 5. Question answered (asked_user stays True for turn-stop audit, question_in_flight becomes False) -> drains & wakes!
         s_gov = session.load(self.gov_sid)
-        s_gov['asked_user'] = False
+        s_gov['question_in_flight'] = False
         session.save(self.gov_sid, s_gov)
         drained = dispatch.drain_queue(env=os.environ, now=t4)
         self.assertEqual(len(drained), 1)
@@ -1268,6 +1273,104 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         res_cfg = dispatch.wake_upstream(iid_cfg, source_seat='name:frontend-lead', env=os.environ,
                                          start_watcher=False, now=t6)
         self.assertEqual(res_cfg['action'], 'woken')
+
+
+    def test_n0054_question_in_flight_lifecycle_preserves_asked_user(self):
+        """question_in_flight toggles on before_tool/after_tool/turn_stop without clearing asked_user."""
+        gov_seat = f'dir:{self.project}'
+        self.ls.set_conv(self.gov_sid, title='CEO', summary='核验问题', run_state='RUN_STATE_IDLE')
+
+        hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': self.gov_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'ask_question', 'args': {'questions': []}},
+        })
+        st1 = session.load(self.gov_sid)
+        self.assertTrue(st1['asked_user'])
+        self.assertTrue(st1['question_in_flight'])
+        snap1 = antigravity_api.collect_org_snapshot(include_tmux=False)
+        ceo1 = next(r for r in snap1['seats'] if r['id'] == gov_seat)
+        self.assertEqual(ceo1['status'], 'confirm')
+
+        hook.handle('antigravity', {
+            'hookEventName': 'PostToolUse',
+            'conversationId': self.gov_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'ask_question', 'args': {'questions': []}},
+            'toolResult': {'answers': ['Option A']},
+        })
+        st2 = session.load(self.gov_sid)
+        self.assertTrue(st2['asked_user'])
+        self.assertFalse(st2['question_in_flight'])
+        snap2 = antigravity_api.collect_org_snapshot(include_tmux=False)
+        ceo2 = next(r for r in snap2['seats'] if r['id'] == gov_seat)
+        self.assertEqual(ceo2['status'], 'done')
+
+    def test_n0054_bg_tasks_detection_filters_zombies_and_infra_and_recovers_to_done(self):
+        """extract_bg_tasks detects live worker processes, filters zombies/MCP/language_server/shells,
+        and seat_live_state switches running -> done automatically when bg_tasks exits."""
+        proc_by_pid = {
+            '100': {'pid': '100', 'ppid': '1', 'stat': 'Ss', 'args': '-zsh'},
+            '200': {'pid': '200', 'ppid': '100', 'stat': 'S+', 'args': '/usr/local/bin/agy --conversation abc'},
+            '201': {'pid': '201', 'ppid': '200', 'stat': 'S', 'args': 'node /path/sidecars/org_pane/mcp_server.mjs --data_dir=/x'},
+            '202': {'pid': '202', 'ppid': '200', 'stat': 'S', 'args': '/path/language_server --port 1234'},
+            '203': {'pid': '203', 'ppid': '200', 'stat': 'Z+', 'args': 'gh run watch 99999'},
+            '204': {'pid': '204', 'ppid': '200', 'stat': 'Ss+', 'args': 'zsh -c gh run watch 48355192961 --exit-status'},
+            '205': {'pid': '205', 'ppid': '204', 'stat': 'S+', 'args': 'gh run watch 48355192961 --exit-status'},
+            '206': {'pid': '206', 'ppid': '200', 'stat': 'Ss+', 'args': '/opt/homebrew/bin/python3.12 /path/codex_task.py wait 20261210-01'},
+        }
+        proc_by_ppid = {
+            '100': ['200'],
+            '200': ['201', '202', '203', '204', '206'],
+            '204': ['205'],
+        }
+        tasks = tmux.extract_bg_tasks('100', proc_by_pid, proc_by_ppid)
+        self.assertEqual(len(tasks), 2)
+        self.assertTrue(any('gh run watch 48355192961' in t for t in tasks), tasks)
+        self.assertTrue(any('codex_task.py wait 20261210-01' in t for t in tasks), tasks)
+        self.assertFalse(any('mcp_server' in t or 'language_server' in t or '99999' in t for t in tasks), tasks)
+
+        reg = seats.registry()
+        gov_seat = f'dir:{self.project}'
+        convs = {self.gov_sid: {'id': self.gov_sid, 'summary': '已完成本轮', 'runState': 'RUN_STATE_IDLE'}}
+        s_running = antigravity_api.seat_live_state(
+            gov_seat, reg, live_convs=convs, session_states={}, bg_tasks=tasks,
+        )
+        self.assertEqual(s_running['status'], 'running')
+        self.assertEqual(s_running['bg_tasks'], tasks)
+        self.assertIn('后台任务:', s_running['summary'])
+
+        s_done = antigravity_api.seat_live_state(
+            gov_seat, reg, live_convs=convs, session_states={}, bg_tasks=[],
+        )
+        self.assertEqual(s_done['status'], 'done')
+        self.assertEqual(s_done['bg_tasks'], [])
+
+    def test_n0054_waiting_todos_no_confirm_and_badge_excludes_passive_notices(self):
+        """waiting_todos stays in detail without forcing '?'; passive kind='notice' receipts do not inflate '·N'."""
+        gov_seat = f'dir:{self.project}'
+        lead = 'name:frontend-lead'
+        self.ls.set_conv(self.lead_sid, title='前端主管', summary='完成巡检', run_state='RUN_STATE_IDLE')
+
+        from agentkit import todo
+        tfile = todo.file_of(lead)
+        tfile.parent.mkdir(parents=True, exist_ok=True)
+        tfile.write_text('- [ ] 等待用户拍板方案\n  waiting: user\n', encoding='utf-8')
+
+        govern.tell(lead, 'Your I-0001 (proposal) was handled.', kind='notice', actor=(gov_seat, self.gov_sid))
+        govern.tell(lead, 'Your I-0002 (proposal) was handled.', kind='notice', actor=(gov_seat, self.gov_sid))
+
+        snap1 = antigravity_api.collect_org_snapshot(include_tmux=False)
+        lead_row1 = next(r for r in snap1['seats'] if r['id'] == lead)
+        self.assertEqual(lead_row1['status'], 'done')
+        self.assertEqual(lead_row1['badge'], '✓')
+        self.assertEqual(len(lead_row1['waiting_todos']), 1)
+
+        govern.tell(lead, '请立即处理新派单', kind='dispatch', actor=(gov_seat, self.gov_sid))
+        snap2 = antigravity_api.collect_org_snapshot(include_tmux=False)
+        lead_row2 = next(r for r in snap2['seats'] if r['id'] == lead)
+        self.assertEqual(lead_row2['badge'], '✓·1')
 
 
 if __name__ == '__main__':

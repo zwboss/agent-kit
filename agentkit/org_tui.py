@@ -148,12 +148,15 @@ def _seat_win_label(row):
 
 def _seat_extras(row):
     parts = []
-    notices = len(row.get('notices') or ())
+    notices = len([n for n in (row.get('notices') or ()) if n.get('kind') == 'dispatch'])
     queued = len(row.get('queued_dispatches') or ())
+    bg_tasks = len(row.get('bg_tasks') or ())
     waiting = len(row.get('waiting_todos') or ())
     inbox = len(row.get('inbox_handling') or ())
+    if bg_tasks:
+        parts.append(f'后台:{bg_tasks}')
     if notices:
-        parts.append(f'未读:{notices}')
+        parts.append(f'待办派单:{notices}')
     if queued:
         reasons = [antigravity_api.QUEUE_REASON_LABELS.get(q.get('reason', ''), '')
                    for q in (row.get('queued_dispatches') or ()) if q.get('reason')]
@@ -468,8 +471,16 @@ def run_tui(*, close_on_select=False, compact=False, refresh_s=2.0, env=None):
                 y += 1
                 _safe_addstr(stdscr, y, 1, f"{cur['name']} · {cur['status_label']}", curses.A_BOLD)
                 y += 1
-                if cur.get('summary') and y < body_bottom:
+                if cur.get('bg_tasks') and y < body_bottom:
+                    _safe_addstr(stdscr, y, 1, clip_text('后台: ' + ', '.join(cur['bg_tasks'][:2]), left_w - 2),
+                                 curses.color_pair(1) if curses.has_colors() else curses.A_DIM)
+                    y += 1
+                elif cur.get('summary') and y < body_bottom:
                     _safe_addstr(stdscr, y, 1, clip_text(cur['summary'], left_w - 2), curses.A_DIM)
+                    y += 1
+                if cur.get('waiting_todos') and y < body_bottom:
+                    wt = cur['waiting_todos']
+                    _safe_addstr(stdscr, y, 1, clip_text(f"待办({len(wt)}): {wt[0].get('title', '')}", left_w - 2), curses.A_DIM)
                     y += 1
                 if y < body_bottom:
                     b_disp = '[派发任务]'
@@ -554,6 +565,7 @@ def run_tui(*, close_on_select=False, compact=False, refresh_s=2.0, env=None):
 
                     # Undelivered notices / queued dispatches / inbox items / waiting todos
                     sections = [
+                        ('运行中后台任务', list(cur.get('bg_tasks') or ())),
                         ('排队派发', [f"{q.get('id')} {q.get('notice_id', '')} ({q.get('reason', '')})" for q in cur.get('queued_dispatches') or ()]),
                         ('未读派发/通知', [f"{n.get('id')} [{n.get('kind', 'notice')}] {n.get('text', '')}" for n in cur.get('notices') or ()]),
                         ('待处理收件箱', [f"{it.get('id')} [{it.get('kind')}] {it.get('text', '')}" for it in cur.get('inbox_handling') or ()]),
