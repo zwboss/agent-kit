@@ -9,6 +9,7 @@ from unittest import mock
 
 from helpers import Home, load
 from agentkit import adopt, builtin, config, govern, journal, memory, norms, seats, session, store, todo
+from agentkit.i18n import t
 
 
 class SetupDepth(Home):
@@ -1395,6 +1396,25 @@ class Hierarchy(Home):
         self.ok('al', 'error', 'classify', eid, 'catalog-mistake')
         eid2 = govern.record_error('reported', 'name:rank-child', '', key='catalog-mistake')
         self.assertTrue(all(i['handler'] == 'governance' for i in govern.open_items() if i['ref'] in (eid, eid2)))
+
+    def test_crossseat_close_with_reason_notifies_source(self):
+        self.ok('al', 'seat', 'new', 'peer')
+        note = 'Task ended'
+        for handler, target in (('control', 'direct'), ('al', 'peer')):
+            with self.subTest(handler=handler):
+                self.ok('agent-child', 'propose', 'Follow up', '--kind', 'crossseat', '--seat', target)
+                iid = govern.open_items()[-1]['id']
+                close = ('inbox', 'close', iid, '--left')
+                for short in ('short', '   short   '):
+                    err = self.denied(handler, *close, 'reason', '--note', short)
+                    self.assertEqual(err.strip(), t('inbox.need-note'))
+                err = self.denied(handler, *close, 'seat:x')
+                self.assertEqual(err.strip(), t('inbox.bad-left', kind='crossseat', allowed='todo, reason'))
+                self.ok(handler, *close, 'reason', '--note', note)
+                item = json.loads(self.ok(handler, 'inbox', 'show', iid))
+                self.assertEqual((item['status'], item['left'], item['note']), ('closed', 'reason', note))
+                notice = t('seatbox.closed', id=iid, kind='crossseat', left='reason', note=note)
+                self.assertIn(notice, self.prompt('agent-child'))
 
     def test_history_filters_and_seat_move(self):
         old = self.transcript('rank-live', 'rank-child', 'RANK PRIVATE HISTORY')

@@ -24,7 +24,7 @@ LEAVES = {
     'error': ['memory', 'norm', 'reason'],
     'escalate': ['memory', 'norm', 'reason'],
     'daily-review': ['done'], 'selfcheck': ['memory', 'fix', 'retire', 'todo', 'reason'],
-    'crossseat': ['todo'], 'digest': ['relayed'], 'unapproved': ['reason', 'done'],
+    'crossseat': ['todo', 'reason'], 'digest': ['relayed'], 'unapproved': ['reason', 'done'],
     'confirm': ['done'],
 }
 PROTECTED_KEYS = ('strict', 'strict_scope', 'governance_seat', 'permissions', 'inherit_dir_sessions', 'confirm_new_rules',
@@ -106,11 +106,15 @@ def open_items():
     return [it for it in inbox()['items'] if it['status'] == 'open']
 
 
-def check_left(item, left, note):
+def check_left(item, left, note, *, actor=None):
     """Is what the closer names as left behind real? Returns an error message or ''."""
     kind, _, ref = left.partition(':')
-    if kind not in LEAVES.get(item['kind'], ['reason']):
-        return t('inbox.bad-left', kind=item['kind'], allowed=', '.join(LEAVES.get(item['kind'], ['reason'])))
+    allowed = LEAVES.get(item['kind'], ['reason'])
+    if kind not in allowed:
+        return t('inbox.bad-left', kind=item['kind'], allowed=', '.join(allowed))
+    err = evidence_scope(actor, item, left)
+    if err:
+        return err
     created = item.get('created_unix', 0)
     if kind == 'seat':
         from . import seats
@@ -141,7 +145,7 @@ def close(iid, left, note='', who='governance', *, actor=None):
         origin = it.get('origin_domain')
         if actor is not None and it['kind'] == 'confirm' and origin and seats.lead_of(origin):
             return t('confirm.use-command')
-        err = evidence_scope(actor, it, left) or check_left(it, left, note)
+        err = check_left(it, left, note, actor=actor)
         if err:
             return err
         it.update(status='closed', left=left, note=note, closed=store.now(), by=who)
