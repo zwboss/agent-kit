@@ -182,6 +182,18 @@ elif cmd == 'new-window':
     })
     save(st)
     print(f'{wid}\t{widx}\t{pid}')
+elif cmd == 'capture-pane':
+    target = ''
+    i = 1
+    while i < len(argv):
+        if argv[i] == '-t' and i + 1 < len(argv):
+            target = argv[i + 1]
+            i += 2
+        else:
+            i += 1
+    text = (st.get('pane_text') or {}).get(target, '')
+    if text:
+        print(text)
 elif cmd == 'set-window-option':
     target = ''
     rest = []
@@ -923,6 +935,158 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         )
         self.assertEqual(res['seat'], 'name:frontend-ui')
         self.assertTrue(res['notice_id'].startswith('N-'))
+
+
+    def test_n0031_inspect_pane_input_states(self):
+        """Pure inspect_pane_input() distinguishes ready / user_typing / waiting_trust / ui_overlay."""
+        rule = '─' * 40
+        idle_with_quote = (
+            '  Here is a summary:\n'
+            '  > quoted markdown line above the box\n'
+            f'{rule}\n'
+            '>   \n'
+            f'{rule}\n'
+            '? for shortcuts        accept-edits · high'
+        )
+        self.assertEqual(tmux.inspect_pane_input(idle_with_quote), 'ready')
+
+        # Reply discussing survey text above an empty prompt box must stay 'ready'.
+        idle_discussing_survey = (
+            "  Please disable How's the CLI experience so far? in settings.json\n"
+            f'{rule}\n'
+            '>   \n'
+            f'{rule}\n'
+            '? for shortcuts        accept-edits · high'
+        )
+        self.assertEqual(tmux.inspect_pane_input(idle_discussing_survey), 'ready')
+
+        # Background task strip rendered below an empty prompt box must stay 'ready'.
+        idle_with_bg_strip = (
+            f'{rule}\n'
+            '>   \n'
+            f'{rule}\n'
+            '  ● [00:41:43] worker task running\n'
+            f'{rule}\n'
+            '? for shortcuts        accept-edits · high'
+        )
+        self.assertEqual(tmux.inspect_pane_input(idle_with_bg_strip), 'ready')
+
+        typing_single = (
+            f'{rule}\n'
+            '> 继续，怎么判断\n'
+            f'{rule}\n'
+            'accept-edits · high'
+        )
+        self.assertEqual(tmux.inspect_pane_input(typing_single), 'user_typing')
+
+        typing_multi = (
+            f'{rule}\n'
+            '> 第一行草稿\n'
+            '第二行还没发\n'
+            f'{rule}\n'
+        )
+        self.assertEqual(tmux.inspect_pane_input(typing_multi), 'user_typing')
+
+        typing_attach = (
+            '  ▸ 📎 2 media attached  (ctrl+o to expand)\n'
+            f'{rule}\n'
+            '> \n'
+            f'{rule}\n'
+        )
+        self.assertEqual(tmux.inspect_pane_input(typing_attach), 'user_typing')
+
+        trust_prompt = (
+            'Do you trust the files in this folder?\n'
+            '  1. Yes, proceed\n'
+            '  2. No, exit\n'
+        )
+        self.assertEqual(tmux.inspect_pane_input(trust_prompt), 'waiting_trust')
+
+        perm_prompt = 'Yes, grant permission for run_command in this conversation'
+        self.assertEqual(tmux.inspect_pane_input(perm_prompt), 'waiting_trust')
+
+        survey_overlay = (
+            "How's the CLI experience so far? Help us improve:\n"
+            '  1: Bad   2: Fine   3: Good   0: Dismiss\n'
+            'Press Esc to dismiss'
+        )
+        self.assertEqual(tmux.inspect_pane_input(survey_overlay), 'ui_overlay')
+
+        modal_box = (
+            f'{rule}\n'
+            '  Choose model: flash / pro\n'
+            f'{rule}\n'
+            '? for shortcuts'
+        )
+        self.assertEqual(tmux.inspect_pane_input(modal_box), 'ui_overlay')
+
+    def test_n0031_wakeup_blocks_on_non_ready_pane_marks_confirm_and_drains_independently(self):
+        """Non-ready pane never receives send-keys, marks 3A sidebar as confirm, ignores inbox_told
+        from unrelated user turns, and drains independently once IDLE + ready."""
+        gov_seat = f'dir:{self.project}'
+        reg = seats.registry()
+        opened = tmux.open_seat_window(gov_seat, reg, session_id=self.gov_sid, focus=False, env=os.environ)
+        self.assertTrue(opened['ok'])
+        pane_id = opened['pane_id']
+        self.ls.set_conv(self.gov_sid, title='CEO', run_state='RUN_STATE_IDLE')
+
+        rule = '─' * 40
+        def set_pane_text(text):
+            st = json.loads(self.tmux_state.read_text())
+            st.setdefault('pane_text', {})[pane_id] = text
+            self.tmux_state.write_text(json.dumps(st, ensure_ascii=False))
+
+        def wakeup_sends():
+            return [a for a in self.tmux_calls() if a[:1] == ['send-keys'] and '-l' in a and '请查收' in a[-1]]
+
+        set_pane_text(f'{rule}\n> 用户正在打字提问\n{rule}\naccept-edits · high')
+        iid = govern.add('proposal', '[policy] 需要独立轮次处理', 'name:frontend-lead', str(self.project),
+                         session=self.lead_sid, target='global')
+        res = dispatch.wake_upstream(iid, source_seat='name:frontend-lead', env=os.environ, start_watcher=False)
+        self.assertEqual(res['action'], 'queued')
+        self.assertEqual(res['reason'], 'user_typing')
+        self.assertEqual(wakeup_sends(), [])
+        snap = antigravity_api.collect_org_snapshot(env=os.environ, include_tmux=True)
+        ceo_row = next(r for r in snap['seats'] if r['id'] == gov_seat)
+        self.assertEqual(ceo_row['status'], 'confirm')
+        self.assertIn('用户输入中', org_tui.render_text(snap))
+
+        set_pane_text("How's the CLI experience so far? Help us improve: 1: Bad 2: Fine 3: Good")
+        self.assertEqual(dispatch.drain_queue(env=os.environ), [])
+        self.assertEqual(wakeup_sends(), [])
+        q = dispatch.queued_for(gov_seat)
+        self.assertEqual(len(q), 1)
+        self.assertEqual(q[0]['reason'], 'ui_overlay')
+
+        s_gov = session.load(self.gov_sid)
+        s_gov['inbox_told'] = f'open:{iid}'
+        session.save(self.gov_sid, s_gov)
+        self.ls.set_conv(self.gov_sid, title='CEO', run_state='RUN_STATE_RUNNING')
+        self.assertEqual(dispatch.drain_queue(env=os.environ), [])
+        self.assertEqual(len(dispatch.queued_for(gov_seat)), 1)
+        self.assertEqual(wakeup_sends(), [])
+
+        self.ls.set_conv(self.gov_sid, title='CEO', run_state='RUN_STATE_IDLE')
+        set_pane_text(f'{rule}\n> \n{rule}\n? for shortcuts        accept-edits · high')
+        drained = dispatch.drain_queue(env=os.environ)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]['action'], 'woken')
+        self.assertEqual(drained[0]['item_id'], iid)
+        self.assertEqual(len(wakeup_sends()), 1)
+        self.assertIn(iid, wakeup_sends()[0][-1])
+
+        set_pane_text('Do you trust the files in this folder?\n1. Yes, proceed')
+        iid2 = govern.add('proposal', '[policy] 第二个提案', 'name:frontend-lead', str(self.project),
+                          session=self.lead_sid, target='global')
+        res2 = dispatch.wake_upstream(iid2, source_seat='name:frontend-lead', env=os.environ, start_watcher=False,
+                                      now=time.time() + 120)
+        self.assertEqual(res2['action'], 'queued')
+        self.assertEqual(res2['reason'], 'waiting_trust')
+        self.assertEqual(govern.close(iid2, 'reason', '已由总控明确关闭该提案', actor=(gov_seat, self.gov_sid)), '')
+        drained2 = dispatch.drain_queue(env=os.environ, now=time.time() + 180)
+        self.assertEqual(len(drained2), 1)
+        self.assertEqual(drained2[0]['action'], 'already-closed')
+        self.assertEqual(len(wakeup_sends()), 1)
 
 
 if __name__ == '__main__':

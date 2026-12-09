@@ -1,5 +1,6 @@
 """tmux integration for CLI+tmux seats: window creation, mapping, wakeup, and live status badges."""
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -376,6 +377,142 @@ def select_or_open_seat(seat_id, reg, *, session_id='', cwd='', harness='', prom
     if res.get('ok') and res.get('pane_id'):
         run_tmux('select-pane', '-t', res['pane_id'], env=env)
     return res
+
+
+_ANSI_ESCAPE_RE = re.compile(r'\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07]*\x07|\([A-Za-z])')
+_HORIZONTAL_RULE_RE = re.compile(r'^\s*[─━═\-]{12,}\s*$')
+_PROMPT_LINE_RE = re.compile(r'^\s*[>›❯](.*)$')
+_ATTACHMENT_RE = re.compile(r'(?:📎|\b(?:media|file|files|image|images)\s+attached\b)', re.I)
+_PLACEHOLDER_RE = re.compile(
+    r'^(?:ask\s+anything|type\s+(?:your\s+)?(?:a\s+)?message|send\s+a\s+message|message\s+\S+)[.…]*$',
+    re.I,
+)
+_TRUST_PATTERNS = (
+    re.compile(r'do\s+you\s+trust\s+the\s+files\s+in\s+this\s+folder', re.I),
+    re.compile(r'trust\s+this\s+(?:workspace|directory|folder|project)', re.I),
+    re.compile(r'yes,\s*(?:i\s+trust|proceed|grant\s+permission|allow)', re.I),
+    re.compile(r'\b(?:allow\s+once|allow\s+always|grant\s+permission\s+for)\b', re.I),
+    re.compile(r'waiting\s+for\s+(?:user\s+)?(?:confirmation|approval|permission)', re.I),
+    re.compile(r'do\s+you\s+want\s+to\s+(?:proceed|allow|run|trust)\b', re.I),
+)
+_OVERLAY_PATTERNS = (
+    re.compile(r"how['’]s\s+the\s+cli\s+experience\s+so\s+far\?", re.I),
+    re.compile(r'help\s+us\s+improve\s*:', re.I),
+    re.compile(r'\b1[:.)]\s*bad\b.*\b2[:.)]\s*fine\b', re.I | re.S),
+    re.compile(r'(?:press\s+)?esc\s+to\s+(?:dismiss|close)', re.I),
+    re.compile(r'use\s+(?:arrow|↑/↓)\s+keys\s+to\s+(?:navigate|select)', re.I),
+    re.compile(r'enter\s+to\s+(?:select|confirm)\b', re.I),
+    re.compile(r'\b(?:select|choose)\s+an\s+option\b', re.I),
+)
+_TUI_FOOTER_RE = re.compile(
+    r'(?:\?\s+for\s+shortcuts|\b(?:accept-edits|auto|plan)\s*·|ctrl\+o\s+to\s+expand|\besc\s+to\s+cancel\b)',
+    re.I,
+)
+
+
+def inspect_pane_input(captured_text, *, tail_lines=25):
+    """Inspect the bottom lines of a captured tmux pane and classify its input readiness.
+
+    Returns one of:
+      - 'ready': input box is visible and empty (safe to send a wakeup trigger)
+      - 'user_typing': user has unsent single/multi-line draft text or staged media attachments
+      - 'waiting_trust': workspace trust or tool permission prompt is waiting for user approval
+      - 'ui_overlay': feedback survey, modal menu, or overlay has replaced the normal input box
+    """
+    if not captured_text:
+        return 'ready'
+    cleaned = _ANSI_ESCAPE_RE.sub('', str(captured_text))
+    raw_lines = cleaned.splitlines()
+    while raw_lines and not raw_lines[-1].strip():
+        raw_lines.pop()
+    if not raw_lines:
+        return 'ready'
+    lines = raw_lines[-max(15, int(tail_lines or 25)):]
+    bottom = '\n'.join(lines)
+
+    # First locate a live prompt box enclosed between paired horizontal rules (───) near the bottom.
+    # Scanning bottom-up handles an optional background-task status strip rendered below the input box.
+    sep_idxs = [i for i, ln in enumerate(lines) if _HORIZONTAL_RULE_RE.match(ln)]
+    if len(sep_idxs) >= 2:
+        prompt_box = None
+        min_top = max(0, len(lines) - 14)
+        for k in range(len(sep_idxs) - 2, -1, -1):
+            t_idx, b_idx = sep_idxs[k], sep_idxs[k + 1]
+            if t_idx < min_top:
+                break
+            b_lines = [ln for ln in lines[t_idx + 1:b_idx] if ln.strip()]
+            if b_lines and _PROMPT_LINE_RE.match(b_lines[0]):
+                prompt_box = (t_idx, b_idx, b_lines)
+                break
+        if prompt_box is not None:
+            top_idx, bot_idx, box_lines = prompt_box
+            # Only check trust/overlay in the active box + below it (never match quoted text in chat history above).
+            below = '\n'.join(lines[top_idx:])
+            for pat in _TRUST_PATTERNS:
+                if pat.search(below):
+                    return 'waiting_trust'
+            for pat in _OVERLAY_PATTERNS:
+                if pat.search(below):
+                    return 'ui_overlay'
+            above = '\n'.join(lines[max(0, top_idx - 3):top_idx])
+            if _ATTACHMENT_RE.search(above):
+                return 'user_typing'
+            m = _PROMPT_LINE_RE.match(box_lines[0])
+            first_rest = m.group(1).strip() if m else ''
+            extra_lines = [ln.strip() for ln in box_lines[1:] if ln.strip()]
+            if extra_lines:
+                return 'user_typing'
+            if first_rest and not _PLACEHOLDER_RE.match(first_rest):
+                return 'user_typing'
+            return 'ready'
+
+        # Horizontal rules exist at the bottom, yet none encloses a prompt box -> trust dialog or UI overlay.
+        for pat in _TRUST_PATTERNS:
+            if pat.search(bottom):
+                return 'waiting_trust'
+        return 'ui_overlay'
+
+    # No paired horizontal-rule box: check trust prompts and UI overlays across the bottom window.
+    for pat in _TRUST_PATTERNS:
+        if pat.search(bottom):
+            return 'waiting_trust'
+    for pat in _OVERLAY_PATTERNS:
+        if pat.search(bottom):
+            return 'ui_overlay'
+
+    non_empty = [ln for ln in lines if ln.strip()]
+    tail_non_empty = non_empty[-6:]
+    for ln in reversed(tail_non_empty):
+        if _TUI_FOOTER_RE.search(ln):
+            continue
+        m = _PROMPT_LINE_RE.match(ln)
+        if m:
+            rest = m.group(1).strip()
+            if rest and not _PLACEHOLDER_RE.match(rest):
+                return 'user_typing'
+            return 'ready'
+        break
+    if _TUI_FOOTER_RE.search(bottom):
+        return 'ui_overlay'
+    return 'ready'
+
+
+def capture_pane_bottom(pane_id, *, lines=25, env=None):
+    """Capture the bottom `lines` of `pane_id` with wrapped lines joined (`capture-pane -p -J`)."""
+    if not pane_id or not in_tmux(env):
+        return None
+    p = run_tmux('capture-pane', '-p', '-J', '-t', pane_id, '-S', f'-{max(15, int(lines or 25))}', env=env)
+    if not p or p.returncode != 0:
+        return None
+    return p.stdout
+
+
+def check_pane_input(pane_id, *, lines=25, env=None):
+    """Live pane input-readiness check; fail-safe to 'ui_overlay' when capture-pane fails."""
+    captured = capture_pane_bottom(pane_id, lines=lines, env=env)
+    if captured is None:
+        return 'ui_overlay'
+    return inspect_pane_input(captured, tail_lines=lines)
 
 
 def send_wakeup(pane_id, trigger, *, delay=0.15, env=None):

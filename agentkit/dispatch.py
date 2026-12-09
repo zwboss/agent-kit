@@ -200,6 +200,8 @@ def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction
         if key:
             for existing in d['items']:
                 if isinstance(existing, dict) and existing.get('status') == 'queued' and _item_key(existing) == key:
+                    if reason:
+                        existing['reason'] = reason
                     if not_before and float(existing.get('not_before') or 0.0) < not_before:
                         existing['not_before'] = float(not_before)
                     return existing['id']
@@ -276,6 +278,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
         'run_state': '',
         'window': '',
         'queue_id': '',
+        'reason': '',
         'cooldown_remaining': 0.0,
     }
 
@@ -332,16 +335,31 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
 
     rem, until = _cooldown_remaining(guard, source_seat, target_seat, now)
     if busy or waiting_user:
+        reason = 'waiting_user' if waiting_user else 'busy'
         qid = enqueue(
             target_seat, notice_id, trigger, session_id=sid,
-            reason='waiting_user' if waiting_user else 'busy',
+            reason=reason,
             direction=direction, item_id=item_id, source_seat=source_seat,
             chain_id=chain_id, not_before=until if rem > 0 else 0.0,
         )
         if start_watcher:
             ensure_watcher(env=env)
         _best_effort_sync(env)
-        base.update(action='queued', queue_id=qid)
+        base.update(action='queued', queue_id=qid, reason=reason)
+        return base
+
+    pane_state = tmux.check_pane_input(win['pane_id'], env=env)
+    if pane_state != 'ready':
+        qid = enqueue(
+            target_seat, notice_id, trigger, session_id=sid,
+            reason=pane_state,
+            direction=direction, item_id=item_id, source_seat=source_seat,
+            chain_id=chain_id, not_before=until if rem > 0 else 0.0,
+        )
+        if start_watcher:
+            ensure_watcher(env=env)
+        _best_effort_sync(env)
+        base.update(action='queued', queue_id=qid, reason=pane_state)
         return base
 
     # Guardrail (c): same-pair cooldown coalesces rapid wakeups into a single delayed queue drain.
@@ -354,7 +372,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
         if start_watcher:
             ensure_watcher(env=env)
         _best_effort_sync(env)
-        base.update(action='cooldown', queue_id=qid, cooldown_remaining=round(rem, 1))
+        base.update(action='cooldown', queue_id=qid, reason='cooldown', cooldown_remaining=round(rem, 1))
         return base
 
     woken = tmux.send_wakeup(win['pane_id'], trigger, env=env)
@@ -554,6 +572,7 @@ def drain_queue(*, seat=None, env=None, now=None):
                 continue
             by_seat.setdefault(target, []).append(it)
 
+        reason_changed = False
         for target, group in by_seat.items():
             if not tmux.in_tmux(env):
                 continue
@@ -562,6 +581,18 @@ def drain_queue(*, seat=None, env=None, now=None):
                 continue
             _, run_state, busy, waiting_user = _seat_run_state(target, reg, session_states=session_states, env=env)
             if busy or waiting_user:
+                new_reason = 'waiting_user' if waiting_user else 'busy'
+                for x in group:
+                    if x.get('reason') != new_reason:
+                        x['reason'] = new_reason
+                        reason_changed = True
+                continue
+            pane_state = tmux.check_pane_input(win['pane_id'], env=env)
+            if pane_state != 'ready':
+                for x in group:
+                    if x.get('reason') != pane_state:
+                        x['reason'] = pane_state
+                        reason_changed = True
                 continue
             trigger = _format_merged_trigger(group)
             ok = tmux.send_wakeup(win['pane_id'], trigger, env=env)
@@ -596,7 +627,7 @@ def drain_queue(*, seat=None, env=None, now=None):
                     'action': 'woken',
                     'run_state': run_state,
                 })
-    if events:
+    if events or reason_changed:
         _best_effort_sync(env)
     return events
 

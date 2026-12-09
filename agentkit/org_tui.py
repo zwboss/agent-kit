@@ -155,7 +155,10 @@ def _seat_extras(row):
     if notices:
         parts.append(f'未读:{notices}')
     if queued:
-        parts.append(f'排队:{queued}')
+        reasons = [antigravity_api.QUEUE_REASON_LABELS.get(q.get('reason', ''), '')
+                   for q in (row.get('queued_dispatches') or ()) if q.get('reason')]
+        reason_tag = ','.join(dict.fromkeys(r for r in reasons if r))
+        parts.append(f'排队:{queued}({reason_tag})' if reason_tag else f'排队:{queued}')
     if waiting:
         parts.append(f'待确认待办:{waiting}')
     if inbox:

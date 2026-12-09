@@ -319,6 +319,16 @@ def _dispatch_queue():
     return [it for it in (items or []) if isinstance(it, dict) and it.get('status') == 'queued']
 
 
+PANE_CONFIRM_REASONS = ('user_typing', 'waiting_trust', 'ui_overlay', 'waiting_user')
+QUEUE_REASON_LABELS = {
+    'user_typing': '用户输入中',
+    'waiting_trust': '待信任确认',
+    'ui_overlay': '有弹窗/问卷',
+    'waiting_user': '等待用户回复',
+    'busy': '执行中排队',
+    'cooldown': '冷却合并中',
+}
+
 STATUS_META = {
     'running': {'label': '运行中', 'en': 'running', 'badge': '▶'},
     'confirm': {'label': '待确认', 'en': 'needs confirm', 'badge': '?'},
@@ -446,6 +456,7 @@ def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, pause
                     or (lead_dom and h == lead_dom)):
                 handling_inbox.append(it)
     confirm_inbox = [it for it in handling_inbox if it.get('blocking') or it.get('kind') in ('confirm', 'unapproved')]
+    queued_confirm = [q for q in queued if q.get('reason') in PANE_CONFIRM_REASONS]
 
     pause_scope = _paused_scope(paused, sids, seat_id, session_states)
     run_state = (primary_conv or {}).get('runState', '')
@@ -476,7 +487,7 @@ def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, pause
         status = 'paused'
     elif has_error:
         status = 'error'
-    elif asked_waiting or waiting_todos or confirm_inbox:
+    elif asked_waiting or waiting_todos or confirm_inbox or queued_confirm:
         # Running seat that is explicitly waiting on ask_question -> confirm; otherwise active work stays running.
         if running_live and not (waiting_run_state or (transcript and transcript['waiting_question'])):
             status = 'running'
