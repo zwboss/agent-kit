@@ -31,10 +31,13 @@ def git_reader(part, cwd, inherited=None):
         result = subprocess.run([*prefix, '-c', 'core.fsmonitor=false', *args], cwd=cwd or None,
                                 env=environment, stdin=subprocess.DEVNULL, capture_output=True,
                                 text=True, errors='replace', timeout=1)
-        missing = (optional and result.returncode == 1 and
-                   (args[0] == 'config' and any(flag in args for flag in ('--get', '--get-all')) or
-                    args[0] == 'symbolic-ref' and '-q' in args or
-                    args[0] == 'rev-parse' and '--quiet' in args))
+        missing = (optional and
+                   (result.returncode == 1 and
+                    (args[0] == 'config' and any(flag in args for flag in ('--get', '--get-all')) or
+                     args[0] == 'symbolic-ref' and '-q' in args or
+                     args[0] == 'rev-parse' and '--quiet' in args) or
+                    result.returncode in (1, 128, 129) and
+                    args[0] == 'for-each-ref' and any(flag.startswith('--contains=') for flag in args)))
         if result.returncode and not missing:
             raise ValueError('Git inspection failed')
         return result.stdout if result.returncode == 0 else ''

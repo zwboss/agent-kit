@@ -134,6 +134,9 @@ def push_options(args):
     return remote, operands, modes
 
 
+OID_RE = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
+
+
 def fetched_tips(read, remote, urls):
     """Only exclude cached tips whose object IDs FETCH_HEAD attributes to this destination."""
     refs = read('for-each-ref', '--format=%(objectname)', 'refs/remotes/' + remote + '/').splitlines()
@@ -148,10 +151,21 @@ def fetched_tips(read, remote, urls):
     proven = set()
     for line in records:
         fields = line.split('\t', 2)
-        if len(fields) != 3 or repository_id(fields[2].rsplit(' of ', 1)[-1]) not in destinations:
-            return set()
+        if (len(fields) != 3 or not OID_RE.fullmatch(fields[0])
+                or ' of ' not in fields[2]
+                or repository_id(fields[2].rsplit(' of ', 1)[-1]) not in destinations):
+            continue
         proven.add(fields[0])
-    return proven.intersection(refs)
+    matched = proven.intersection(refs)
+    for oid in proven - matched:
+        try:
+            contained = read('for-each-ref', f'--contains={oid}', '--count=1',
+                             '--format=%(objectname)', 'refs/remotes/' + remote + '/', optional=True).strip()
+        except ValueError:
+            continue
+        if contained:
+            matched.add(oid)
+    return matched
 
 
 def destination(read, args, push, hosts):

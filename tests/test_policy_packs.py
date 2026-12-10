@@ -709,6 +709,81 @@ class PublicGitPrivacy(Home):
         self.git('update-ref', '-d', 'refs/remotes/public/main')
         self.check('push public main', 'content')
 
+    def test_consecutive_pushes_without_intermediate_fetch(self):
+        self.git('config', 'user.email', 'author@example.com')
+        old = self.snapshot('historical commit')
+        self.git('update-ref', 'refs/remotes/public/main', old)
+        self.fetch_evidence(old)
+        self.git('config', 'user.email', 'example@users.noreply.example.com')
+        first = self.snapshot('first compliant commit', old)
+        self.check('push public main')
+        # First git push advances refs/remotes/public/main without touching FETCH_HEAD.
+        self.git('update-ref', 'refs/remotes/public/main', first)
+        second = self.snapshot('second compliant commit', first)
+        self.check('push public main')
+        self.snapshot('acme-corp leak', second)
+        self.check('push public main', 'content')
+
+    def test_deleted_or_rolled_back_tracking_ref_still_blocks(self):
+        parent = self.snapshot('clean base')
+        dirty = self.snapshot('old acme-corp', parent)
+        self.git('update-ref', 'refs/remotes/public/main', dirty)
+        self.fetch_evidence(dirty)
+        self.check('push public main')
+        # Rolling back the remote tracking ref means FETCH_HEAD tip is no longer an ancestor.
+        self.git('update-ref', 'refs/remotes/public/main', parent)
+        self.check('push public main', 'content')
+        # Deleting main while leaving an unrelated remote tracking ref still blocks.
+        self.git('update-ref', '-d', 'refs/remotes/public/main')
+        self.git('update-ref', 'refs/remotes/public/other', parent)
+        self.check('push public main', 'content')
+
+    def test_forged_remote_tracking_ref_to_dirty_commit_still_blocks(self):
+        base = self.snapshot('clean base')
+        self.git('update-ref', 'refs/remotes/public/main', base)
+        self.fetch_evidence(base)
+        dirty = self.snapshot('acme-corp leak', base)
+        # Advancing refs/remotes directly without fetching dirty must not trust dirty.
+        self.git('update-ref', 'refs/remotes/public/main', dirty)
+        self.check('push public main', 'content')
+        self.snapshot('clean follow-up', dirty)
+        self.check('push public main', 'content')
+
+    def test_mixed_multi_remote_fetch_head_trusts_only_matching_destination(self):
+        public_base = self.snapshot('old acme-corp')
+        private_dirty = self.snapshot('acme-corp private', None, 'topic')
+        self.git('update-ref', 'refs/remotes/public/main', public_base)
+        self.git('update-ref', 'refs/remotes/public/topic', private_dirty)
+        (self.project / '.git/FETCH_HEAD').write_text(
+            f"{private_dirty}\t\tbranch 'topic' of https://git.example.com/example/project\n"
+            f"{private_dirty}\t\thttps://github.com/example/project.git\n"
+            "not-a-valid-oid\t\tbranch 'main' of https://github.com/example/project.git\n"
+            f"{public_base}\t\tbranch 'main' of https://github.com/example/project.git\n"
+        )
+        first = self.snapshot('clean first', public_base)
+        self.git('update-ref', 'refs/remotes/public/main', first)
+        self.snapshot('clean second', first)
+        self.check('push public main')
+        self.check('push public topic', 'content')
+
+    def test_fetch_head_missing_or_gc_oid_degrades_safely(self):
+        missing = '0' * 40
+        clean_root = self.snapshot('clean root', None, 'clean-branch')
+        self.git('update-ref', 'refs/remotes/public/clean-branch', clean_root)
+        self.fetch_evidence(missing)
+        self.check('push public clean-branch')
+        old = self.snapshot('old acme-corp')
+        first = self.snapshot('clean first', old)
+        self.git('update-ref', 'refs/remotes/public/main', first)
+        self.snapshot('clean second', first)
+        (self.project / '.git/FETCH_HEAD').write_text(
+            f"{missing}\t\tbranch 'gone' of https://github.com/example/project.git\n"
+            f"{old}\t\tbranch 'main' of https://github.com/example/project.git\n"
+        )
+        self.check('push public main')
+        self.fetch_evidence(missing)
+        self.check('push public main', 'content')
+
     def test_public_matching_push_requires_an_explicit_refspec(self):
         base = self.snapshot('base')
         self.git('update-ref', 'refs/remotes/public/main', base)
