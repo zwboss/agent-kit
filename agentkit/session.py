@@ -13,7 +13,7 @@ TURN_FIELDS = dict(turn_start=0.0, prompt='', pushed=False, ci_checked=False, to
                    touched_rule=False, rule_write_snapshots={},
                    ci_pushes={}, ci_status='', ci_run={}, ci_query_failed=False, push_started={}, ci_check_started={},
                    ci_wait_reported=False, ci_failure_reported=False,
-                   proposed=False, asked_user=False, did_work=False, background_wait=False, stop_blocked=[],
+                   proposed=False, asked_user=False, question_in_flight=False, external_wakeup_cli=False, did_work=False, background_wait=False, stop_blocked=[],
                    diagram_blocked=[], blocks={}, edits={})
 
 
@@ -37,6 +37,7 @@ def _load_state(sid):
         s.setdefault(k, v if not isinstance(v, (list, dict)) else type(v)())
     s.setdefault('pending', [])
     s.setdefault('seen', {})
+    s.setdefault('spawned_subagents', [])
     return s
 
 

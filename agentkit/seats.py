@@ -1149,6 +1149,9 @@ def drop(seat, reassign=KEEP_PARENT, *, actor=None):
     if domain_id:
         session.update_seats({seat, *children})
     store.commit(f'seats: drop {display}', 'governance', [store.path(REGISTRY)])
+    from . import govern
+    who = (actor[0] if isinstance(actor, (tuple, list)) and actor and actor[0] else 'governance')
+    govern.close_orphaned_admits(seat, who=who)
 
 
 def rename(old, new, *, actor=None):

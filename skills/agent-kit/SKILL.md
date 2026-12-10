@@ -188,7 +188,25 @@ first; each closes by naming what it left behind (`--left memory:<file> | norm:<
 - **proposal**: land it, or close it with the reason.
 - **admit / admit-review**: register a window's duty and scope (`agent-kit seat admit <window> --duty "…" [--scope <dirs>]`);
   `agent-kit seat new <name> --duty "…"` prints a launch command. Add `--session <id>` to bind it to a
-  conversation that already exists, such as a new Antigravity sidebar conversation.
+  conversation that already exists, such as a new Antigravity sidebar conversation. In CLI + tmux
+  (`$TMUX` is set), `agent-kit seat new ... --session <id>` automatically opens a matching named tmux
+  window running `agy --conversation <id>` (add `--task "<initial task>"` to start executing immediately,
+  or `--no-tmux` to skip opening a window).
+- **cross-seat dispatch (bidirectional, state-aware)**:
+  - Downstream: `agent-kit tell <seat> "<msg>"` queues a passive notice for the seat's next turn without
+    interrupting it. For active task dispatch with state-aware wakeup in CLI + tmux, use
+    `agent-kit dispatch <seat> "<task>" [--reply-to <I-xxxx>]` (or `agent-kit tell <seat> "<task>" --now`):
+    if the seat is idle (`RUN_STATE_IDLE`), a short trigger wakes its tmux window so the hook injects the full
+    task; if busy (`RUN_STATE_RUNNING`), it queues cleanly without interrupting and wakes once the turn finishes.
+  - Upstream: `agent-kit propose "<text>"` passively writes to the upstream inbox by default. Pass `--wakeup`
+    (and optionally `--reply-to <N-xxxx>` to link to a dispatched task) for state-aware upstream wakeup
+    reusing the same idle/busy queue logic (`blocking` inbox items also support upstream wakeup in tmux).
+  - Anti-ping-pong guardrails: (a) single-shot per `I-xxxx`/`N-xxxx` (and `inbox close` receipts never
+    reverse-wake downstream); (b) chain hop limit (`dispatch_max_hops`, default `3`) degrades to passive with
+    an activity warning; (c) same-pair cooldown (`dispatch_cooldown_seconds`, default `30s`) coalesces rapid
+    wakeups into a single delayed drain.
+- **CLI + tmux org chart**: run `agent-kit org` (interactive clickable TUI; `--popup` for tmux popup,
+  `--sidebar` for a side pane, `--install-tmux` to add `prefix + g` and live status badges on tmux windows).
 - **unapproved**: ask the user to approve the listed verify commands. **confirm**: a new rule waits for the
   user. **digest**: relay the weekly digest.
 - Loosening the governance window's own constraints needs the user's words first: `agent-kit grant "<…>"`.
@@ -213,9 +231,13 @@ Use the current client for setup and for new windows unless the user asks for an
    fails, the install undoes itself: report what failed.
 4. Tell the user what was installed; open Claude Code windows use it from their next action; Codex needs one
    trust of the hooks (`/hooks`). Verify commands of imported to-dos wait for one approval by the user.
-5. When the user is ready, run `agent-kit setup --json` to check installation, hook heartbeats and the
-   current number of levels. Ask one question at a time. Offer 1 level (single-window use, recommended to
-   start), 2 levels (governance and work windows), or 3 levels (governance, domain leads, and work windows).
+5. When the user opens a new window with no concrete task (only a greeting), proactively start step 1
+   right away; otherwise wait until the current task finishes or the user asks about setup. Run
+   `agent-kit setup --json` to check installation, hook heartbeats and the current number of levels.
+   Ask one question at a time and **always use the harness's interactive question tool** (`ask_question` /
+   `AskUserQuestion` / `request_user_input`) with the recommended option first and a skip option—never
+   ask decision steps in plain text. Offer 1 level (single-window use, recommended to start), 2 levels
+   (governance and work windows), or 3 levels (governance, domain leads, and work windows).
    For 2 or 3 levels, ask which window should govern and what to call it.
    Suggest “CEO” or “Control” (“总控窗口” in Chinese). The user can choose any name or keep the existing
    one. Have them confirm the role in that window, for example “Make this the governance window” or
@@ -237,25 +259,33 @@ Use the current client for setup and for new windows unless the user asks for an
      `ConversationService/CreateConversation` is available and the user agrees, create the conversation
      with the chosen title, pin it, and use the returned `conversationId`. Run
      `agent-kit seat new ceo-assistant --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal --session <conversation-id>`.
+     In CLI + tmux (`$TMUX` is set), this automatically opens a matching named tmux window and launches
+     `agy --conversation <conversation-id>` (pass `--task "<initial task>"` to start executing right away,
+     or `--no-tmux` to skip window creation).
      For an already registered named seat, use `agent-kit seat admit name:<slug> --session <conversation-id>`.
    - **Claude Code or Codex.** For an existing window, run
      `agent-kit seat admit <window> --name "<chosen name>" --duty "Daily memory review" --tags journal`.
      For a new window, run
      `agent-kit seat new memory-review --name "<chosen name>" --duty "Daily memory review" --tags journal`
-     (add `--harness codex` for Codex) and give the user the printed launch command.
+     (add `--harness codex` for Codex, or `--tmux` to open a tmux window directly) and give the user the
+     printed launch command.
 
    A display name applies to any registered window. Change it with
    `agent-kit seat admit <window-id> --name "<new display name>"`. Keep using the window ID in commands.
 
-   For 3 levels, appoint a lead from governance. In Antigravity, open a dedicated sidebar conversation
-   as above and run `agent-kit seat new ranklist-lead --lead --name "榜单主管" --session <conversation-id>`.
-   In Claude Code or Codex, run `agent-kit seat new ranklist-lead --lead --name "榜单主管"` and use the
+   For 3 levels, appoint a lead from governance and suggest names tailored to the current project's
+   business lines or modules (for example, “Frontend Lead” / “前端主管”, “Backend Lead” / “后端主管”,
+   “Data Lead” / “数据主管”). In Antigravity, open a dedicated sidebar conversation as above and run
+   `agent-kit seat new backend-lead --lead --name "后端主管" --session <conversation-id>` (inside tmux
+   this also opens the matching named tmux window running `agy --conversation <conversation-id>`).
+   In Claude Code or Codex, run `agent-kit seat new backend-lead --lead --name "后端主管"` and use the
    printed launch command. Add `--harness codex` for Codex. Appoint an existing window with
-   `agent-kit seat admit <window> --lead --name "Agent 主管"`. Offer `--scope <directories>` as an optional
+   `agent-kit seat admit <window> --lead --name "数据主管"`. Offer `--scope <directories>` as an optional
    write limit. Register a work window below the lead with `seat new <work> --parent <lead>`. Add
    `--session <conversation-id>` for a sidebar conversation.
    Governance can move a registered window with `seat move <work> --parent <lead|governance>`.
-   Use `seat list --tree` to check the hierarchy. One global `journal` window serves all domains.
+   Use `seat list --tree` (or `agent-kit org` in CLI + tmux) to check the hierarchy. One global `journal`
+   window serves all domains.
 
    If they want to stop the guide at any point, run `agent-kit setup --skip`.
 6. Check the selected setup with `agent-kit doctor`, then run `agent-kit setup --done`. The user can view

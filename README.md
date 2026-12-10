@@ -67,7 +67,7 @@ Run `agent-kit setup` to check hook heartbeats and choose up to three levels.
 
 - **1 level** is the recommended starting point (Tier 0). Each window keeps its own memory and to-dos.
 - **2 levels** put work windows directly under a governance window, which sets norms, rules, and scopes.
-- **3 levels** add leads such as “Ranklist Lead” and “Agent Lead”. Work windows may also report directly to governance.
+- **3 levels** add domain leads named after your project’s business lines (for example, “Frontend Lead”, “Backend Lead”, or “Data Lead”). Work windows may also report directly to governance.
 
 With two or three levels, we recommend one global memory-review window
 (tag `journal`). It reads the daily logs, gives you a short brief, tidies stale or conflicting memory, and
@@ -82,7 +82,8 @@ or any names you like. The window ID in `agent-kit seat list` is the reference t
 - In Antigravity, open a dedicated sidebar conversation in the same workspace. From governance, run
   `agent-kit seat new ceo-assistant --name "CEO Assistant" --duty "Daily memory review" --tags journal --session <conversation-id>`.
   For a domain lead, open another conversation and run
-  `agent-kit seat new ranklist-lead --lead --name "Ranklist Lead" --session <conversation-id>`.
+  `agent-kit seat new backend-lead --lead --name "Backend Lead" --session <conversation-id>`
+  (inside tmux this also opens a matching named tmux window running `agy --conversation <conversation-id>`; pass `--task "<initial task>"` to start executing immediately, or `--no-tmux` to skip opening a window).
   Bind a conversation to an already registered named seat with `agent-kit seat admit name:<slug> --session <conversation-id>`.
   The seat takes effect on the conversation's next message.
 - In Claude Code or Codex, get a launch command from governance with
@@ -91,11 +92,16 @@ or any names you like. The window ID in `agent-kit seat list` is the reference t
   `agent-kit seat admit <window> --name "CEO Assistant" --duty "Daily memory review" --tags journal`.
 - To change an existing window's display name, run
   `agent-kit seat admit <window-id> --name "<new display name>"` from governance.
-- To start a domain, governance runs `agent-kit seat new ranklist-lead --lead --name "Ranklist Lead"` or
+- To start a domain, governance runs `agent-kit seat new backend-lead --lead --name "Backend Lead"` or
   `agent-kit seat admit <window> --lead`. Add an optional `--scope <directories>` to limit writes.
   Register work with `seat new <window> --parent <lead>` or `seat admit <window> --parent <lead>`.
   Governance can move a registered work window with `seat move <window> --parent <lead|governance>`.
-  See the hierarchy with `agent-kit seat list --tree`.
+  See the hierarchy with `agent-kit seat list --tree`, or open the interactive clickable CLI + tmux
+  collaboration graph with `agent-kit org` (`--popup`, `--sidebar`, `--install-tmux`).
+- For bidirectional cross-seat messaging, `agent-kit tell <seat> "<msg>"` (downstream) and `agent-kit propose "<text>"`
+  (upstream) are passive by default; use `agent-kit dispatch <seat> "<task>"` (or `tell --now`) and
+  `agent-kit propose "<text>" --wakeup [--reply-to <N-xxxx>]` for state-aware tmux wakeup (wakes when idle,
+  queues without interrupting when busy, with single-shot, `max_hops=3`, and `30s` same-pair cooldown guardrails).
 
 For a guided walkthrough, use `/agent-kit:setup` in Claude Code or ask your agent to guide you. To skip the guide, run `agent-kit setup --skip`.
 

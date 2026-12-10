@@ -4,9 +4,14 @@ description: Check the installation and guide the user through setup one choice 
 
 # Set up agent-kit
 
-1. Run `agent-kit setup --json`. Use the checklist to pick the next step. Ask one question at a time
-   in the user's language with the harness's question tool. Offer to skip at each step. If the user
-   chooses to skip, run `agent-kit setup --skip` and end the guide.
+1. Run `agent-kit setup --json`. Use the checklist to pick the next step. If the user opened a new
+   window with no concrete task (for example, only a greeting like “你好” or “hi”), proactively start
+   step 1 right away instead of waiting passively.
+   **Interactive question tool is mandatory on every decision step**: ask one question at a time in the
+   user's language using the harness's interactive question tool (`ask_question` in Antigravity,
+   `AskUserQuestion` in Claude Code, `request_user_input` in Codex), with the recommended option first
+   and a skip option. Never fall back to plain-text bullet options or trailing text questions. If the
+   user chooses to skip, run `agent-kit setup --skip` and end the guide.
 2. Use the client the user is in for setup and for each new window, unless they ask for another client.
    If the data directory or the current client's hooks need installing, follow the install steps in the
    agent-kit skill. If the current client has yet to send a hook heartbeat, ask the user to send a
@@ -16,7 +21,7 @@ description: Check the installation and guide the user through setup one choice 
 
    - **1 level · Single-window use** (**1 级 · 单窗口**), recommended to start. Each window keeps its memory and to-dos. Go to the final check.
    - **2 levels · Governance and work windows** (**2 级 · 总控 + 工作窗口**). One governance window sets norms, rules, and scopes. Work windows handle project tasks. Recommend one global memory-review assistant, such as “CEO Assistant” (“CEO 助理”).
-   - **3 levels · Governance, domain leads, and work windows** (**3 级 · 总控 + 业务主管 + 工作窗口，最多三级**). Leads such as “Ranklist Lead” (“榜单主管”) and “Agent Lead” (“Agent 主管”) manage their domain's norms, memory, rules, and work windows. One global assistant handles memory review. Work windows can also report directly to governance.
+   - **3 levels · Governance, domain leads, and work windows** (**3 级 · 总控 + 业务主管 + 工作窗口，最多三级**). Name leads after the current project's business lines or modules—such as “Frontend Lead” (“前端主管”), “Backend Lead” (“后端主管”), or “Data Lead” (“数据主管”)—to manage their domain's norms, memory, rules, and work windows. One global assistant handles memory review. Work windows can also report directly to governance.
 
    For 2 or 3 levels, ask which window should govern and what to call it. Suggest “CEO” or “Control”
    (“总控窗口”). Have the user confirm the role in that window with wording such as “Make this the
@@ -39,6 +44,9 @@ description: Check the installation and guide the user through setup one choice 
      `ConversationService/CreateConversation` is available and the user agrees, create the conversation
      with the chosen title, pin it, and use the returned `conversationId`. From governance, run
      `agent-kit seat new ceo-assistant --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal --session <conversation-id>`.
+     In CLI + tmux (`$TMUX` is set), `agent-kit seat new` automatically opens a matching named tmux
+     window in the current session and launches `agy --conversation <conversation-id>` (pass
+     `--task "<initial task>"` to start executing immediately, or `--no-tmux` to skip window creation).
      For an already registered named seat, use `agent-kit seat admit name:<slug> --session <conversation-id>`.
    - **Claude Code or Codex.** For an existing window, run
      `agent-kit seat admit <window> --name "<chosen name>" --duty "Daily memory review" --tags journal`.
@@ -48,17 +56,21 @@ description: Check the installation and guide the user through setup one choice 
 
    Any window can keep its existing name or get a display name. To change just the display name later,
    use `agent-kit seat admit <window-id> --name "<new display name>"` from the governance window.
-5. If the user chose 3 levels or wants to add a domain, ask which business line and lead to register.
+5. If the user chose 3 levels or wants to add a domain, use the interactive question tool to ask which
+   business line and lead to register, suggesting names that match the current project's business lines
+   (for example, “Frontend Lead” / “前端主管”, “Backend Lead” / “后端主管”, “Data Lead” / “数据主管”).
    In Antigravity, open a dedicated sidebar conversation as above. From governance, run
-   `agent-kit seat new ranklist-lead --lead --name "榜单主管" --session <conversation-id>`.
-   In Claude Code or Codex, run `agent-kit seat new ranklist-lead --lead --name "榜单主管"` and use
-   the printed launch command. Add `--harness codex` for Codex. To appoint an existing window, use
+   `agent-kit seat new backend-lead --lead --name "后端主管" --session <conversation-id>` (inside tmux
+   this also opens the named tmux window running `agy --conversation <conversation-id>`).
+   In Claude Code or Codex, run `agent-kit seat new backend-lead --lead --name "后端主管"` and use
+   the printed launch command (or pass `--tmux` to open a tmux window directly). Add `--harness codex`
+   for Codex. To appoint an existing window, use
    `agent-kit seat admit <window> --lead --name "<chosen name>"`. Add `--session <id>` to bind a named
    seat or to select a session for a directory lead when several share the directory.
    Offer an optional `--scope <directories>` to limit writes for the lead and its children. Register a work
    window with `agent-kit seat new <work> --parent <lead>` and add `--session <conversation-id>` for a sidebar
    conversation. For an already registered work window, use `agent-kit seat move <work> --parent <lead>` from
-   governance. Check the result with `agent-kit seat list --tree`.
+   governance. Check the result with `agent-kit seat list --tree` (or `agent-kit org` in tmux).
 6. Run `agent-kit doctor` and check the data directory, hook heartbeats, and any issues it reports.
    Tell the user what passed and what still needs attention. When the chosen setup checks out, run
    `agent-kit setup --done`. The user can revisit the checklist at any time with `agent-kit setup` or

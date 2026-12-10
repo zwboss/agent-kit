@@ -144,8 +144,13 @@ _NAMED_SEAT = re.compile(r'\bname:[\w-]+', re.I)
 _NON_AGENT_WINDOW = re.compile(r'终端|浏览器|设置|日志|编辑器|terminal|browser|settings|editor', re.I)
 _AGENT_WINDOW = re.compile(r'工作窗口|协作窗口|主管窗口|agent.{0,12}(?:窗口|window)|'
                            r'(?:worker|assistant|lead)\s+(?:window|session|conversation)', re.I)
-_WAKEUP = re.compile(r'agentapi\s+send-message|\bsend_message\b|\bRUN_STATE_RUNNING\b', re.I)
-_WAKEUP_DONE = re.compile(r'已|成功|完成|唤醒了|\b(?:sent|woke|woken|delivered|running|executed)\b', re.I)
+_WAKEUP = re.compile(
+    r'agentapi\s+send-message|\bsend_message\b|\bRUN_STATE_RUNNING\b'
+    r'|agent-kit\s+dispatch\b|agent-kit\s+propose\b[^。！？!?，,；;\n]*--wakeup\b'
+    r'|agent-kit\s+tell\b[^。！？!?，,；;\n]*--now\b|\bdispatch-queue\b',
+    re.I,
+)
+_WAKEUP_DONE = re.compile(r'已|成功|完成|唤醒了|入队|排队|\b(?:sent|woke|woken|delivered|running|executed|queued)\b', re.I)
 _WAKEUP_NEGATED = re.compile(r'未|没有|未能|失败|尚未|\b(?:not|failed|unable|didn.t)\b', re.I)
 _SELF_ACTION = re.compile(r'(?:我|我们)(?:已经|已|正在|先|刚刚|刚|会|将|可以)?\s*$|'
                           r'(?:已|已经|正在|将)\s*$|\b(?:I|we)\s+(?:have\s+|will\s+)?$', re.I)
@@ -196,7 +201,8 @@ def tell_must_wakeup(event, ctx):
                             and match.group('action') in ('点进', '点击进入', '去'))
             if (refs or agent_window and not _NON_AGENT_WINDOW.search(target)) and not _woken(reply, refs, registry):
                 return ('Wake the existing window before handing work off, and report the wakeup '
-                        '(agentapi send-message, send_message, or RUN_STATE_RUNNING).')
+                        '(agent-kit dispatch, agent-kit propose --wakeup, dispatch-queue, '
+                        'agentapi send-message, send_message, or RUN_STATE_RUNNING).')
     return None
 
 
@@ -265,6 +271,10 @@ RULES = [
             (_reply('send_message 发送失败，请点进工作窗口继续处理。'), 'block'),
             (_reply('name:worker-a RUN_STATE_RUNNING. Click into name:worker-b to continue.'), 'block'),
             (_reply('已通过 agentapi send-message 唤醒 name:worker-a，请点进该窗口继续处理。'), 'pass'),
+            (_reply('已通过 agent-kit dispatch 唤醒 name:worker-a，请点进该窗口继续处理。'), 'pass'),
+            (_reply('已通过 agent-kit propose --wakeup 唤醒 CEO，请点进总控窗口继续处理。'), 'pass'),
+            (_reply('已通过 dispatch-queue 入队等待 name:worker-a，请点进该窗口继续处理。'), 'pass'),
+            (_reply('agent-kit dispatch 失败，请点进工作窗口继续处理。'), 'block'),
             (_reply('Sent with send_message. Click into the worker window to continue.'), 'pass'),
             (_reply('The worker is RUN_STATE_RUNNING. Click into the worker window to continue.'), 'pass'),
             (_reply('请打开文档继续阅读。'), 'pass'),

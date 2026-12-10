@@ -55,7 +55,8 @@ def unseated_context(e, s):
     return {'seat': '', 'session': e.get('session', ''), 'registry': {'governance': '', 'seats': {}},
             'domain': '', 'domain_epoch': '', 'tier': 2 if seats.strict() else 1, 'tags': [], 'governance': False,
             'registered': True, 'project': s.get('project', ''), 'state': s, 'harness': e['harness'],
-            'ephemeral': True, 'cwd': e.get('cwd', ''), 'commit': []}
+            'ephemeral': True, 'cwd': e.get('cwd', ''), 'commit': [],
+            'is_subagent': bool(e.get('is_subagent') or e.get('agent_id')), 'agent_id': e.get('agent_id') or ''}
 
 
 def context(e, s, *, reg=None, resolve_identity=True):
@@ -73,7 +74,8 @@ def context(e, s, *, reg=None, resolve_identity=True):
     return {'seat': seat, 'session': sid, 'registry': reg, 'domain': domain, 'domain_epoch': epoch, 'tier': tier,
             'tags': reg['seats'].get(seat, {}).get('tags', []), 'governance': gov,
             'registered': seats._registered(reg, seat, sid), 'project': s.get('project', ''),
-            'state': s, 'harness': e['harness'], 'ephemeral': False, 'cwd': e.get('cwd', ''), 'commit': []}
+            'state': s, 'harness': e['harness'], 'ephemeral': False, 'cwd': e.get('cwd', ''), 'commit': [],
+            'is_subagent': bool(e.get('is_subagent') or e.get('agent_id')), 'agent_id': e.get('agent_id') or ''}
 
 
 def judge(seat, cwd, command='', write='', text='', harness='claude', session_id=''):
@@ -276,9 +278,20 @@ def seat_messages(ctx, delivery):
         return
 
     def format_messages(msgs):
-        return t('seatbox.head', n=len(msgs)) + ''.join(f"\n- {m['id']} {m['text']}" for m in msgs)
+        dispatches = [m for m in msgs if m.get('kind') == 'dispatch']
+        notices = [m for m in msgs if m.get('kind') != 'dispatch']
+        parts = []
+        if dispatches:
+            parts.append(t('seatbox.dispatch-head', n=len(dispatches)) + ''.join(f"\n- {m['id']} {m['text']}" for m in dispatches))
+        if notices:
+            parts.append(t('seatbox.head', n=len(notices)) + ''.join(f"\n- {m['id']} {m['text']}" for m in notices))
+        return '\n'.join(parts)
 
-    msgs = govern.deliver(ctx['seat'], min(2000, delivery.remaining - bool(delivery.parts)),
+    box = store.read_json(govern.seatbox(ctx['seat']), {})
+    has_dispatch = any(isinstance(m, dict) and not m.get('delivered') and m.get('kind') == 'dispatch'
+                       for m in (box.get('items') or ()))
+    cap = 4000 if has_dispatch else 2000
+    msgs = govern.deliver(ctx['seat'], min(cap, delivery.remaining - bool(delivery.parts)),
                           format_messages=format_messages, session_id=ctx['session'])
     for m in msgs:
         log_activity(ctx, 'message', m['text'][:300])
@@ -601,10 +614,18 @@ def on_user_turn(e, s, ctx):
     if begin_turn(e, s):
         s['turns_since_base'] = s.get('turns_since_base', 0) + 1
     delivery = session.Delivery(session_budget())
+    if ctx.get('seat') and not e.get('self_todo_wakeup'):
+        if store.state('dispatch-queue.json').exists() or store.state('self-todo-guard.json').exists():
+            def _cancel_self_todo():
+                from . import dispatch
+                dispatch.cancel_self_todo(ctx['seat'], reason='user_or_external_turn', reset_streak=True)
+            store.audit(_cancel_self_todo)
     said = e.get('prompt', '')
-    flags = prompt_flags(s, ctx, said)
+    is_ext = bool(e.get('external_wakeup'))
+    flags = None if is_ext else prompt_flags(s, ctx, said)
+    j_prompt = e.get('external_prompt', '') if is_ext else (said if flags is not None else '')
     if not s.get('j'):
-        jot(journal.start, s, ctx, said if flags is not None else '', flags or [], auto=flags is None)
+        jot(journal.start, s, ctx, j_prompt, flags or [], auto=flags is None)
     elif flags:
         s['j']['flags'] = list(dict.fromkeys(s['j']['flags'] + flags))
     start = needs_base(e, s)
@@ -635,7 +656,21 @@ def on_user_turn(e, s, ctx):
             s['inbox_told'] = key
     daily_lines(ctx, s, delivery)
     seat_messages(ctx, delivery)
+    ext_txt = str(e.get('external_prompt') or '')
+    is_bg_task_msg = ext_txt.startswith(('Task id ', 'Background command is still running'))
+    if e.get('harness') == 'antigravity' and is_ext:
+        from . import antigravity_api
+        if antigravity_api.is_antigravity_cli(e, session_state=s):
+            s['external_wakeup_cli'] = True
+            delivery.add(t('wakeup.cli-no-ask-question'))
+        if not e.get('self_todo_wakeup') and not is_bg_task_msg:
+            delivery.add(t('wakeup.source-line-hint'))
     errors_notice(s, delivery)
+    if s.get('tmux_window_id') and os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'):
+        def _mark_running():
+            from . import tmux
+            tmux.set_window_status(s['tmux_window_id'], 'running', '▶', seat_id=ctx['seat'], session_id=ctx['session'])
+        store.audit(_mark_running)
     blocks, reminders, trials = rules.run(e, ctx)
     for rule, msg in blocks + reminders:  # a user's message is never refused: prompt rules remind
         rules.log_block(e, ctx, rule, 'remind', msg)
@@ -676,13 +711,91 @@ def shell_tool_key(e):
     return e.get('tool_use_id') or hashlib.sha256((e['cwd'] + '\0' + tool['command']).encode()).hexdigest()
 
 
+_SUBAGENT_CID_RE = re.compile(
+    r'(?:conversationId|conversation_id)["\'\s:=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})',
+    re.I,
+)
+_ANY_UUID_RE = re.compile(r'\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b', re.I)
+
+
+def _extract_subagent_conv_id(response):
+    """Extract a child subagent conversationId UUID from an invoke_subagent toolResponse."""
+    if isinstance(response, dict):
+        for k in ('conversationId', 'conversation_id', 'subagentConversationId', 'id'):
+            val = response.get(k)
+            if isinstance(val, str) and _ANY_UUID_RE.fullmatch(val.strip()):
+                return val.strip().lower()
+        for sub in ('data', 'result', 'output'):
+            if sub in response:
+                found = _extract_subagent_conv_id(response[sub])
+                if found:
+                    return found
+        try:
+            blob = json.dumps(response, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return ''
+    elif isinstance(response, str):
+        blob = response
+    else:
+        return ''
+    m = _SUBAGENT_CID_RE.search(blob)
+    if m:
+        return m.group(1).lower()
+    m2 = _ANY_UUID_RE.search(blob)
+    return m2.group(1).lower() if m2 else ''
+
+
+def count_live_subagents(s, *, env=None):
+    """Query LS GetConversation for tracked child subagent CIDs and return live RUN_STATE_RUNNING IDs.
+
+    Prunes finished non-running CIDs from `s['spawned_subagents']`. Fail-open (returns []) when LS is unreachable.
+    """
+    from . import antigravity_api
+    tracked = [str(c).strip().lower() for c in (s.get('spawned_subagents') or ()) if _ANY_UUID_RE.fullmatch(str(c or '').strip())]
+    if not tracked:
+        return []
+    live = []
+    keep = []
+    for cid in dict.fromkeys(tracked):
+        conv = antigravity_api.get_conversation(cid, env=env, forbid_global=False)
+        if conv is None:
+            # LS unreachable or transient lookup failure -> fail-open (never count as running).
+            keep.append(cid)
+            continue
+        rs = str(conv.get('runState') or '').upper()
+        if rs == 'RUN_STATE_RUNNING':
+            live.append(cid)
+            keep.append(cid)
+        elif 'WAITING' in rs:
+            keep.append(cid)
+    s['spawned_subagents'] = keep[-20:]
+    return live
+
+
 def on_before_tool(e, s, ctx):
     s['tool_started'] = time.time()
     tl = e.get('tool') or {}
+    if tl.get('name') == 'invoke_subagent':
+        live = count_live_subagents(s)
+        ctx['live_subagents'] = live
+        ctx['live_subagent_count'] = len(live)
     pol = store.path('policy.json')
-    if pol.exists() and (any(store.rel(p) == 'policy.json' for p in tl.get('paths', [])) or 'policy.json' in tl.get('command', '')):
-        s['policy_before'] = pol.read_text(errors='replace')
+    if any(store.rel(p) == 'policy.json' for p in tl.get('paths', [])) or 'policy.json' in tl.get('command', ''):
+        s['policy_before'] = pol.read_text(errors='replace') if pol.exists() else None
+    todo_paths = [p for p in tl.get('paths', []) if todo.is_todo_file(p)]
+    if todo_paths:
+        snap = s.setdefault('todo_after_before', {})
+        for tp in todo_paths:
+            snap[os.path.realpath(tp)] = [
+                [it['title'], it.get('after', '')]
+                for it in todo.parse(Path(tp))
+                if it.get('after') and not it.get('waiting')
+            ]
     blocks, reminders, trials = rules.run(e, ctx)
+    if (e.get('harness') == 'antigravity'
+            and s.get('external_wakeup_cli')
+            and tl.get('name') in adapters.QUESTION_TOOLS['antigravity']):
+        blocks.append(('AK-cli-external-ask-question', t('rule.cli-external-ask-question')))
     if not blocks and tl.get('kind') == 'shell' and tl.get('name') != 'Monitor':
         from . import shell
         prompt = re.sub(r'<[a-z-]+[^>]*>.*?</[a-z-]+>', ' ', s.get('prompt', ''), flags=re.S)
@@ -714,6 +827,7 @@ def on_before_tool(e, s, ctx):
                         context=f'{rule}: {msg[:200]}', key=rule, session=ctx['session'])
     if not blocks and tl.get('name') in adapters.QUESTION_TOOLS[e['harness']]:
         s['asked_user'] = True
+        s['question_in_flight'] = True
     if not blocks and ctx['seat']:
         for st, f, name, desc in memory.recall(e.get('tool'), ctx['seat'], ctx['domain']):
             if session.once(s, f'recall:{st}/{f}'):
@@ -879,6 +993,7 @@ def on_after_tool(e, s, ctx):
     if name in adapters.QUESTION_TOOLS[e['harness']]:
         s['asked_user'] = True
         if name != 'request_user_input_async':  # the async tool returns a request receipt, not the user's answer
+            s['question_in_flight'] = False
             before = len(s.get('answers', []))
             session.remember_answers(s, tl.get('response'))
             if len(s.get('answers', [])) > before:
@@ -919,6 +1034,12 @@ def on_after_tool(e, s, ctx):
             record_turn_progress(s, ctx, 'did_work')
         saw_own_write(s, ctx, p)
         jot(journal.wrote, s, ctx, p)
+    if execution_confirmed and tl.get('name') == 'invoke_subagent':
+        child_cid = _extract_subagent_conv_id(tl.get('response'))
+        if child_cid:
+            tracked = [c for c in (s.get('spawned_subagents') or ()) if c != child_cid]
+            tracked.append(child_cid)
+            s['spawned_subagents'] = tracked[-20:]
     if execution_confirmed and (not s['background_wait'] or e.get('agent_id')) and background_wait(tl):
         record_turn_progress(s, ctx, 'background_wait')
     if tl.get('kind') == 'shell' and work_observed and not rejected_paths:
@@ -935,6 +1056,8 @@ def on_after_tool(e, s, ctx):
         session.queue(s, f'[{rule}] {msg}')
     for rule, msg in trials:
         rules.log_block(e, ctx, rule, 'trial', msg)
+    if ctx.get('policy_rollback_msgs'):
+        feedback.extend(ctx.pop('policy_rollback_msgs'))
     told = s.pop('notes', [])  # warnings: said, without stopping the agent
     if e['harness'] == 'antigravity':  # PostToolUse cannot reach the model: hold for the next step
         for f in feedback + told:
@@ -979,6 +1102,17 @@ def after_write(p, s, ctx, me, tl, *, work_observed):
             out += problems
             if not problems:
                 keep(ctx, p, f'todo: {Path(p).parent.name}')
+                before_after = (s.get('todo_after_before') or {}).pop(os.path.realpath(p), [])
+                before_set = {tuple(x) for x in before_after if isinstance(x, (list, tuple)) and len(x) == 2}
+                new_after = [
+                    it for it in todo.parse(Path(p))
+                    if it.get('after') and not it.get('waiting')
+                    and (it['title'], it['after']) not in before_set
+                ]
+                if new_after and not s.get('background_wait'):
+                    s.setdefault('notes', []).append(
+                        t('todo.after-no-trigger', title=new_after[0]['title'][:60], after=new_after[0]['after'][:40])
+                    )
     else:
         k = norms.kind(p, ctx['project']) if config.feature('norms') else None
         if k:
@@ -992,11 +1126,16 @@ def after_write(p, s, ctx, me, tl, *, work_observed):
                 keep(ctx, p, 'domain norms')
         elif store.rel(p) == 'policy.json':
             s['touched_durable'] = True
-            # agent-kit's own commands (a rename, a grant) check their change themselves: only edits are put back
-            problems = [] if ctx.get('by_agent_kit') else govern.guard_policy_write(p, s.get('policy_before'))
-            out += problems
-            if not any(x.startswith(t('policy.bad-json', err='')[:12]) for x in problems):
-                keep(ctx, p, 'policy')
+            if ctx.get('policy_rollback_msgs'):
+                out += ctx.pop('policy_rollback_msgs')
+            else:
+                # agent-kit's own commands (a rename, a grant) check their change themselves: only edits are put back
+                problems = [] if ctx.get('by_agent_kit') else govern.guard_policy_write(p, s.get('policy_before'))
+                out += problems
+                bad_prefix = t('policy.bad-json', err='').split('（')[0].split('(')[0]
+                reg_prefix = t('policy.registry-invalid', err='').split('（')[0].split('(')[0]
+                if not any(x.startswith((bad_prefix, reg_prefix)) for x in problems):
+                    keep(ctx, p, 'policy')
         elif (store.rel(p) or '').startswith('rules/'):
             s['touched_durable'] = True
             keep(ctx, p, f'rules: {Path(p).name}')
@@ -1009,7 +1148,7 @@ def after_write(p, s, ctx, me, tl, *, work_observed):
     tracks_todo = is_todo or config.extra_match(p, 'todo_files_extra')
     if work_observed and not out and tracks_todo:
         record_turn_progress(s, ctx, 'touched_todo')
-    if tl.get('kind') == 'write':
+    if tl.get('kind') == 'write' or (config.feature('norms') and norms.kind(p, ctx['project'])):
         edits = s['edits']
         edits[p] = edits.get(p, 0) + 1
         normalized = str(p).replace('\\', '/')
@@ -1089,6 +1228,9 @@ def shell_effects(cmd, s, ctx, rejected_paths, *, execution_confirmed, successfu
                 s['touched_durable'] = True
                 if details and details[0] == 'rule':
                     s['touched_rule'] = True
+        elif sub[:1] == ['dispatch']:
+            if execution_confirmed and successful and ctx.get('governance'):
+                s['touched_rule'] = True
         elif sub[:1] in (['memory'], ['norms'], ['rules'], ['seat'], ['error']):
             s['touched_durable'] = True
         for w in shell.mentioned_paths(c, here):
@@ -1154,10 +1296,44 @@ def on_turn_stop(e, s, ctx):
     for rule, msg in trials:
         rules.log_block(e, ctx, rule, 'trial', msg)
     s['continuing'] = bool(out)  # Antigravity: the continuation after a stop block is the same turn
+    s['continuing_at'] = time.time() if out else 0.0
     for rule, _ in out:
         jot(journal.blocked, s, ctx, rule, at_stop=True)
     if not out:  # the turn ends here (sent back, it goes on and ends later)
+        was_question = bool(s.get('question_in_flight'))
+        has_bg_wait = bool(s.get('background_wait'))
+        has_reply = bool(str(reply or '').strip())
+        has_err = False
+        if e.get('transcript') and has_reply and not was_question and not has_bg_wait:
+            try:
+                tp = Path(e['transcript'])
+                if len(tp.parents) >= 4:
+                    from . import antigravity_api
+                    tr_info = antigravity_api._transcript_info(s.get('sid', ''), [tp.parents[3]])
+                    if tr_info and (tr_info.get('model_error') or tr_info.get('tool_error') or tr_info.get('waiting_question')):
+                        has_err = True
+            except OSError:
+                pass
+        allow_self_todo = bool(has_reply and not was_question and not has_bg_wait and not has_err)
+        if e.get('harness') == 'antigravity' and e.get('transcript'):
+            from .adapters import antigravity as agy_ad
+            ext_step_id, _ = agy_ad.last_external_message(e.get('transcript', ''))
+            if ext_step_id:
+                s['last_external_step'] = ext_step_id
+        s['question_in_flight'] = False
+        s['last_turn_end'] = time.time()
         jot(journal.close, s, 'done', reply)
+        in_tm = bool(os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'))
+        has_todo_file = bool(ctx.get('seat') and todo.file_of(ctx['seat'], create=False).is_file())
+        if in_tm or store.state('dispatch-queue.json').exists() or has_todo_file:
+            def _after_stop():
+                from . import dispatch
+                dispatch.on_turn_finished(
+                    ctx['seat'],
+                    session_id=ctx.get('session', ''),
+                    allow_self_todo=allow_self_todo,
+                )
+            store.audit(_after_stop)
     r = {'block': out}
     if not out and config.config().get('show_background'):
         line = activity.summary(ctx['seat'], s.get('turn_start', 0))
@@ -1167,18 +1343,54 @@ def on_turn_stop(e, s, ctx):
 
 
 def on_pre_invocation(e, s, ctx):
-    """Antigravity: a new user turn, or the next step of the same turn. A continuation after a stop check
-    counts once; after that the same words start a new turn again."""
-    continuing = s.get('continuing')
+    """Antigravity: a new user turn, an External Agent wakeup, or the next step of the same turn.
+    A continuation after a stop check counts once (within 15s); stale `continuing` never swallows
+    a new user turn or External Agent `agentapi send-message` wakeup."""
+    continuing = bool(s.get('continuing'))
+    cont_at = float(s.get('continuing_at') or 0.0)
     s['continuing'] = False
+    s['continuing_at'] = 0.0
+    if continuing and cont_at and (time.time() - cont_at > 15.0):
+        continuing = False
     if e.get('checkpoint') and e['checkpoint'] != s.get('checkpoint_seen'):
         if s.get('checkpoint_seen') is not None or s.get('base_at'):
             s['compacted_at'] = time.time()  # the history was compacted: give the base picture again
         s['checkpoint_seen'] = e['checkpoint']
-    new = e.get('prompt', '') != s.get('prompt', '') or (e.get('invocation', 0) == 0 and not continuing)
+    raw_prompt = e.get('prompt', '')
+    had_prev_prompt = ('last_user_input' in s) or bool(s.get('prompt'))
+    prev_user_input = s['last_user_input'] if 'last_user_input' in s else s.get('prompt', '')
+    prompt_changed = raw_prompt != prev_user_input
+    inv0 = e.get('invocation', 0) == 0
+    ext_marker = None
+    ext_step_id, ext_tr_text = '', ''
+    if inv0 and (not prompt_changed or not had_prev_prompt):
+        from . import dispatch
+        from .adapters import antigravity as agy_ad
+        ext_marker = dispatch.consume_external_wakeup(s.get('sid', ''))
+        ext_step_id, ext_tr_text = agy_ad.last_external_message(e.get('transcript', ''))
+    is_new_ext_step = bool(ext_step_id and ext_step_id != s.get('last_external_step', ''))
+    is_ext_wakeup = bool(inv0 and (not prompt_changed or not had_prev_prompt) and (ext_marker or is_new_ext_step))
+    new = prompt_changed or (inv0 and (not continuing or is_ext_wakeup))
     if new:
+        s['last_user_input'] = raw_prompt
+        if is_ext_wakeup:
+            if ext_step_id:
+                s['last_external_step'] = ext_step_id
+            ext_label = (ext_marker.get('trigger') if ext_marker else '') or ext_tr_text
+            e['external_wakeup'] = True
+            e['external_prompt'] = ext_label
+            e['self_todo_wakeup'] = bool(
+                (ext_marker and ext_marker.get('kind') == 'self_todo')
+                or str(ext_label or '').startswith('【空闲待办接力】')
+            )
+            e['prompt'] = ''
         e['event'] = 'user_turn'
         return on_user_turn(e, s, ctx)
+    if e.get('transcript') and (s.get('external_wakeup_cli') or not s.get('last_external_step')):
+        from .adapters import antigravity as agy_ad
+        step_ext_id, _ = agy_ad.last_external_message(e.get('transcript', ''))
+        if step_ext_id:
+            s['last_external_step'] = step_ext_id
     e['event'] = 'step'
     delivery = session.Delivery(session_budget())
     if s.get('base_at') and s.get('compacted_at', 0) > s['base_at']:  # compacted in the middle of a turn
@@ -1202,6 +1414,7 @@ def on_tool_failure(e, s, ctx):
         s['rule_write_snapshots'].pop(shell_tool_key(e), None)
     if tl['name'] in adapters.QUESTION_TOOLS[e['harness']]:
         s['asked_user'] = True
+        s['question_in_flight'] = False
     elif tl['kind'] == 'shell':
         from . import shell
         extra_reads = builtin.extra_reads()
@@ -1340,6 +1553,34 @@ def run_event(harness, ad, e, started):
         new = not s.get('sid') and event == 'session_start' and e.get('reason') not in ('resume', 'compact')
         s['sid'], s['harness'] = sid, harness
         s.setdefault('cwd', e.get('cwd', ''))
+        if harness == 'antigravity' and os.environ.get('ANTIGRAVITY_LS_ADDRESS'):
+            def _cache_ls():
+                from . import antigravity_api
+                antigravity_api.record_ls_env(session_id=sid)
+            store.audit(_cache_ls)
+        if not agent_id and os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'):
+            pane = os.environ.get('TMUX_PANE', '')
+            if pane:
+                try:
+                    from . import tmux
+                    if s.get('tmux_pane') != pane or not s.get('tmux_window_id'):
+                        matched, wid, _ = tmux.verify_pane_session(pane, sid, harness=harness)
+                        if matched:
+                            s['tmux_pane'] = pane
+                            if wid:
+                                s['tmux_window_id'] = wid
+                    if s.get('tmux_pane') and s.get('tmux_pane') != pane:
+                        _, _, foreign = tmux.verify_pane_session(s['tmux_pane'], sid, harness=harness)
+                        if foreign:
+                            s.pop('tmux_pane', None)
+                            s.pop('tmux_window_id', None)
+                    elif s.get('tmux_pane') == pane:
+                        _, _, foreign = tmux.verify_pane_session(pane, sid, harness=harness)
+                        if foreign:
+                            s.pop('tmux_pane', None)
+                            s.pop('tmux_window_id', None)
+                except Exception:
+                    pass
         if e.get('transcript'):
             s['transcript'] = e['transcript']  # where governance reads what this window said
         adapters.normalize(e)
@@ -1350,6 +1591,7 @@ def run_event(harness, ad, e, started):
                           e.get('turn_id') and e['turn_id'] != s.get('turn_id'))
         if pause and remember_consent:
             begin_turn(e, s)  # `agent-kit on --quote` must still find the user's words
+        policy_rollback_msgs = []
         try:
             if pause == 'project':
                 seats.identify_ephemeral(e, s)
@@ -1357,11 +1599,31 @@ def run_event(harness, ad, e, started):
             else:
                 ctx = context(e, s)
         except seats.RegistryError as exc:
-            if remember_consent and known_session:
-                if not pause:
-                    begin_turn(e, s)
-                session.save_state(state_key, s)
-            return render_registry_failure(ad, e, exc, saved_state=(state_key, s) if known_session else None)
+            pol = store.path('policy.json')
+            tl = e.get('tool') or {}
+            touched_pol = (
+                event == 'after_tool'
+                and 'policy_before' in s
+                and (any(store.rel(p) == 'policy.json' for p in tl.get('paths', []))
+                     or 'policy.json' in tl.get('command', ''))
+                and pol.exists()
+            )
+            recovered = False
+            if touched_pol:
+                policy_rollback_msgs = govern.guard_policy_write(pol, s.pop('policy_before', None))
+                try:
+                    ctx = context(e, s)
+                    recovered = True
+                except seats.RegistryError as exc2:
+                    exc = exc2
+            if not recovered:
+                if remember_consent and known_session:
+                    if not pause:
+                        begin_turn(e, s)
+                    session.save_state(state_key, s)
+                return render_registry_failure(ad, e, exc, saved_state=(state_key, s) if known_session else None)
+        if policy_rollback_msgs:
+            ctx['policy_rollback_msgs'] = list(policy_rollback_msgs)
         for warning in config.policy_warnings():
             if session.once(s, 'policy:' + warning):
                 session.queue(s, warning)

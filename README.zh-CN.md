@@ -38,17 +38,18 @@ git clone https://github.com/zwboss/agent-kit ~/.agent-kit-src
 
 - **1 级（单窗口）**适合初次使用（Tier 0）。各窗口自理记忆和待办。
 - **2 级（总控 + 工作窗口）**由总控制定规范与规则、登记工作范围，工作窗口直接向总控汇报。
-- **3 级（总控 + 业务主管 + 工作窗口）**可设置「榜单主管」「Agent 主管」等领域席位。临时工作窗口仍可直接挂在总控下。
+- **3 级（总控 + 业务主管 + 工作窗口）**按当前项目的业务线或模块设置主管席位（例如「前端主管」「后端主管」「数据主管」）。临时工作窗口仍可直接挂在总控下。
 
 2 级和 3 级都建议配一个带 `journal` 标签的全局记忆巡检窗口。它每天看日志、做简报、整理过期或有冲突的记忆。也可以暂缓登记，由总控负责每日巡检。
 
 每个窗口都可以自取显示名，比如用「CEO / CEO 助理」「总控窗口 / 记忆巡检窗口」，也可以起「整理助手」这样的名字。在命令里用 `agent-kit seat list` 显示的窗口标识来定位窗口。
 
 - 在选定的总控窗口中运行 `agent-kit seat governance --name "CEO" --quote "<确认设为总控窗口的用户原话>"`。
-- 在 Antigravity 中，可以在同一个工作区打开独立的侧栏对话。由总控运行 `agent-kit seat new ceo-assistant --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal --session <conversation-id>`。登记主管时，另开一个对话并运行 `agent-kit seat new ranklist-lead --lead --name "榜单主管" --session <conversation-id>`。已有命名席位可用 `agent-kit seat admit name:<席位名> --session <conversation-id>` 绑定，发送下一条消息时生效。
+- 在 Antigravity 中，可以在同一个工作区打开独立的侧栏对话。由总控运行 `agent-kit seat new ceo-assistant --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal --session <conversation-id>`。登记主管时，另开一个对话并运行 `agent-kit seat new backend-lead --lead --name "后端主管" --session <conversation-id>`（在 CLI + tmux 中还会自动打开同名 tmux 窗口并运行 `agy --conversation <conversation-id>`，可加 `--task "<初始任务>"` 立即执行，或 `--no-tmux` 跳过开窗）。已有命名席位可用 `agent-kit seat admit name:<席位名> --session <conversation-id>` 绑定，发送下一条消息时生效。
 - 在 Claude Code 或 Codex 中，由总控运行 `agent-kit seat new memory-review --name "CEO 助理" --duty "每日看日志整理记忆并提优化建议" --tags journal` 获取启动命令，Codex 加 `--harness codex`。登记已有窗口用 `agent-kit seat admit <窗口> --tags journal`，可同时设置 `--name` 和 `--duty`。
 - 已登记的窗口可以用 `agent-kit seat admit <窗口标识> --name "<新显示名>"` 改名。
-- 总控可用 `agent-kit seat new ranklist-lead --lead --name "榜单主管"` 新建主管，或用 `agent-kit seat admit <窗口> --lead` 任命已有窗口。可选 `--scope <目录>` 限制写入范围。用 `seat new <工作窗口> --parent <主管>` 或 `seat admit <工作窗口> --parent <主管>` 登记下属。已登记的工作窗口由总控用 `seat move <工作窗口> --parent <主管|governance>` 迁移。用 `agent-kit seat list --tree` 查看席位关系。
+- 总控可用 `agent-kit seat new backend-lead --lead --name "后端主管"` 新建主管，或用 `agent-kit seat admit <窗口> --lead` 任命已有窗口。可选 `--scope <目录>` 限制写入范围。用 `seat new <工作窗口> --parent <主管>` 或 `seat admit <工作窗口> --parent <主管>` 登记下属。已登记的工作窗口由总控用 `seat move <工作窗口> --parent <主管|governance>` 迁移。用 `agent-kit seat list --tree` 查看席位关系，在 CLI + tmux 中可用 `agent-kit org` 打开可鼠标点击切窗的协作图（支持 `--popup` / `--sidebar` / `--install-tmux`）。
+- 跨席位双向沟通默认均为被动投递：向下用 `agent-kit tell <席位> "<内容>"`，向上用 `agent-kit propose "<内容>"`（不打断对方）；需要主动状态感知唤醒时，向下用 `agent-kit dispatch <席位> "<任务>"`（或 `tell --now`），向上用 `agent-kit propose "<内容>" --wakeup [--reply-to <N-xxxx>]`：对方空闲即刻唤醒，运行中自动排队待空闲后合并唤醒，并内置三条防乒乓护栏（单条仅唤醒一次且关单回执绝不反向唤醒、默认 `max_hops=3` 跳数上限降级告警、同对席位默认 30s 冷却合并）。
 
 在 Claude Code 中用 `/agent-kit:setup` 可以逐步配置，也可以直接请 agent 引导。随时可用 `agent-kit setup --skip` 跳过引导。
 

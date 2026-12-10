@@ -21,7 +21,7 @@ AUTO_EXPIRED = 'reason:auto-expired'
 EXPIRABLE_KINDS = ('error', 'unapproved')
 BLOCKING = ('admit', 'selfcheck')
 LEAVES = {
-    'admit': ['seat'], 'admit-review': ['seat'],
+    'admit': ['seat', 'reason'], 'admit-review': ['seat', 'reason'],
     'proposal': ['memory', 'norm', 'skill', 'reason'],
     'error': ['memory', 'norm', 'reason'],
     'escalate': ['memory', 'norm', 'reason'],
@@ -44,7 +44,7 @@ def inbox():
 
 
 def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', target=None, origin=None,
-        fingerprint='', command_digests=()):
+        fingerprint='', command_digests=(), reply_to=''):
     """New inbox item; with `dedupe`, an open item with the same key is reused instead."""
     reg = seats.registry()
     origin = seats.domain(seat, session, reg) if origin is None else origin
@@ -111,6 +111,8 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
         item = dict(id=iid, kind=kind, text=text[:1500], seat=seat, project=project, ref=ref, dedupe=dedupe,
                     created=store.now(), created_unix=time.time(), status='open', blocking=kind in BLOCKING,
                     origin_domain=origin, requested_scope=requested, handler=route)
+        if reply_to:
+            item['reply_to'] = reply_to
         if fingerprint:
             item['fingerprint'] = fingerprint
             if kind == 'unapproved':
@@ -121,7 +123,38 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
         receiver = (seats.reviewer(reg) if route == 'review' else seats.lead_of(route, reg)) or seats.governance_of(reg)
         if receiver:
             push(receiver, t('inbox.notify', id=iid, kind=kind, text=text[:200]))
+        if kind in BLOCKING:
+            def _wake_blocking():
+                from . import dispatch
+                dispatch.wake_upstream(iid, source_seat=seat, reply_to=reply_to, auto_open=False)
+            store.audit(_wake_blocking)
     return iid
+
+
+def close_orphaned_admits(seat, *, who='governance'):
+    """Auto-close open admit/admit-review inbox items left behind when `seat` is dropped."""
+    path = store.path(*INBOX)
+    if not seat or not path.exists():
+        return []
+    closed_ids = []
+    now = time.time()
+    with store.update_json(path) as d:
+        for item in d.get('items', []):
+            if item.get('status') != 'open' or item.get('kind') not in ('admit', 'admit-review'):
+                continue
+            if item.get('seat') == seat or item.get('ref') == seat:
+                item.update(
+                    status='closed',
+                    left='reason:seat-dropped',
+                    note=f'seat dropped: {seat}',
+                    closed=store.now(),
+                    closed_unix=now,
+                    by=who or 'governance',
+                )
+                closed_ids.append(item['id'])
+    if closed_ids:
+        store.commit(f'inbox: auto-close dropped seat admit ({", ".join(closed_ids)})', who or 'governance', [path])
+    return closed_ids
 
 
 def reassign_retired_domains(domains):
@@ -197,8 +230,9 @@ def close(iid, left, note='', who='governance', *, actor=None):
         lead = seats.lead_domain(*actor) if actor else ''
         if not seats.is_governance(done['seat']) and (not lead or
                 seats.authorize(*actor, 'tell', done['seat'])):
+            closer = (actor[0] if actor and actor[0] else (seats.governance() if who == 'governance' else who)) or 'system'
             tell(done['seat'], t('seatbox.closed', id=iid, kind=done['kind'], left=left, note=note[:200]),
-                 ref=iid, actor=actor if lead else None)
+                 ref=iid, actor=actor if lead else None, sender=closer)
     return ''
 
 
@@ -366,7 +400,73 @@ def for_review(item):
     return item['kind'] in REVIEW_KINDS or (item['kind'] == 'proposal' and item.get('text', '').startswith('[memory]'))
 
 
-def tell(seat, text, ref='', *, actor=None):
+NOTICE_SEQ = 'notice-seq.json'
+NOTICE_HISTORY = 'notice-history.json'
+
+
+def _next_notice_id(seatbox_next=1):
+    """Allocate a globally monotonic N-xxxx notice ID across all seats (backward-compatible)."""
+    seq_path = store.state(NOTICE_SEQ)
+    with store.update_json(seq_path, within=store.state()) as seq:
+        cur = int(seq.get('next') or 0)
+        if cur <= 0:
+            floor = max(1, int(seatbox_next or 1))
+            seats_root = store.path('seats')
+            if seats_root.is_dir():
+                for box_file in seats_root.glob('*/inbox.json'):
+                    try:
+                        b = store.read_json(box_file, {})
+                        floor = max(floor, int(b.get('next') or 1))
+                    except (OSError, ValueError, TypeError):
+                        pass
+            cur = floor
+        else:
+            cur = max(cur, int(seatbox_next or 1))
+        mid = f'N-{cur:04d}'
+        seq['next'] = cur + 1
+        return mid, cur + 1
+
+
+def _record_delivered_history(seat, notices):
+    if not notices:
+        return
+    now = time.time()
+    cutoff = now - 7 * 86400
+    hist_path = store.state(NOTICE_HISTORY)
+    try:
+        with store.update_json(hist_path, within=store.state()) as h:
+            items = [x for x in (h.get('items') or []) if isinstance(x, dict) and float(x.get('delivered_unix') or 0) >= cutoff]
+            for m in notices:
+                items.append({
+                    'id': m.get('id', ''),
+                    'kind': m.get('kind', 'notice'),
+                    'from': m.get('from', ''),
+                    'to': seat,
+                    'text': str(m.get('text', ''))[:240],
+                    'ref': m.get('ref', ''),
+                    'created': m.get('created', ''),
+                    'created_unix': float(m.get('created_unix') or now),
+                    'delivered_at': store.now(),
+                    'delivered_unix': now,
+                })
+            h['items'] = items[-200:]
+    except OSError:
+        pass
+
+
+def recent_delivered_notices(window_seconds=86400, *, now=None):
+    """Return delivered notices recorded within the last `window_seconds` (newest last)."""
+    now = time.time() if now is None else float(now)
+    cutoff = now - window_seconds
+    data = store.read_json(store.state(NOTICE_HISTORY), {})
+    out = []
+    for it in (data.get('items') or []):
+        if isinstance(it, dict) and float(it.get('delivered_unix') or it.get('created_unix') or 0) >= cutoff:
+            out.append(dict(it))
+    return out
+
+
+def tell(seat, text, ref='', *, actor=None, kind='notice', sender=None):
     """A line for a seat, shown in its context at its next message (never typed into its window)."""
     from . import activity
     reg = seats.registry()
@@ -374,16 +474,22 @@ def tell(seat, text, ref='', *, actor=None):
     global_notice = actor is None or seats.authorize_actor(actor, 'hierarchy', reg=reg) or not seats.governance_of(reg)
     bound = reg['seats'].get(seat, {}).get('lead_sessions', [])
     domain_id, epoch = seats.membership(seat, next(iter(bound), ''), reg)
+    if sender is not None:
+        sender_id = sender
+    elif isinstance(actor, (tuple, list)) and actor and actor[0]:
+        sender_id = actor[0]
+    else:
+        sender_id = 'system'
     p = seatbox(seat)
     with store.update_json(p, within=p.parent) as d:
         d.setdefault('next', 1)
         d.setdefault('items', [])
-        mid = f"N-{d['next']:04d}"
-        d['next'] += 1
-        d['items'].append(dict(id=mid, kind='notice', text=text[:1500], ref=ref, created=store.now(),
+        mid, next_seq = _next_notice_id(d['next'])
+        d['next'] = max(int(d['next']), next_seq)
+        d['items'].append(dict(id=mid, kind=kind, text=text[:1500], ref=ref, created=store.now(),
                                created_unix=time.time(), delivered=False, global_notice=global_notice,
-                               domain=domain_id, domain_epoch=epoch))
-    activity.log(seat, 'notice', text[:300], membership=(domain_id, epoch))
+                               domain=domain_id, domain_epoch=epoch, **{'from': sender_id}))
+    activity.log(seat, 'dispatch' if kind == 'dispatch' else 'notice', text[:300], membership=(domain_id, epoch))
     return mid
 
 
@@ -414,6 +520,8 @@ def deliver(seat, limit=2000, *, format_messages=None, session_id=''):
             out.append(dict(it))
         waiting = [x for x in d.get('items', []) if not x.get('delivered')]
         d['items'] = waiting  # what was given is dropped; nothing waiting is ever cut
+    if out:
+        _record_delivered_history(seat, out)
     return out
 
 
@@ -712,8 +820,10 @@ def protected_part(pol):
 
 def guard_policy_write(path, before=None):
     """After policy.json was written: protected parts may change only under a fresh user grant; otherwise
-    they are put back from what the file held before this write (else the last committed version). Returns
-    feedback lines; a file that does not parse is reported and left for the writer to fix."""
+    they are put back from what the file held before this write (else the last committed version). Also
+    validates seat registry integrity against the new policy and rolls back on RegistryError so a bad
+    policy edit cannot lock out all windows. Returns feedback lines; a file that does not parse is
+    reported and left for the writer to fix."""
     p = Path(path)
     if p.resolve() != store.path('policy.json').resolve():
         return []
@@ -725,22 +835,34 @@ def guard_policy_write(path, before=None):
         old = config.decode_policy(before) if before is not None else config.committed_policy()
     except ValueError:
         old = config.committed_policy()
-    if protected_part(new) == protected_part(old) or granted():
-        return policy_problems(new)
-    for k in PROTECTED_KEYS:
-        if k in old:
-            new[k] = old[k]
+    msgs = []
+    if protected_part(new) != protected_part(old) and not granted():
+        for k in PROTECTED_KEYS:
+            if k in old:
+                new[k] = old[k]
+            else:
+                new.pop(k, None)
+        overrides = new.get('rule_overrides')
+        ov = {k: v for k, v in overrides.items() if not k.startswith('AK-')} if isinstance(overrides, dict) else {}
+        ov.update(protected_part(old)['builtin_overrides'])
+        if ov:
+            new['rule_overrides'] = ov
         else:
-            new.pop(k, None)
-    overrides = new.get('rule_overrides')
-    ov = {k: v for k, v in overrides.items() if not k.startswith('AK-')} if isinstance(overrides, dict) else {}
-    ov.update(protected_part(old)['builtin_overrides'])
-    if ov:
-        new['rule_overrides'] = ov
-    else:
-        new.pop('rule_overrides', None)
-    store.write_json(p, new)
-    return [t('policy.protected')] + policy_problems(new)
+            new.pop('rule_overrides', None)
+        store.write_json(p, new)
+        msgs.append(t('policy.protected'))
+    config._cache.clear()
+    from . import seats
+    try:
+        seats.registry(cache_import=False)
+    except seats.RegistryError as exc:
+        if before is not None:
+            store.write_text(p, before)
+        else:
+            store.write_json(p, old)
+        config._cache.clear()
+        return msgs + [t('policy.registry-invalid', err=str(exc))]
+    return msgs + policy_problems(new)
 
 
 def policy_problems(pol):

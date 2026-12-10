@@ -338,11 +338,11 @@ def agent_kit_sub(c):
 GOVERNANCE_CMDS = {('seat', 'admit'), ('seat', 'drop'), ('seat', 'rename'), ('seat', 'duty'), ('seat', 'governance'), ('seat', 'approve'),
                    ('seat', 'new'), ('seat', 'move'), ('seat', 'demote'), ('seat', 'flatten'),
                    ('inbox', 'close'), ('inbox', 'escalate'), ('grant',), ('norms', 'render'), ('error', 'classify'),
-                   ('import-memory',), ('tell',), ('transcript',), ('memory', 'promote'), ('memory', 'confirm'),
+                   ('import-memory',), ('tell',), ('dispatch',), ('transcript',), ('memory', 'promote'), ('memory', 'confirm'),
                    ('memory', 'reject'), ('todo', 'assign'), ('todo', 'approve'), ('todo', 'revoke'), ('rules', 'try'), ('init',),
                    ('uninstall',), ('refresh-claude-hooks',), ('daily',)}
 WORK_CMDS = {('propose',), ('error', 'report'), ('seat', 'propose-duty'), ('status',), ('doctor',),
-             ('activity',), ('watch',), ('journal',)}
+             ('activity',), ('watch',), ('journal',), ('org',)}
 
 
 def delegated_cmd(c, ctx):
@@ -360,18 +360,45 @@ def delegated_cmd(c, ctx):
     if sub == ['rules', 'try']:
         return bool(seats.domain(*actor, reg=reg))
     if sub[:1] == ['transcript'] and len(words) > 1:
-        return seats.authorize(*actor, 'history_target', cli.resolve_seat(words[1]), reg=reg)
+        return seats.authorize(*actor, 'history_target', cli.resolve_seat(words[1], reg=reg), reg=reg)
     if sub in (['inbox', 'close'], ['inbox', 'escalate']) and len(words) > 2:
         action = 'inbox_handle' if sub[1] == 'close' else 'inbox_escalate'
         return any(x['id'] == words[2] and govern.allowed(actor, x, action, reg) for x in govern.inbox()['items'])
     if sub == ['error', 'classify'] and len(words) > 2:
         return govern.error_visible(actor, words[2], 'inbox_handle')
-    if sub[:1] == ['tell'] and len(words) > 1:
-        return seats.authorize(*actor, 'tell', cli.resolve_seat(words[1]), reg=reg)
+    if sub[:1] in (['tell'], ['dispatch']):
+        if sub[:1] == ['dispatch'] and '--status' in c.argv and not any(
+                f in c.argv for f in ('--drain', '--watch-queue')):
+            return bool(seats.lead_domain(*actor, reg=reg))
+        value_flags = {'--trigger', '--cwd', '--harness', '--poll', '--max-seconds', '--reply-to'}
+        pos = []
+        idx = c.argv.index(sub[0], 1) + 1
+        end_opts = False
+        while idx < len(c.argv):
+            arg = c.argv[idx]
+            if end_opts:
+                pos.append(arg)
+                idx += 1
+                continue
+            if arg == '--':
+                end_opts = True
+                idx += 1
+                continue
+            if arg in value_flags:
+                idx += 2
+                continue
+            if arg.startswith('-'):
+                idx += 1
+                continue
+            pos.append(arg)
+            idx += 1
+        if pos:
+            return seats.authorize(*actor, 'tell', cli.resolve_seat(pos[0], reg=reg), reg=reg)
+        return False
     if sub == ['todo', 'assign'] and len(words) > 2:
-        return seats.authorize(*actor, 'assign', cli.resolve_seat(words[2]), reg=reg)
+        return seats.authorize(*actor, 'assign', cli.resolve_seat(words[2], reg=reg), reg=reg)
     if sub in (['seat', 'admit'], ['seat', 'new'], ['seat', 'duty']) and len(words) > 2 and '--lead' not in c.argv:
-        target = ('name:' + words[2].removeprefix('name:') if sub[1] == 'new' else cli.resolve_seat(words[2]))
+        target = ('name:' + words[2].removeprefix('name:') if sub[1] == 'new' else cli.resolve_seat(words[2], reg=reg))
         return seats.authorize(*actor, 'manage_child' if sub[1] == 'duty' else 'admit_child', target, reg=reg)
     return False
 
@@ -1063,7 +1090,8 @@ def last_reply_paragraph(reply):
 
 
 def dangling_question(e, ctx):
-    if (ctx.get('state') or {}).get('asked_user'):
+    st = ctx.get('state') or {}
+    if st.get('asked_user') or st.get('external_wakeup_cli'):
         return None
     paragraph = last_reply_paragraph(e.get('reply') or '')
     if paragraph.lstrip().startswith('>'):
@@ -1276,15 +1304,29 @@ def norm_landing_guide(e, ctx):
         return norm_landing_message(ctx, norm_landing_role(ctx))
 
 
+def _edited_norms(st):
+    edits = st.get('edits') or {}
+    if not isinstance(edits, dict):
+        return False
+    return any(Path(str(p)).name == 'norms.md' and bool(n) for p, n in edits.items())
+
+
 def rule_landed(e, ctx):
     st = ctx.get('state') or {}
+    reply = e.get('reply', '') or ''
+    if re.search(r'不用落到文件|not a standing rule|already covered by', reply, re.I):
+        return None
+    # Direct norms.md edits always require a Hook guard or an explicit HOOK_INFEASIBLE explanation,
+    # even when the user replied with a short affirmative without explicit norm-landing keywords.
+    if _edited_norms(st) and not st.get('touched_rule') and not HOOK_INFEASIBLE.search(reply):
+        return t('rule.rule-landed-hook-first')
     said = st.get('prompt') or e.get('prompt') or ''
     said = re.sub(r'<[a-z-]+[^>]*>.*?</[a-z-]+>', ' ', said, flags=re.S)
     if not said.strip() or said.lstrip().startswith('<'):
         return None
     explicit = norm_landing_request(said)
     word = explicit or (len(said) <= 600 and fuzzy_standing_instruction(said, self_test=ctx.get('self_test')))
-    if not word or re.search(r'不用落到文件|not a standing rule|already covered by', e.get('reply', ''), re.I):
+    if not word:
         return None
     if explicit:
         role = norm_landing_role(ctx)
@@ -1292,7 +1334,7 @@ def rule_landed(e, ctx):
             return t('rule.rule-landed-work', guide=norm_landing_message(ctx, role))
         if not (st.get('touched_durable') or st.get('proposed')):
             return norm_landing_message(ctx, role)
-        if not st.get('touched_rule') and not HOOK_INFEASIBLE.search(e.get('reply') or ''):
+        if not st.get('touched_rule') and not HOOK_INFEASIBLE.search(reply):
             return t('rule.rule-landed-hook-first')
     elif not (st.get('touched_durable') or st.get('proposed')):
         return t('rule.rule-landed', word=word)
@@ -1477,7 +1519,13 @@ RULES = [
                   ({'event': 'turn_stop', 'tier': 1, 'governance': False, 'reply': 'Done.',
                     'state': {'prompt': '把这个落成规范', 'proposed': True, 'touched_rule': True}}, 'pass'),
                   ({'event': 'turn_stop', 'reply': 'This cannot be checked mechanically.',
-                    'state': {'prompt': '把这个落成规范', 'touched_durable': True}}, 'pass')]),
+                    'state': {'prompt': '把这个落成规范', 'touched_durable': True}}, 'pass'),
+                  ({'event': 'turn_stop', 'reply': '好的，已更新 norms.md。',
+                    'state': {'prompt': '好的', 'edits': {'/tmp/norms.md': 1}}}, 'block'),
+                  ({'event': 'turn_stop', 'reply': '已同步更新 Hook 守卫和 norms.md。',
+                    'state': {'prompt': '好的', 'edits': {'/tmp/norms.md': 1}, 'touched_rule': True}}, 'pass'),
+                  ({'event': 'turn_stop', 'reply': '无法用 Hook 校验，因此只更新了 norms.md。',
+                    'state': {'prompt': '好的', 'edits': {'/tmp/norms.md': 1}}}, 'pass')]),
     Rule('AK-reply-language', ['turn_stop'], reply_language, fields=F(
         reversible='yes', evidence='final replies drifted to English after long autonomous work',
         detect='share of CJK letters in the final reply, code, paths and identifiers left out'),

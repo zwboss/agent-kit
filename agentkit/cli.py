@@ -12,8 +12,23 @@ from . import __version__, config, govern, memory, norms, rules, seats, store, t
 from .i18n import scope_policy_lines, t
 
 
+def _match_display_name(label_text, reg):
+    matches = [s for s, entry in (reg.get('seats') or {}).items()
+               if isinstance(entry, dict) and entry.get('name') == label_text]
+    if not matches:
+        matches = [s for s, entry in (reg.get('pending') or {}).items()
+                   if isinstance(entry, dict) and entry.get('name') == label_text]
+    return matches[0] if len(matches) == 1 else ''
+
+
 def resolve_seat(text, reg=None):
     if ':' in text and not os.path.exists(text):
+        if text.startswith('name:'):
+            reg = seats.registry() if reg is None else reg
+            if text not in (reg.get('seats') or {}) and text not in (reg.get('pending') or {}):
+                by_name = _match_display_name(text[5:], reg)
+                if by_name:
+                    return by_name
         return text
     if os.path.isdir(os.path.expanduser(text)):
         return f'dir:{seats.project_root(os.path.expanduser(text))}' 
@@ -22,6 +37,9 @@ def resolve_seat(text, reg=None):
         kind, _, key = s.partition(':')
         if (kind == 'name' and key == text) or (kind == 'dir' and os.path.basename(key) == text):
             return s
+    by_name = _match_display_name(text, reg)
+    if by_name:
+        return by_name
     return f'name:{text}'
 
 
@@ -210,8 +228,42 @@ def cmd_propose(a):
             target = 'global'
     elif a.kind in ('rule', 'policy') or (a.kind == 'norm' and a.target != 'domain'):
         target = 'global'
+    reply_to = getattr(a, 'reply_to', '') or ''
     iid = govern.add(kind, f'[{kind_name}] {a.text}', me, seats.project_root(os.getcwd()), session=sid,
-                     target=target, ref=peer if kind == 'crossseat' else '')
+                     target=target, ref=peer if kind == 'crossseat' else '', reply_to=reply_to)
+    if getattr(a, 'wakeup', False):
+        from . import dispatch
+        res = dispatch.wake_upstream(
+            iid,
+            source_seat=me,
+            reply_to=reply_to,
+            trigger=getattr(a, 'trigger', '') or '',
+            auto_open=bool(getattr(a, 'auto_open', False)),
+        )
+        if getattr(a, 'json', False):
+            print(json.dumps(res, ensure_ascii=False, indent=1))
+            return 0
+        seat_label = seats.label(res['seat']) if res.get('seat') else '-'
+        act = res.get('action')
+        if act == 'woken':
+            print(t('propose.woken', id=iid, seat=seat_label, window=res['window'], state=res.get('run_state', '')))
+        elif act == 'launched':
+            print(t('propose.launched', id=iid, seat=seat_label, window=res['window']))
+        elif act == 'queued':
+            print(t('propose.queued', id=iid, seat=seat_label, state=res.get('run_state', '')))
+        elif act == 'cooldown':
+            print(t('propose.cooldown', id=iid, seat=seat_label, sec=res.get('cooldown_remaining', 0)))
+        elif act == 'degraded-max-hops':
+            print(t('propose.degraded-max-hops', id=iid, seat=seat_label, chain=res.get('chain_id', iid),
+                    hops=res.get('hops', 0), max_hops=res.get('max_hops', dispatch.DEFAULT_MAX_HOPS)))
+        elif act == 'already-woken':
+            print(t('propose.already-woken', id=iid))
+        else:
+            print(t('propose.no-window', id=iid, seat=seat_label))
+        return 0
+    if getattr(a, 'json', False):
+        print(json.dumps({'id': iid, 'reply_to': reply_to, 'action': 'passive'}, ensure_ascii=False, indent=1))
+        return 0
     print(t('cli.proposed', id=iid))
     return 0
 
@@ -387,10 +439,53 @@ def cmd_seat(a, bootstrap=False, *, reg=None):
                     replace=resolve_seat(a.replace) if a.replace else '', adopt=tuple(map(resolve_seat, adopt)))
         if a.action == 'admit':
             govern_close_admit(seat, actor)
+        task_id = ''
+        if getattr(a, 'task', ''):
+            task_id = govern.tell(seat, a.task, actor=actor, kind='dispatch')
         if a.session and seat.startswith('name:'):
             print(t('seat.bound-session', seat=seats.label(seat), sid=a.session))
+        should_open_tmux = (
+            a.action == 'new'
+            and not getattr(a, 'no_tmux', False)
+            and (
+                getattr(a, 'tmux', False)
+                or bool(a.session)
+                or (a.harness or '').lower() == 'antigravity'
+                or (not a.harness and bool(os.environ.get('ANTIGRAVITY_AGENT') or os.environ.get('ANTIGRAVITY_CONVERSATION_ID')))
+            )
+        )
+        opened_tmux = False
+        if should_open_tmux:
+            from . import antigravity_api, tmux
+            if tmux.in_tmux():
+                fresh_reg = seats.registry(cache_import=False)
+                init_prompt = ''
+                if getattr(a, 'task', ''):
+                    init_prompt = (f'请查收收件箱任务 {task_id} 并按要求执行'
+                                   if len(a.task) > 280 else f'请查收收件箱任务 {task_id} 并按要求执行：{a.task}')
+                res = tmux.open_seat_window(
+                    seat,
+                    fresh_reg,
+                    session_id=a.session or '',
+                    cwd=getattr(a, 'cwd', '') or '',
+                    harness=a.harness or '',
+                    prompt=init_prompt,
+                    focus=bool(getattr(a, 'focus', False)),
+                )
+                if res.get('ok'):
+                    opened_tmux = True
+                    key = 'seat.tmux-existing' if res.get('action') == 'existing' else 'seat.tmux-opened'
+                    print(t(key, window=res['window_name'], index=res['window_index'], cmd=res.get('command', '')))
+                    try:
+                        snap = antigravity_api.collect_org_snapshot(include_tmux=True)
+                        tmux.sync_status_badges(snap)
+                    except Exception:
+                        pass
+                else:
+                    print(t('seat.tmux-failed', err=res.get('error', 'unknown')), file=sys.stderr)
+        if a.session and seat.startswith('name:'):
             return 0
-        if a.action == 'new':
+        if a.action == 'new' and not opened_tmux:
             name = seat.partition(':')[2]
             quoted_name = shlex.quote(name)
             if quoted_name == name:
@@ -840,8 +935,112 @@ def cmd_journal(a):
 
 
 def cmd_tell(a):
+    if getattr(a, 'now', False):
+        return cmd_dispatch(a)
     print(govern.tell(resolve_seat(a.seat), a.text, actor=caller()))
     return 0
+
+
+def cmd_dispatch(a):
+    from . import dispatch
+    if getattr(a, 'watch_queue', False):
+        return dispatch.watch_queue(poll_interval=getattr(a, 'poll', 3.0), max_seconds=getattr(a, 'max_seconds', 3600))
+    if getattr(a, 'drain', False):
+        events = dispatch.drain_queue()
+        if getattr(a, 'json', False):
+            print(json.dumps(events, ensure_ascii=False, indent=1))
+        elif events:
+            for ev in events:
+                ref_id = ev.get('ids') or ev.get('notice_id') or ev.get('item_id') or ''
+                print(f"{ev.get('seat')} {ref_id}: {ev.get('action')}")
+        else:
+            print(t('dispatch.empty'))
+        return 0
+    if getattr(a, 'status', False):
+        items = dispatch.queue_items('queued')
+        if getattr(a, 'json', False):
+            print(json.dumps(items, ensure_ascii=False, indent=1))
+        elif not items:
+            print(t('dispatch.empty'))
+        else:
+            for it in items:
+                ref_id = it.get('notice_id') or it.get('item_id') or ''
+                direction = it.get('direction', 'downstream')
+                print(f"{it['id']} [{direction}] {it['seat']} {ref_id} ({it.get('reason', '')}) {it.get('created', '')[:16]}")
+        return 0
+    if not getattr(a, 'seat', '') or not getattr(a, 'text', ''):
+        raise ValueError('dispatch requires <seat> and <text> (or --status / --drain / --watch-queue)')
+    seat = resolve_seat(a.seat)
+    res = dispatch.dispatch(
+        seat,
+        a.text,
+        actor=caller(),
+        trigger=getattr(a, 'trigger', '') or '',
+        auto_open=not getattr(a, 'no_open', False),
+        cwd=getattr(a, 'cwd', '') or '',
+        harness=getattr(a, 'harness', '') or '',
+        reply_to=getattr(a, 'reply_to', '') or '',
+    )
+    if getattr(a, 'json', False):
+        print(json.dumps(res, ensure_ascii=False, indent=1))
+        return 0
+    label = seats.label(seat)
+    act = res.get('action')
+    if act == 'woken':
+        print(t('dispatch.woken', id=res['notice_id'], seat=label, window=res['window'], state=res.get('run_state', '')))
+    elif act == 'launched':
+        print(t('dispatch.launched', id=res['notice_id'], seat=label, window=res['window']))
+    elif act == 'queued':
+        print(t('dispatch.queued', id=res['notice_id'], seat=label, state=res.get('run_state', '')))
+    elif act == 'cooldown':
+        print(t('dispatch.cooldown', id=res['notice_id'], seat=label, sec=res.get('cooldown_remaining', 0)))
+    elif act == 'degraded-max-hops':
+        print(t('dispatch.degraded-max-hops', id=res['notice_id'], seat=label, chain=res.get('chain_id', res['notice_id']),
+                hops=res.get('hops', 0), max_hops=res.get('max_hops', dispatch.DEFAULT_MAX_HOPS)))
+    elif act == 'already-woken':
+        print(t('dispatch.already-woken', id=res['notice_id']))
+    else:
+        print(t('dispatch.no-window', id=res['notice_id'], seat=label))
+    return 0
+
+
+def cmd_org(a):
+    from . import antigravity_api, org_tui, tmux
+    if a.install_tmux:
+        ok, err = tmux.install_tmux_ui()
+        if not ok:
+            print(t('org.not-in-tmux') if err == 'not inside tmux' else err, file=sys.stderr)
+            return 1
+        snap = antigravity_api.collect_org_snapshot(include_tmux=True)
+        tmux.sync_status_badges(snap)
+        print(t('org.tmux-installed'))
+        return 0
+    if a.sync_tmux:
+        if not tmux.in_tmux():
+            print(t('org.not-in-tmux'), file=sys.stderr)
+            return 1
+        snap = antigravity_api.collect_org_snapshot(include_tmux=True)
+        n = tmux.sync_status_badges(snap)
+        print(t('org.tmux-synced', n=n))
+        return 0
+    if a.popup:
+        return org_tui.launch_popup()
+    if a.follow_sidebar:
+        return org_tui.attach_sidebar_to_active_window(width=a.width)
+    if a.sidebar:
+        mode = 'off' if a.off else ('on' if a.on else 'toggle')
+        return org_tui.launch_sidebar(width=a.width or 34, mode=mode)
+    if a.window:
+        return org_tui.launch_window(focus=not a.background)
+    if a.json:
+        snap = antigravity_api.collect_org_snapshot(include_tmux=True)
+        print(json.dumps(snap, ensure_ascii=False, indent=1))
+        return 0
+    if a.once or (not a.tui and not (sys.stdin.isatty() and sys.stdout.isatty())):
+        snap = antigravity_api.collect_org_snapshot(include_tmux=True)
+        print(org_tui.render_text(snap))
+        return 0
+    return org_tui.run_tui(close_on_select=a.close_on_select, compact=a.compact, refresh_s=a.refresh)
 
 
 def cmd_transcript(a):
@@ -868,6 +1067,13 @@ def run(argv=None):
         harness = argv[argv.index('--harness') + 1] if '--harness' in argv else 'claude'
         from . import hook
         return hook.main(harness)
+    if (os.environ.get('ANTIGRAVITY_LS_ADDRESS')
+            and argv[:1] not in ([], ['help'], ['version'])
+            and not (argv[:1] == ['dispatch'] and '--watch-queue' in argv)
+            and not (argv[:1] == ['init'] and ('--dry-run' in argv or '--plan' in argv))
+            and store.home().exists()):
+        from . import antigravity_api
+        store.audit(antigravity_api.record_ls_env)
     if argv[:2] == ['rules', 'try']:
         return cmd_rules_try(argv[2:])
     ap = argparse.ArgumentParser(prog='agent-kit', description=t('cli.description'))
@@ -902,6 +1108,11 @@ def run(argv=None):
     p.add_argument('--kind', choices=['rule', 'norm', 'policy', 'skill', 'memory', 'crossseat'])
     p.add_argument('--target', choices=['global', 'domain'])
     p.add_argument('--seat', help='recipient of a crossseat proposal')
+    p.add_argument('--wakeup', action='store_true', help='state-aware wakeup of the upstream handler in tmux (queues if busy)')
+    p.add_argument('--reply-to', dest='reply_to', default='', help='link proposal to an upstream dispatch notice ID (e.g. N-0005)')
+    p.add_argument('--trigger', default='', help='with --wakeup: custom short trigger line')
+    p.add_argument('--open', dest='auto_open', action='store_true', help='with --wakeup: allow opening upstream tmux window if unopened')
+    p.add_argument('--json', action='store_true')
     p = sub.add_parser('inbox')
     p.add_argument('action', nargs='?', choices=['list', 'show', 'close', 'escalate'])
     p.add_argument('id', nargs='?')
@@ -932,6 +1143,11 @@ def run(argv=None):
     p.add_argument('--read-scope', dest='read_scope', help='directories outside the scope it takes inputs from')
     p.add_argument('--to', help='rename: the new name')
     p.add_argument('--harness')
+    p.add_argument('--tmux', action='store_true', help='new: open a matching named tmux window')
+    p.add_argument('--no-tmux', dest='no_tmux', action='store_true', help='new: do not open a tmux window')
+    p.add_argument('--focus', action='store_true', help='new: switch focus to the opened tmux window')
+    p.add_argument('--task', '--prompt', dest='task', default='', help='new/admit: initial task dispatched to the seat')
+    p.add_argument('--cwd', default='', help='new: working directory for the tmux window')
     p.add_argument('--quote', default='')
     p = sub.add_parser('grant')
     p.add_argument('quote')
@@ -970,6 +1186,44 @@ def run(argv=None):
     p = sub.add_parser('tell')
     p.add_argument('seat')
     p.add_argument('text')
+    p.add_argument('--now', action='store_true', help='actively dispatch and wake an idle seat (or queue if busy)')
+    p.add_argument('--trigger', default='', help='with --now: short trigger line sent to the idle tmux pane')
+    p.add_argument('--no-open', dest='no_open', action='store_true', help='with --now: do not auto-open a tmux window')
+    p.add_argument('--cwd', default='', help='with --now: working directory if launching a window')
+    p.add_argument('--harness', default='', help='with --now: harness override if launching a window')
+    p.add_argument('--reply-to', dest='reply_to', default='', help='with --now: link dispatch to a prior item ID (e.g. I-0007)')
+    p.add_argument('--json', action='store_true')
+    p = sub.add_parser('dispatch')
+    p.add_argument('seat', nargs='?', default='')
+    p.add_argument('text', nargs='?', default='')
+    p.add_argument('--trigger', default='', help='short trigger line sent to an idle seat tmux pane')
+    p.add_argument('--no-open', dest='no_open', action='store_true', help='do not auto-open a tmux window if unopened')
+    p.add_argument('--cwd', default='', help='working directory if auto-opening a tmux window')
+    p.add_argument('--harness', default='', help='harness override if auto-opening a tmux window')
+    p.add_argument('--reply-to', dest='reply_to', default='', help='link dispatch to a prior item ID (e.g. I-0007) for chain tracking')
+    p.add_argument('--status', action='store_true', help='show queued dispatches waiting for busy seats')
+    p.add_argument('--drain', action='store_true', help='attempt one pass draining queued dispatches')
+    p.add_argument('--watch-queue', dest='watch_queue', action='store_true', help='run single-instance background queue watcher')
+    p.add_argument('--poll', type=float, default=3.0)
+    p.add_argument('--max-seconds', dest='max_seconds', type=int, default=3600)
+    p.add_argument('--json', action='store_true')
+    p = sub.add_parser('org')
+    p.add_argument('--popup', action='store_true', help='open clickable collaboration graph in a tmux popup')
+    p.add_argument('--sidebar', action='store_true', help='toggle persistent compact collaboration graph sidebar across tmux windows')
+    p.add_argument('--on', action='store_true', help='with --sidebar: ensure persistent sidebar is open')
+    p.add_argument('--off', action='store_true', help='with --sidebar: close persistent sidebar and remove follow hook')
+    p.add_argument('--follow-sidebar', dest='follow_sidebar', action='store_true', help='internal tmux hook: attach sidebar to the active window')
+    p.add_argument('--window', action='store_true', help='open or focus a dedicated tmux window for the collaboration graph')
+    p.add_argument('--background', action='store_true', help='with --window: open in background without switching focus')
+    p.add_argument('--tui', action='store_true', help='run interactive curses collaboration graph in current terminal')
+    p.add_argument('--close-on-select', dest='close_on_select', action='store_true', help='exit TUI after switching to a seat window')
+    p.add_argument('--compact', action='store_true', help='compact layout for sidebar pane')
+    p.add_argument('--once', action='store_true', help='print snapshot once as plain text')
+    p.add_argument('--json', action='store_true', help='print raw snapshot JSON')
+    p.add_argument('--sync-tmux', dest='sync_tmux', action='store_true', help='sync live status badges to tmux windows')
+    p.add_argument('--install-tmux', dest='install_tmux', action='store_true', help='configure tmux status badges, prefix+g popup, prefix+G sidebar, and clickable status-right button')
+    p.add_argument('--width', type=int, default=None)
+    p.add_argument('--refresh', type=float, default=2.0)
     p = sub.add_parser('transcript')
     p.add_argument('seat')
     p.add_argument('--tail', type=int, default=40)
@@ -1010,7 +1264,7 @@ def run(argv=None):
     reading = {'doctor': None, 'status': None, 'rules': None, 'norms': ('list', 'check'), 'memory': ('list', 'lint'),
                'todo': ('list', 'lint', 'check'), 'inbox': (None, 'list', 'show'), 'error': (None, 'list'), 'seat': (None, 'list'),
                'activity': None, 'watch': None, 'journal': None, 'transcript': None, 'init': None, 'setup': None,
-               'uninstall': None, 'refresh-claude-hooks': None}
+               'uninstall': None, 'refresh-claude-hooks': None, 'org': None}
     cache_import = a.cmd not in ('setup', 'refresh-claude-hooks') and not (a.cmd == 'init' and (a.plan or a.dry_run))
     try:
         reg = seats.registry(cache_import=cache_import)
@@ -1034,11 +1288,16 @@ def run(argv=None):
             return cmd_inbox(a, reg=partial, recovery=True)
         raise
     governed = bool(seats.governance_of(reg)) or seats.strict()
-    reading_only = a.cmd in reading and (reading[a.cmd] is None or getattr(a, 'action', None) in reading[a.cmd])
+    reading_only = (
+        (a.cmd in reading and (reading[a.cmd] is None or getattr(a, 'action', None) in reading[a.cmd]))
+        or (a.cmd == 'dispatch' and getattr(a, 'status', False))
+    )
     needs_session = (not reading_only or a.cmd in ('daily', 'journal', 'activity', 'watch', 'transcript', 'uninstall',
                                                   'refresh-claude-hooks')
                      or a.cmd in ('setup', 'todo', 'rules') and a.action in ('done', 'skipped', 'pending', 'check', 'test')
                      or a.cmd == 'init' and not (a.plan or a.dry_run))
+    if a.cmd == 'dispatch' and (getattr(a, 'watch_queue', False) or getattr(a, 'drain', False)):
+        needs_session = False
     bootstrap = False
     if needs_session and harness_context() and (governed or a.cmd not in ('init', 'setup')) and not caller_seat():
         bootstrap = (not governed and a.cmd == 'seat' and a.action == 'governance'
@@ -1090,6 +1349,10 @@ def run(argv=None):
         return 1 if err else 0
     if a.cmd == 'tell':
         return cmd_tell(a)
+    if a.cmd == 'dispatch':
+        return cmd_dispatch(a)
+    if a.cmd == 'org':
+        return cmd_org(a)
     if a.cmd == 'transcript':
         return cmd_transcript(a)
     if a.cmd == 'journal':

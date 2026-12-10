@@ -57,12 +57,16 @@
    "(?m)(?:^|(?<=[。！？.!?，,；;]))[ \\t]*(?:[-+*][ \\t]+)?(?:\\*\\*|__)?(?:(?:want me to|would you like me to|do you want me to|let me know if you(?:['’]d| would) like)\\b(?:[^.!?。！？\\n]|\\.(?=\\w))*[.!?。！？]?|should I\\b(?:[^.!?。！？\\n]|\\.(?=\\w))*[?？])"
   ],
   "background_wait_tools": [
-   "^Monitor$"
+   "^Monitor$",
+   "^schedule$"
   ],
   "background_wait_commands": [
    "^codex-task\\s+wait(?:\\s|$)",
    "^codex-task\\s+start\\b.*\\s--watch(?:\\s|$)",
-   "^gh\\s+run\\s+watch(?:\\s|$)"
+   "^gh\\s+run\\s+watch(?:\\s|$)",
+   "^agent-kit\\s+dispatch\\b(?!.*\\s--status(?:\\s|$))(?:\\s|$)",
+   "^agent-kit\\s+propose\\b.*\\s--wakeup(?:\\s|$)",
+   "^agent-kit\\s+tell\\b.*\\s--now(?:\\s|$)"
   ],
   "ci_wait_commands": [
    "^gh\\s+run\\s+watch\\b(?!.*\\s--exit-status=false(?:\\s|$)).*\\s--exit-status(?:=true)?(?:\\s|$)",
