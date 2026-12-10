@@ -615,15 +615,43 @@
     resetBtn.classList.toggle('hidden', !isFree);
 
     if (isFree) {
+      const domainById = new Map((g.domains || []).map(d => [d.id, d]));
       let maxBottom = 16;
       for (const box of Object.values(state.customLayout)) {
         if (box) maxBottom = Math.max(maxBottom, (box.y || 0) + (box.h || 56));
       }
       let nextY = maxBottom + 16;
+      let layoutAdded = false;
       const cardsHtml = (g.seats || []).map(seat => {
         if (!state.customLayout[seat.id]) {
-          state.customLayout[seat.id] = { x: 16, y: snap(nextY), w: 230, h: 56 };
-          nextY += 72;
+          layoutAdded = true;
+          let placed = null;
+          if (seat.role === 'work' && seat.domainId) {
+            const domain = domainById.get(seat.domainId);
+            const siblingBoxes = (domain?.childSeatIds || [])
+              .filter(id => id !== seat.id && state.customLayout[id])
+              .map(id => state.customLayout[id]);
+            const leadBox = domain?.leadSeatId ? state.customLayout[domain.leadSeatId] : null;
+            const anchors = siblingBoxes.length ? siblingBoxes : (leadBox ? [leadBox] : []);
+            if (anchors.length) {
+              const lowest = anchors.reduce((a, b) => ((b.y + (b.h || 56)) > (a.y + (a.h || 56)) ? b : a));
+              const w = lowest.w || 230;
+              const h = lowest.h || 56;
+              const x = siblingBoxes.length ? lowest.x : snap(lowest.x + 16);
+              const y = snap(lowest.y + h + 8);
+              const shift = snap(h + 8);
+              for (const box of Object.values(state.customLayout)) {
+                if (!box) continue;
+                const overlapsX = box.x < x + w + 24 && (box.x + (box.w || 230)) > x - 24;
+                if (overlapsX && box.y >= y - 4) box.y = snap(box.y + shift);
+              }
+              placed = { x, y, w, h };
+              maxBottom = Math.max(maxBottom, y + h);
+              nextY = Math.max(nextY, maxBottom + 16);
+            }
+          }
+          state.customLayout[seat.id] = placed || { x: 16, y: snap(nextY), w: 230, h: 56 };
+          if (!placed) nextY += 72;
         }
         const box = state.customLayout[seat.id];
         return renderSeatCard(seat).replace(
@@ -631,6 +659,7 @@
           `data-testid="seat-card" style="left:${box.x}px;top:${box.y}px;width:${box.w}px;min-height:${box.h}px;">`
         );
       }).join('');
+      if (layoutAdded) savePrefs();
       $('org-layers').innerHTML = cardsHtml;
       updateFreeCanvasBounds();
       $('map-collab-strip').classList.add('hidden');
