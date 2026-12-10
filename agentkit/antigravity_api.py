@@ -292,6 +292,44 @@ def list_conversations(bound_ids=(), *, env=None, timeout=1.5, page_size=100):
     return out, reachable
 
 
+def is_antigravity_cli(e=None, env=None, *, session_state=None):
+    """Distinguish Antigravity CLI from Desktop App using LS version, app data dir, or transcript path."""
+    env = os.environ if env is None else env
+    ver = str(env.get('ANTIGRAVITY_LS_VERSION') or '').strip().lower()
+    if ver.startswith('cli-'):
+        return True
+    app_dir = str(env.get('ANTIGRAVITY_APP_DATA_DIR') or '').strip().lower()
+    if 'antigravity-cli' in app_dir:
+        return True
+    tr = ''
+    if isinstance(e, dict):
+        tr = str(e.get('transcript') or '')
+    if not tr and isinstance(session_state, dict):
+        tr = str(session_state.get('transcript') or '')
+    return 'antigravity-cli' in tr.lower()
+
+
+def clear_stale_question_in_flight(sid, session_states=None):
+    """Self-heal a stuck `question_in_flight` flag on disk and in the in-memory session_states cache."""
+    if not sid:
+        return False
+    cleared = False
+    try:
+        with session.lock(sid):
+            s = session._load_state(sid)
+            if s.get('question_in_flight'):
+                s['question_in_flight'] = False
+                session.save(sid, s)
+                cleared = True
+    except OSError:
+        pass
+    if isinstance(session_states, dict) and isinstance(session_states.get(sid), dict):
+        if session_states[sid].get('question_in_flight'):
+            session_states[sid]['question_in_flight'] = False
+            cleared = True
+    return cleared
+
+
 def brain_directories(env=None):
     """Candidate Antigravity brain directories (CLI + Desktop)."""
     env = os.environ if env is None else env
@@ -334,6 +372,7 @@ def _transcript_info(sid, brain_dirs):
             lines = lines[1:]
         turn_ended = False
         waiting_question = False
+        turn_origin = 'user'
         has_step = False
         last_step = None
         pending_calls = []
@@ -352,7 +391,13 @@ def _transcript_info(sid, brain_dirs):
                 and '[Message]' in str(step.get('content') or '')
                 and 'PreInvocation hook:' not in str(step.get('content') or '')
             )
-            if stype == 'USER_INPUT' or is_ext_msg:
+            if stype == 'USER_INPUT':
+                turn_origin = 'user'
+                turn_ended = False
+                waiting_question = False
+                pending_calls = []
+            elif is_ext_msg:
+                turn_origin = 'external'
                 turn_ended = False
                 waiting_question = False
                 pending_calls = []
@@ -388,11 +433,14 @@ def _transcript_info(sid, brain_dirs):
         model_error = isinstance(last_step, dict) and last_step.get('type') == 'ERROR_MESSAGE'
         tool_error = (isinstance(last_step, dict) and last_step.get('status') == 'ERROR'
                       and last_step.get('type') not in ('PLANNER_RESPONSE', 'USER_INPUT'))
+        waiting_question_external = bool(waiting_question and turn_origin == 'external')
         return {
+            'path': str(p),
             'mtime': stat.st_mtime,
             'has_step': has_step,
             'turn_ended': turn_ended,
             'waiting_question': waiting_question,
+            'waiting_question_external': waiting_question_external,
             'model_error': model_error,
             'tool_error': tool_error,
         }
@@ -577,7 +625,7 @@ def _recent_journal_by_seat(now=None):
 
 def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, paused=None,
                     brain_dirs=None, open_inbox=None, queue_items=None, recent_delivered=None,
-                    journal_latest=None, bg_tasks=None, now=None):
+                    journal_latest=None, bg_tasks=None, now=None, env=None):
     """Compute unified live status for one seat: running | confirm | done | error | paused | idle | unbound."""
     now = time.time() if now is None else now
     session_states = load_session_states() if session_states is None else session_states
@@ -630,10 +678,19 @@ def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, pause
         transcript['model_error'] or (transcript['tool_error'] and now - transcript['mtime'] >= TOOL_ERROR_GRACE_SECS)
     ))
     live_bg_tasks = list(bg_tasks or ())
+    tr_waiting_ext = bool(transcript and transcript.get('waiting_question_external'))
+    cli_stuck_ext_q = bool(
+        tr_waiting_ext
+        and is_antigravity_cli({'transcript': (transcript or {}).get('path', '')}, env=env, session_state=st)
+    )
+    if cli_stuck_ext_q and st.get('question_in_flight'):
+        clear_stale_question_in_flight(primary_sid, session_states=session_states)
+    effective_tr_q = bool(transcript and transcript['waiting_question'] and not cli_stuck_ext_q)
+    effective_q_in_flight = bool(st.get('question_in_flight') and not cli_stuck_ext_q)
     asked_waiting = bool(
         waiting_run_state
-        or (transcript and transcript['waiting_question'])
-        or st.get('question_in_flight')
+        or effective_tr_q
+        or effective_q_in_flight
     )
     has_completed_turn = bool(
         (transcript and transcript['turn_ended'])
@@ -647,7 +704,7 @@ def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, pause
         status = 'error'
     elif asked_waiting or confirm_inbox or queued_confirm:
         # Running seat that is explicitly waiting on ask_question -> confirm; otherwise active work stays running.
-        if running_live and not (waiting_run_state or (transcript and transcript['waiting_question']) or st.get('question_in_flight')):
+        if running_live and not (waiting_run_state or effective_tr_q or effective_q_in_flight):
             status = 'running'
         else:
             status = 'confirm'
@@ -874,7 +931,7 @@ def collect_org_snapshot(*, env=None, include_tmux=True):
             seat_id, reg, live_convs=live_convs, session_states=session_states,
             paused=paused, brain_dirs=brain_dirs, open_inbox=open_inbox,
             queue_items=queue_items, recent_delivered=recent_delivered,
-            journal_latest=journal_latest, bg_tasks=seat_bg, now=now,
+            journal_latest=journal_latest, bg_tasks=seat_bg, now=now, env=env,
         )
         display = entry.get('name') or (Path(seat_id[4:]).name if seat_id.startswith('dir:') else seat_id[5:])
         seat_rows[seat_id] = {

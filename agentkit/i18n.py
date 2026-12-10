@@ -68,6 +68,10 @@ M = {
                                        'Custom subagent ({type_name}) did not set an isolated workspace; if it writes files, prefer Workspace="branch" or "share".'),
     'wakeup.source-line-hint': ('本次由外部原生消息唤醒：请在回复首行注明收到来自哪一席位及对应单号（例如「收到 <来源席位> <单号>：……」）。',
                                 'Woken by an external native message: state the sender seat and ticket ID on the first line of your reply (e.g. "Received <ticket> from <seat>: ...").'),
+    'wakeup.cli-no-ask-question': ('注意：本轮为 Antigravity CLI 外部原生唤醒，终端无法弹出 ask_question 选项框；若需用户拍板，请直接在回复正文列出清晰编号选项与推荐项，勿调用 ask_question。',
+                                   'Note: this turn was woken externally in Antigravity CLI, where ask_question modals cannot render in the terminal. If user approval is needed, list clear numbered options with a recommendation in your reply text instead of calling ask_question.'),
+    'rule.cli-external-ask-question': ('本轮为 Antigravity CLI 外部原生唤醒，终端无法弹出 ask_question 交互框（强行调用会卡死并阻塞后续队列）。请改在回复正文中列出清晰编号选项与推荐项，让用户直接回复选择。',
+                                       'This turn was woken externally in Antigravity CLI where ask_question cannot render a modal (calling it hangs headless and blocks queued wakeups). List clear numbered options and your recommendation in the reply text instead.'),
     # memory
     'memory.too-many': ('{dir} 有 {n} 条记忆，超过上限 {cap}：先合并或删掉过时的，再加新的。', '{dir} has {n} notes, over the limit of {cap}: merge or delete stale ones first.'),
     'memory.no-frontmatter': ('{f}：缺少 frontmatter（--- name / description / metadata.type ---）。', '{f}: missing frontmatter (--- name / description / metadata.type ---).'),

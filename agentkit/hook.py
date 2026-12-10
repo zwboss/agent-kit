@@ -658,8 +658,13 @@ def on_user_turn(e, s, ctx):
     seat_messages(ctx, delivery)
     ext_txt = str(e.get('external_prompt') or '')
     is_bg_task_msg = ext_txt.startswith(('Task id ', 'Background command is still running'))
-    if e.get('harness') == 'antigravity' and is_ext and not e.get('self_todo_wakeup') and not is_bg_task_msg:
-        delivery.add(t('wakeup.source-line-hint'))
+    if e.get('harness') == 'antigravity' and is_ext:
+        from . import antigravity_api
+        if antigravity_api.is_antigravity_cli(e, session_state=s):
+            s['external_wakeup_cli'] = True
+            delivery.add(t('wakeup.cli-no-ask-question'))
+        if not e.get('self_todo_wakeup') and not is_bg_task_msg:
+            delivery.add(t('wakeup.source-line-hint'))
     errors_notice(s, delivery)
     if s.get('tmux_window_id') and os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'):
         def _mark_running():
@@ -787,6 +792,10 @@ def on_before_tool(e, s, ctx):
                 if it.get('after') and not it.get('waiting')
             ]
     blocks, reminders, trials = rules.run(e, ctx)
+    if (e.get('harness') == 'antigravity'
+            and s.get('external_wakeup_cli')
+            and tl.get('name') in adapters.QUESTION_TOOLS['antigravity']):
+        blocks.append(('AK-cli-external-ask-question', t('rule.cli-external-ask-question')))
     if not blocks and tl.get('kind') == 'shell' and tl.get('name') != 'Monitor':
         from . import shell
         prompt = re.sub(r'<[a-z-]+[^>]*>.*?</[a-z-]+>', ' ', s.get('prompt', ''), flags=re.S)

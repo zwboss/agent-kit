@@ -1090,7 +1090,8 @@ def last_reply_paragraph(reply):
 
 
 def dangling_question(e, ctx):
-    if (ctx.get('state') or {}).get('asked_user'):
+    st = ctx.get('state') or {}
+    if st.get('asked_user') or st.get('external_wakeup_cli'):
         return None
     paragraph = last_reply_paragraph(e.get('reply') or '')
     if paragraph.lstrip().startswith('>'):

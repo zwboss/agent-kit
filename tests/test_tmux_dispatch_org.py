@@ -2737,5 +2737,202 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertTrue(session.load(self.gov_sid).get('touched_rule'))
 
 
+    def test_n0111_cli_external_wakeup_blocks_ask_question_relaxes_dangling_and_preserves_desktop(self):
+        """N-0111 (1 & 2):
+        - is_antigravity_cli distinguishes CLI vs Desktop App accurately.
+        - CLI external wakeup sets external_wakeup_cli=True, injects no-ask_question guidance,
+          hard-blocks ask_question without setting asked_user/question_in_flight, and relaxes
+          AK-dangling-question for numbered text options in that turn.
+        - Next normal user turn auto-resets external_wakeup_cli=False; Desktop App external wakeup
+          is never blocked."""
+        from agentkit import hook, session
+        from unittest import mock
+
+        # (1a) CLI vs Desktop App detection
+        self.assertTrue(antigravity_api.is_antigravity_cli(env={'ANTIGRAVITY_LS_VERSION': 'cli-1.2.0'}))
+        self.assertTrue(antigravity_api.is_antigravity_cli(env={'ANTIGRAVITY_APP_DATA_DIR': '/opt/antigravity-cli'}))
+        self.assertTrue(antigravity_api.is_antigravity_cli({'transcript': '/opt/antigravity-cli/brain/x/transcript.jsonl'}, env={}))
+        self.assertFalse(antigravity_api.is_antigravity_cli(
+            {'transcript': '/opt/antigravity/brain/x/transcript.jsonl'},
+            env={'ANTIGRAVITY_LS_VERSION': 'desktop-1.2.0', 'ANTIGRAVITY_APP_DATA_DIR': '/opt/antigravity'},
+        ))
+
+        lead = 'name:frontend-lead'
+        tr_cli = self.home() / 'antigravity-cli' / 'brain' / self.lead_sid / '.system_generated' / 'logs' / 'transcript.jsonl'
+        tr_cli.parent.mkdir(parents=True, exist_ok=True)
+        s = session.load(self.lead_sid)
+        s.update(sid=self.lead_sid, seat=lead, prompt='prev', last_user_input='prev')
+        session.save(self.lead_sid, s)
+
+        # (1b/1c) CLI external wakeup sets external_wakeup_cli=True & injects guidance
+        cli_env = {'ANTIGRAVITY_LS_VERSION': 'cli-2.0.0', 'ANTIGRAVITY_APP_DATA_DIR': str(self.home() / 'antigravity-cli')}
+        dispatch.record_external_wakeup(self.lead_sid, '请查收收件箱任务 N-0900 并按要求执行', ref='N-0900')
+        with mock.patch.dict(os.environ, cli_env):
+            out_pre, _, _ = hook.handle('antigravity', {
+                'hookEventName': 'PreInvocation', 'conversationId': self.lead_sid,
+                'cwd': str(self.project), 'invocationNum': 0, 'lastUserInput': 'prev', 'transcriptPath': str(tr_cli),
+            })
+            self.assertIn('ask_question', out_pre)
+            self.assertTrue(session.load(self.lead_sid).get('external_wakeup_cli'))
+
+            # Calling ask_question during CLI external wakeup is hard-blocked AND does NOT set asked_user / question_in_flight!
+            out_q, _, _ = hook.handle('antigravity', {
+                'hookEventName': 'PreToolUse', 'conversationId': self.lead_sid,
+                'cwd': str(self.project), 'transcriptPath': str(tr_cli),
+                'toolCall': {'name': 'ask_question', 'args': {'questions': []}},
+            })
+            res_q = json.loads(out_q)
+            self.assertEqual(res_q.get('decision'), 'deny')
+            self.assertIn('AK-cli-external-ask-question', res_q.get('reason', ''))
+            s_after_block = session.load(self.lead_sid)
+            self.assertFalse(s_after_block.get('asked_user'))
+            self.assertFalse(s_after_block.get('question_in_flight'))
+
+            # (2) AK-dangling-question allows numbered options / question in reply text during external_wakeup_cli turn!
+            tr_cli.write_text(json.dumps({
+                'type': 'PLANNER_RESPONSE', 'stepId': 'st-1',
+                'text': '1. 方案 A（推荐）\n2. 方案 B\n\n你看看，选哪一个？',
+            }) + '\n', encoding='utf-8')
+            out_stop, _, _ = hook.handle('antigravity', {
+                'hookEventName': 'Stop', 'conversationId': self.lead_sid,
+                'cwd': str(self.project), 'transcriptPath': str(tr_cli),
+            })
+            self.assertNotIn('AK-dangling-question', out_stop)
+
+            # Next normal foreground user turn resets external_wakeup_cli=False -> ask_question allowed again!
+            hook.handle('antigravity', {
+                'hookEventName': 'PreInvocation', 'conversationId': self.lead_sid,
+                'cwd': str(self.project), 'invocationNum': 0, 'lastUserInput': 'foreground user turn', 'transcriptPath': str(tr_cli),
+            })
+            self.assertFalse(session.load(self.lead_sid).get('external_wakeup_cli'))
+            out_q_fg, _, _ = hook.handle('antigravity', {
+                'hookEventName': 'PreToolUse', 'conversationId': self.lead_sid,
+                'cwd': str(self.project), 'transcriptPath': str(tr_cli),
+                'toolCall': {'name': 'ask_question', 'args': {'questions': []}},
+            })
+            self.assertEqual(out_q_fg, '')
+            self.assertTrue(session.load(self.lead_sid).get('question_in_flight'))
+
+        # Desktop App external wakeup is NEVER blocked!
+        tr_desk = self.home() / 'antigravity' / 'brain' / self.gov_sid / '.system_generated' / 'logs' / 'transcript.jsonl'
+        tr_desk.parent.mkdir(parents=True, exist_ok=True)
+        sd = session.load(self.gov_sid)
+        sd.update(sid=self.gov_sid, seat=f'dir:{self.project}', prompt='desk', last_user_input='desk')
+        session.save(self.gov_sid, sd)
+        dispatch.record_external_wakeup(self.gov_sid, '请查收治理收件箱 I-0099 并处理', ref='I-0099')
+        desk_env = {k: v for k, v in os.environ.items() if k not in ('ANTIGRAVITY_LS_VERSION', 'ANTIGRAVITY_APP_DATA_DIR')}
+        desk_env['ANTIGRAVITY_LS_VERSION'] = 'desktop-2.0.0'
+        desk_env['ANTIGRAVITY_APP_DATA_DIR'] = str(self.home() / 'antigravity')
+        with mock.patch.dict(os.environ, desk_env, clear=True):
+            hook.handle('antigravity', {
+                'hookEventName': 'PreInvocation', 'conversationId': self.gov_sid,
+                'cwd': str(self.project), 'invocationNum': 0, 'lastUserInput': 'desk', 'transcriptPath': str(tr_desk),
+            })
+            self.assertFalse(session.load(self.gov_sid).get('external_wakeup_cli'))
+            out_desk_q, _, _ = hook.handle('antigravity', {
+                'hookEventName': 'PreToolUse', 'conversationId': self.gov_sid,
+                'cwd': str(self.project), 'transcriptPath': str(tr_desk),
+                'toolCall': {'name': 'ask_question', 'args': {'questions': []}},
+            })
+            self.assertEqual(out_desk_q, '')
+
+    def test_n0111_transcript_external_vs_foreground_question_and_drain_self_heal(self):
+        """N-0111 (3a/3b/3c):
+        - _transcript_info distinguishes external [Message] ask_question (waiting_question_external=True)
+          from foreground USER_INPUT ask_question (waiting_question_external=False).
+        - CLI headless external ask_question self-heals immediately in seat_live_state & drain_queue.
+        - Foreground USER_INPUT question_in_flight NEVER blind-clears on RUN_STATE_IDLE alone;
+          only after >10s blocked does drain_queue probe tmux.check_pane_input once, staying blocked on
+          ui_overlay and self-healing only when pane_state == 'ready'."""
+        from agentkit import session
+        from unittest import mock
+
+        tmp = Path(tempfile.mkdtemp(prefix='ak-n0111-3-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        fake_agentapi, log_file, _ = self._make_fake_agentapi(tmp)
+
+        brain_cli = self.home() / 'antigravity-cli' / 'brain'
+        tr_lead = brain_cli / self.lead_sid / '.system_generated' / 'logs' / 'transcript.jsonl'
+        tr_lead.parent.mkdir(parents=True, exist_ok=True)
+        # (3a) External [Message] turn calling ask_question -> waiting_question_external=True!
+        tr_lead.write_text(
+            json.dumps({'type': 'SYSTEM_MESSAGE', 'content': '<SYSTEM_MESSAGE>\n[Message] content=wake\n</SYSTEM_MESSAGE>'}) + '\n'
+            + json.dumps({'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'ask_question'}]}) + '\n',
+            encoding='utf-8',
+        )
+        info_ext = antigravity_api._transcript_info(self.lead_sid, [brain_cli])
+        self.assertTrue(info_ext['waiting_question'])
+        self.assertTrue(info_ext['waiting_question_external'])
+
+        # (3b) CLI seat_live_state does NOT report confirm for headless stuck external ask_question, and self-heals question_in_flight!
+        lead = 'name:frontend-lead'
+        s_lead = session.load(self.lead_sid)
+        s_lead.update(sid=self.lead_sid, seat=lead, question_in_flight=True, transcript=str(tr_lead))
+        session.save(self.lead_sid, s_lead)
+        reg = seats.registry()
+        self.ls.set_conv(self.lead_sid, title='Frontend Lead', summary='stuck ext q', run_state='RUN_STATE_IDLE')
+        cli_env = dict(os.environ, ANTIGRAVITY_LS_VERSION='cli-2.0', ANTIGRAVITY_APP_DATA_DIR=str(self.home() / 'antigravity-cli'),
+                       AGENT_KIT_AGENTAPI_CMD=str(fake_agentapi))
+        cli_env.pop('AGENT_KIT_DISABLE_AGENTAPI', None)
+        live = antigravity_api.seat_live_state(
+            lead, reg, live_convs={self.lead_sid: {'id': self.lead_sid, 'summary': 'stuck ext q', 'runState': 'RUN_STATE_IDLE'}},
+            session_states={self.lead_sid: dict(s_lead)}, brain_dirs=[brain_cli], env=cli_env,
+        )
+        self.assertNotEqual(live['status'], 'confirm')
+        self.assertFalse(session.load(self.lead_sid).get('question_in_flight'))
+
+        # (3c) Foreground USER_INPUT ask_question -> waiting_question_external=False; NEVER blind-cleared on RUN_STATE_IDLE!
+        tr_lead.write_text(
+            json.dumps({'type': 'USER_INPUT', 'content': 'please ask me'}) + '\n'
+            + json.dumps({'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'ask_question'}]}) + '\n',
+            encoding='utf-8',
+        )
+        info_fg = antigravity_api._transcript_info(self.lead_sid, [brain_cli])
+        self.assertTrue(info_fg['waiting_question'])
+        self.assertFalse(info_fg['waiting_question_external'])
+
+        opened = tmux.open_seat_window(lead, reg, session_id=self.lead_sid, focus=True, env=cli_env)
+        win_id, pane_id = opened['window_id'], opened['pane_id']
+        s_lead = session.load(self.lead_sid)
+        s_lead.update(sid=self.lead_sid, seat=lead, question_in_flight=True, transcript=str(tr_lead), last_turn_end=1_830_000_000.0 - 100.0)
+        session.save(self.lead_sid, s_lead)
+
+        base_t = 1_830_000_000.0
+        st_tm = json.loads(self.tmux_state.read_text())
+        st_tm['clients'] = [{'session': 'test-sess', 'window_id': win_id, 'activity': base_t - 60.0}]
+        rule = '─' * 40
+        # Real interactive modal on pane -> ui_overlay!
+        st_tm.setdefault('pane_text', {})[pane_id] = f'{rule}\n>\n{rule}\nSelect an option · Esc to cancel'
+        self.tmux_state.write_text(json.dumps(st_tm, ensure_ascii=False))
+
+        mid = govern.tell(lead, 'queued task while fg ask_question open', kind='dispatch')
+        dispatch.enqueue(lead, mid, f'请查收收件箱任务 {mid} 并按要求执行', session_id=self.lead_sid, reason='waiting_user')
+        # Set waiting_user_since = base_t so <10s does NOT probe pane at all!
+        with store.update_json(store.state(dispatch.QUEUE_FILE), within=store.state()) as qd:
+            qd['items'][-1]['created_unix'] = base_t
+            qd['items'][-1]['waiting_user_since'] = base_t
+
+        with mock.patch.object(tmux, 'check_pane_input', wraps=tmux.check_pane_input) as spy_probe:
+            ev_early = dispatch.drain_queue(env=cli_env, now=base_t + 5.0)
+            self.assertEqual(ev_early, [])
+            spy_probe.assert_not_called()  # <10s: zero pane probes!
+            self.assertTrue(session.load(self.lead_sid).get('question_in_flight'))
+
+            # >10s with real ui_overlay modal still visible -> probes ONCE, does NOT clear question_in_flight!
+            ev_modal = dispatch.drain_queue(env=cli_env, now=base_t + 15.0)
+            self.assertEqual(ev_modal, [])
+            self.assertEqual(spy_probe.call_count, 1)
+            self.assertTrue(session.load(self.lead_sid).get('question_in_flight'))
+
+            # User dismissed modal -> pane is now clean 'ready' -> after another 10s, probes ONCE, self-heals & drains!
+            st_tm = json.loads(self.tmux_state.read_text())
+            st_tm['pane_text'][pane_id] = f'{rule}\n>\n{rule}\naccept-edits'
+            self.tmux_state.write_text(json.dumps(st_tm, ensure_ascii=False))
+            ev_healed = dispatch.drain_queue(env=cli_env, now=base_t + 30.0)
+            self.assertEqual(len(ev_healed), 1)
+            self.assertEqual(ev_healed[0]['action'], 'woken')
+            self.assertFalse(session.load(self.lead_sid).get('question_in_flight'))
+
+
 if __name__ == '__main__':
     unittest.main()

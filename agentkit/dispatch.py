@@ -488,13 +488,50 @@ def _seat_last_turn_end(sid, session_states, *, conv=None):
     return max(candidates) if candidates else 0.0
 
 
+QUESTION_STALE_PROBE_SECONDS = 10.0
+
+
+def _is_cli_stuck_external_question(sid, session_states, *, env=None):
+    if not sid:
+        return False
+    st = (session_states or {}).get(sid) or {}
+    tr = antigravity_api._transcript_info(sid, antigravity_api.brain_directories(env))
+    if not tr or not tr.get('waiting_question_external'):
+        return False
+    return antigravity_api.is_antigravity_cli({'transcript': tr.get('path', '')}, env=env, session_state=st)
+
+
+def _maybe_heal_question_in_flight(sid, session_states, *, env=None, win=None, run_state='',
+                                   blocked_seconds=0.0, allow_pane_probe=False):
+    """Self-heal stuck question_in_flight ONLY when proven headless external CLI hang or pane confirmed ready.
+
+    Never blind-clears on RUN_STATE_IDLE alone because real foreground ask_question modals also report RUN_STATE_IDLE.
+    Returns (healed_bool, probed_pane_bool).
+    """
+    st = (session_states or {}).get(sid) or {}
+    if not st.get('question_in_flight'):
+        return False, False
+    if _is_cli_stuck_external_question(sid, session_states, env=env):
+        antigravity_api.clear_stale_question_in_flight(sid, session_states=session_states)
+        return True, False
+    if (allow_pane_probe and blocked_seconds >= QUESTION_STALE_PROBE_SECONDS
+            and run_state == 'RUN_STATE_IDLE' and win and win.get('pane_id')):
+        pane_state = tmux.check_pane_input(win['pane_id'], env=env)
+        if pane_state == 'ready':
+            antigravity_api.clear_stale_question_in_flight(sid, session_states=session_states)
+            return True, True
+        return False, True
+    return False, False
+
+
 def _check_active_window_guard(sid, win, session_states, *, conv=None, env=None, now=None):
     """Layer 2: active human-focused window quiet guard & unanswered question guard.
 
     Background windows (window_active == 0) and detached windows (no client focused on this window)
     bypass this guard and follow Layer 1 rules directly.
     For human-focused active windows:
-      - Blocks with 'waiting_user' when `asked_user` is still pending on the session.
+      - Blocks with 'waiting_user' when `question_in_flight` is still pending on the session
+        (self-heals headless CLI external-wakeup stuck ask_question immediately).
       - Enforces `now - max(max_client_activity, last_turn_end_time) >= quiet_s` (default 25s),
         blocking with ('active_quiet_wait', anchor + quiet_s) until the quiet period elapses.
     """
@@ -508,7 +545,9 @@ def _check_active_window_guard(sid, win, session_states, *, conv=None, env=None,
         return '', 0.0
     st = (session_states or {}).get(sid) or {}
     if st.get('question_in_flight'):
-        return 'waiting_user', 0.0
+        healed, _ = _maybe_heal_question_in_flight(sid, session_states, env=env)
+        if not healed:
+            return 'waiting_user', 0.0
     quiet_s = active_quiet_seconds()
     if quiet_s <= 0:
         return '', 0.0
@@ -1054,8 +1093,26 @@ def drain_queue(*, seat=None, env=None, now=None):
                 quiet_reason, quiet_until = _check_active_window_guard(
                     sid, win, session_states, conv=conv, env=env, now=now
                 )
+                if quiet_reason == 'waiting_user' and ((session_states or {}).get(sid) or {}).get('question_in_flight'):
+                    waits = [float(x['waiting_user_since']) for x in group if x.get('waiting_user_since')]
+                    oldest_wait = min(waits) if waits else now
+                    last_probe = max(float(x.get('pane_probe_at') or 0.0) for x in group)
+                    can_probe = (now - oldest_wait >= QUESTION_STALE_PROBE_SECONDS) and (now - last_probe >= QUESTION_STALE_PROBE_SECONDS)
+                    healed, probed = _maybe_heal_question_in_flight(
+                        sid, session_states, env=env, win=win, run_state=run_state,
+                        blocked_seconds=now - oldest_wait, allow_pane_probe=can_probe,
+                    )
+                    if probed:
+                        for x in group:
+                            x['pane_probe_at'] = now
+                    if healed:
+                        quiet_reason, quiet_until = _check_active_window_guard(
+                            sid, win, session_states, conv=conv, env=env, now=now
+                        )
                 if quiet_reason:
                     for x in group:
+                        if quiet_reason == 'waiting_user' and not x.get('waiting_user_since'):
+                            x['waiting_user_since'] = now
                         if x.get('reason') != quiet_reason:
                             x['reason'] = quiet_reason
                             reason_changed = True
@@ -1165,11 +1222,24 @@ def drain_queue(*, seat=None, env=None, now=None):
                                    'guard_key': it.get('guard_key', ''), 'action': 'degraded-ls-offline'})
                     continue
                 st = (session_states or {}).get(sid) or {}
+                win = tmux.find_seat_window(target, reg, session_states=session_states, env=env) if in_tm else None
+                if st.get('question_in_flight'):
+                    wait_since = float(it['waiting_user_since']) if it.get('waiting_user_since') else now
+                    last_probe = float(it.get('pane_probe_at') or 0.0)
+                    can_probe = (now - wait_since >= QUESTION_STALE_PROBE_SECONDS) and (now - last_probe >= QUESTION_STALE_PROBE_SECONDS)
+                    _, probed = _maybe_heal_question_in_flight(
+                        sid, session_states, env=env, win=win, run_state=run_state,
+                        blocked_seconds=now - wait_since, allow_pane_probe=can_probe,
+                    )
+                    if probed:
+                        it['pane_probe_at'] = now
                 if busy or waiting_user or st.get('question_in_flight') or st.get('background_wait'):
                     new_reason = (
                         'waiting_user' if (waiting_user or st.get('question_in_flight'))
                         else ('background_wait' if st.get('background_wait') else 'busy')
                     )
+                    if new_reason == 'waiting_user' and not it.get('waiting_user_since'):
+                        it['waiting_user_since'] = now
                     if it.get('reason') != new_reason:
                         it['reason'] = new_reason
                         reason_changed = True
@@ -1179,7 +1249,6 @@ def drain_queue(*, seat=None, env=None, now=None):
                         it['reason'] = 'bg_tasks'
                         reason_changed = True
                     continue
-                win = tmux.find_seat_window(target, reg, session_states=session_states, env=env) if in_tm else None
                 if win:
                     quiet_reason, quiet_until = _check_active_window_guard(
                         sid, win, session_states, conv=conv, env=env, now=now,
