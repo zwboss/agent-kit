@@ -3307,5 +3307,173 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertEqual(session.load(fresh_sid).get('turns_since_base', 0), turns_before)
 
 
+    def test_n0128_record_ls_env_default_cid_and_cli_auto_register(self):
+        """N-0128 (1): record_ls_env falls back to env['ANTIGRAVITY_CONVERSATION_ID'] (with anti-poisoning
+        host-PID guard), and non-hook cli.run() auto-registers sessions[sid] on any regular command."""
+        from unittest import mock
+
+        lead_ls = MockLSServer(token='lead-cli-tok').start()
+        self.addCleanup(lead_ls.stop)
+
+        live_pid = os.getpid()
+        cli_env = dict(
+            os.environ,
+            ANTIGRAVITY_LS_VERSION='cli-1.5.27',
+            ANTIGRAVITY_APP_DATA_DIR=str(self.home() / 'antigravity-cli'),
+            ANTIGRAVITY_LS_ADDRESS=lead_ls.address,
+            ANTIGRAVITY_CSRF_TOKEN='lead-cli-tok',
+            ANTIGRAVITY_CONVERSATION_ID=self.lead_sid,
+        )
+        lead_proc = {
+            '888801': {'pid': '888801', 'ppid': str(live_pid), 'args': 'python3 agent-kit status'},
+            str(live_pid): {'pid': str(live_pid), 'ppid': '1', 'args': f'agy --conversation {self.lead_sid}'},
+        }
+
+        # (a) record_ls_env without explicit session_id picks up ANTIGRAVITY_CONVERSATION_ID.
+        self.assertTrue(antigravity_api.record_ls_env(cli_env, proc_table=lead_proc, start_pid=888801))
+        saved = store.read_json(store.state(antigravity_api.LS_CACHE), {})
+        entry = (saved.get('sessions') or {}).get(self.lead_sid)
+        self.assertIsInstance(entry, dict)
+        self.assertEqual(entry['address'], lead_ls.address)
+        self.assertEqual(entry['token'], 'lead-cli-tok')
+        self.assertEqual(entry['pid'], live_pid)
+
+        # (b) Anti-poisoning still rejects mismatched host agy --conversation when using fallback CID.
+        foreign_proc = {
+            '888802': {'pid': '888802', 'ppid': str(live_pid), 'args': 'python3 agent-kit status'},
+            str(live_pid): {'pid': str(live_pid), 'ppid': '1', 'args': f'agy --conversation {self.gov_sid}'},
+        }
+        poison_env = dict(cli_env, ANTIGRAVITY_LS_ADDRESS='127.0.0.1:59999', ANTIGRAVITY_CSRF_TOKEN='bad-tok')
+        self.assertFalse(antigravity_api.record_ls_env(poison_env, proc_table=foreign_proc, start_pid=888802))
+        saved_after = store.read_json(store.state(antigravity_api.LS_CACHE), {})
+        self.assertEqual((saved_after.get('sessions') or {})[self.lead_sid]['address'], lead_ls.address)
+
+        # (c) Regular non-hook cli.run(['status']) auto-registers sessions[sid] even when hooks lack LS env.
+        import contextlib
+        import io
+        from agentkit import cli as ak_cli
+        store.state(antigravity_api.LS_CACHE).unlink(missing_ok=True)
+        with mock.patch.dict(os.environ, {
+            'ANTIGRAVITY_LS_VERSION': 'cli-1.5.27',
+            'ANTIGRAVITY_APP_DATA_DIR': str(self.home() / 'antigravity-cli'),
+            'ANTIGRAVITY_LS_ADDRESS': lead_ls.address,
+            'ANTIGRAVITY_CSRF_TOKEN': 'lead-cli-tok',
+            'ANTIGRAVITY_CONVERSATION_ID': self.lead_sid,
+        }):
+            with mock.patch.object(antigravity_api, '_find_host_agy_process', return_value=(live_pid, self.lead_sid, f'agy --conversation {self.lead_sid}')):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = ak_cli.run(['status'])
+        self.assertEqual(code, 0)
+        saved_cli = store.read_json(store.state(antigravity_api.LS_CACHE), {})
+        cli_entry = (saved_cli.get('sessions') or {}).get(self.lead_sid)
+        self.assertIsInstance(cli_entry, dict)
+        self.assertEqual(cli_entry['address'], lead_ls.address)
+        self.assertEqual(cli_entry['pid'], live_pid)
+
+        # (d) init --dry-run does NOT overwrite antigravity-ls.json with stale env.
+        store.state(antigravity_api.LS_CACHE).unlink(missing_ok=True)
+        with mock.patch.dict(os.environ, {
+            'ANTIGRAVITY_LS_VERSION': 'cli-1.5.27',
+            'ANTIGRAVITY_APP_DATA_DIR': str(self.home() / 'antigravity-cli'),
+            'ANTIGRAVITY_LS_ADDRESS': '127.0.0.1:51111',
+            'ANTIGRAVITY_CSRF_TOKEN': 'stale-tok',
+            'ANTIGRAVITY_CONVERSATION_ID': self.lead_sid,
+        }):
+            with mock.patch.object(antigravity_api, '_find_host_agy_process', return_value=(live_pid, self.lead_sid, f'agy --conversation {self.lead_sid}')):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code_dry = ak_cli.run(['init', '--dry-run', '--yes', '--harness', '', '--daily', 'none'])
+        self.assertEqual(code_dry, 0)
+        self.assertFalse(store.state(antigravity_api.LS_CACHE).exists())
+
+    def test_n0128_cli_get_conversation_and_busy_fallback_no_stale_global_ls(self):
+        """N-0128 (2): In Antigravity CLI mode, when target seat has an open tmux window (or differs from
+        caller's CID) and no verified sessions[sid], get_conversation / list_conversations / _seat_run_state_detail
+        refuse stale global/sender LS runState and fall back to local session/transcript state so tmux
+        bootstrap is never deadlocked by stale RUN_STATE_RUNNING on another window's LS."""
+        from unittest import mock
+
+        lead = 'name:frontend-lead'
+        reg = seats.registry()
+        opened = tmux.open_seat_window(lead, reg, session_id=self.lead_sid, focus=False, env=os.environ)
+        lead_pane = opened['pane_id']
+        live_pid = os.getpid()
+        rule = '─' * 40
+        st = json.loads(self.tmux_state.read_text())
+        for w in st['windows']:
+            if w['pane_id'] == lead_pane:
+                w['pane_pid'] = str(live_pid)
+        st['clients'] = []
+        st.setdefault('pane_text', {})[lead_pane] = f'{rule}\n> \n{rule}\naccept-edits'
+        self.tmux_state.write_text(json.dumps(st, ensure_ascii=False))
+
+        # Global/CEO LS holds stale RUN_STATE_RUNNING for lead_sid, while lead has NO sessions[lead_sid]!
+        self.ls.set_conv(self.gov_sid, title='CEO', run_state='RUN_STATE_IDLE')
+        self.ls.set_conv(self.lead_sid, title='Lead', summary='stale ghost run on CEO LS', run_state='RUN_STATE_RUNNING')
+
+        cli_env = dict(
+            os.environ,
+            ANTIGRAVITY_LS_VERSION='cli-1.5.27',
+            ANTIGRAVITY_APP_DATA_DIR=str(self.home() / 'antigravity-cli'),
+        )
+        ceo_cli_env = dict(cli_env, ANTIGRAVITY_CONVERSATION_ID=self.gov_sid)
+
+        # (a) Open tmux window without verified sessions[lead_sid]: get_conversation returns None!
+        self.assertIsNone(antigravity_api.get_conversation(self.lead_sid, env=cli_env, pane_id=lead_pane))
+        # (b) Different CLI sender (CEO querying lead even without pane_id): also returns None!
+        self.assertIsNone(antigravity_api.get_conversation(self.lead_sid, env=ceo_cli_env))
+        # (c) Self-query in CLI mode (CEO querying its own gov_sid) still uses its own env LS!
+        self_conv = antigravity_api.get_conversation(self.gov_sid, env=ceo_cli_env)
+        self.assertIsNotNone(self_conv)
+        self.assertEqual(self_conv['runState'], 'RUN_STATE_IDLE')
+        # (d) Desktop App single-LS mode still uses global LS!
+        desktop_env = {k: v for k, v in os.environ.items() if k not in ('ANTIGRAVITY_LS_VERSION', 'ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_CONVERSATION_ID')}
+        desk_conv = antigravity_api.get_conversation(self.lead_sid, env=desktop_env, pane_id=lead_pane)
+        self.assertIsNotNone(desk_conv)
+        self.assertEqual(desk_conv['runState'], 'RUN_STATE_RUNNING')
+
+        # (e) list_conversations strips stale global runState for CLI tmux windows lacking sessions[sid].
+        convs, reachable = antigravity_api.list_conversations(
+            [self.gov_sid, self.lead_sid], env=ceo_cli_env, pane_by_sid={self.lead_sid: (lead_pane, str(live_pid))},
+        )
+        self.assertTrue(reachable)
+        self.assertIn(self.gov_sid, convs)
+        self.assertNotIn(self.lead_sid, convs)
+
+        # (f) Target's own transcript is completed (idle); dispatch + drain_queue (even after a prior user_typing
+        #     queue entry!) must NOT be deadlocked by CEO's stale RUN_STATE_RUNNING -> 1 safe tmux bootstrap!
+        tr = self.home() / 'antigravity-cli' / 'brain' / self.lead_sid / '.system_generated' / 'logs' / 'transcript.jsonl'
+        tr.parent.mkdir(parents=True, exist_ok=True)
+        tr.write_text(
+            json.dumps({'step_index': 1, 'type': 'USER_INPUT', 'content': 'hi'}) + '\n' +
+            json.dumps({'step_index': 2, 'type': 'PLANNER_RESPONSE', 'content': 'done.'}) + '\n',
+            encoding='utf-8',
+        )
+        proc_live = (
+            {str(live_pid): {'pid': str(live_pid), 'ppid': '1', 'stat': 'S+', 'args': f'agy --conversation {self.lead_sid}'}},
+            {'1': [str(live_pid)]},
+        )
+        with mock.patch.object(tmux, '_process_table', return_value=proc_live):
+            res = dispatch.dispatch(lead, 'bootstrap despite stale CEO LS', env=ceo_cli_env, start_watcher=False, now=1_800_000_000.0)
+            self.assertEqual(res['action'], 'woken')
+            self.assertEqual(res['transport'], 'tmux')
+
+            # Detached watch_queue draining an existing queued item (reason='user_typing') once pane is ready:
+            dispatch.enqueue(lead, 'N-0998', '请查收收件箱任务 N-0998 并按要求执行', session_id=self.lead_sid, reason='user_typing')
+            with mock.patch.object(dispatch, '_notice_still_pending', return_value=True):
+                drained = dispatch.drain_queue(env=cli_env, now=1_800_000_120.0)
+            self.assertEqual(len(drained), 1)
+            self.assertEqual(drained[0]['action'], 'woken')
+
+            # (g) Conversely, when target's OWN local transcript IS genuinely mid-turn, fallback detects busy!
+            tr.write_text(
+                json.dumps({'step_index': 3, 'type': 'USER_INPUT', 'content': 'working'}) + '\n' +
+                json.dumps({'step_index': 4, 'type': 'TOOL_CALL', 'content': 'running tests'}) + '\n',
+                encoding='utf-8',
+            )
+            res_local_busy = dispatch.dispatch(lead, 'wait while locally active', env=ceo_cli_env, start_watcher=False, now=1_800_000_240.0)
+            self.assertEqual(res_local_busy['action'], 'queued')
+            self.assertEqual(res_local_busy['reason'], 'busy')
+
+
 if __name__ == '__main__':
     unittest.main()

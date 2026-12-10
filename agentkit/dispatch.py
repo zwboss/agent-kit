@@ -503,12 +503,22 @@ def _seat_run_state(seat, reg, *, session_states=None, env=None):
 
 def _seat_run_state_detail(seat, reg, *, session_states=None, env=None, win=None):
     """Determine (session_id, run_state, busy_bool, waiting_user_bool, conv_dict)."""
+    env = os.environ if env is None else env
     session_states = antigravity_api.load_session_states() if session_states is None else session_states
     sids = antigravity_api.seat_session_ids(seat, reg, session_states)
     sid = sids[0] if sids else ''
     pane_id = win.get('pane_id', '') if isinstance(win, dict) else ''
     pane_pid = win.get('pane_pid', '') if isinstance(win, dict) else ''
-    conv = antigravity_api.get_conversation(sid, env=env, pane_id=pane_id, pane_pid=pane_pid) if sid else None
+    cur_cid = str(env.get('ANTIGRAVITY_CONVERSATION_ID') or '').strip().lower()
+    is_self = bool(sid and cur_cid and cur_cid == sid.lower())
+    is_cli = bool(sid and _is_cli_target(sid, session_states, win=win, env=env))
+    forbid_global = bool(is_cli and not is_self and (win or cur_cid))
+    conv = (
+        antigravity_api.get_conversation(
+            sid, env=env, pane_id=pane_id, pane_pid=pane_pid, forbid_global=forbid_global,
+        )
+        if sid else None
+    )
     if conv:
         rs = conv.get('runState') or ''
         upper = rs.upper()
@@ -518,8 +528,13 @@ def _seat_run_state_detail(seat, reg, *, session_states=None, env=None, win=None
             return sid, rs, True, False, conv
         if rs == 'RUN_STATE_IDLE':
             return sid, rs, False, False, conv
-    # Fallback when LS is unreachable: check local session journal / transcript state.
-    live = antigravity_api.seat_live_state(seat, reg, live_convs={}, session_states=session_states)
+    # Fallback when LS is unreachable or skipped (CLI window without verified per-session LS):
+    # check local session journal / transcript state (never self-blocking on queued pane reasons).
+    live = antigravity_api.seat_live_state(
+        seat, reg, live_convs={}, session_states=session_states,
+        brain_dirs=antigravity_api.brain_directories(env),
+        open_inbox=[], queue_items=[], env=env,
+    )
     if live['status'] == 'running':
         return sid, live['run_state'], True, False, conv
     if live['status'] == 'confirm':
@@ -571,7 +586,7 @@ def _maybe_heal_question_in_flight(sid, session_states, *, env=None, win=None, r
         antigravity_api.clear_stale_question_in_flight(sid, session_states=session_states)
         return True, False
     if (allow_pane_probe and blocked_seconds >= QUESTION_STALE_PROBE_SECONDS
-            and run_state == 'RUN_STATE_IDLE' and win and win.get('pane_id')):
+            and run_state in ('RUN_STATE_IDLE', 'UNKNOWN', 'LOCAL_ACTIVE') and win and win.get('pane_id')):
         pane_state = tmux.check_pane_input(win['pane_id'], env=env)
         if pane_state == 'ready':
             antigravity_api.clear_stale_question_in_flight(sid, session_states=session_states)
@@ -1152,9 +1167,27 @@ def drain_queue(*, seat=None, env=None, now=None):
             )
             if not use_agentapi and (not win or not win.get('pane_id')):
                 continue
+            if (waiting_user and win
+                    and ((session_states or {}).get(sid) or {}).get('question_in_flight')):
+                waits = [float(x['waiting_user_since']) for x in group if x.get('waiting_user_since')]
+                oldest_wait = min(waits) if waits else now
+                last_probe = max(float(x.get('pane_probe_at') or 0.0) for x in group)
+                can_probe = (now - oldest_wait >= QUESTION_STALE_PROBE_SECONDS) and (now - last_probe >= QUESTION_STALE_PROBE_SECONDS)
+                healed, probed = _maybe_heal_question_in_flight(
+                    sid, session_states, env=env, win=win, run_state=run_state,
+                    blocked_seconds=now - oldest_wait, allow_pane_probe=can_probe,
+                )
+                if probed:
+                    for x in group:
+                        x['pane_probe_at'] = now
+                if healed:
+                    busy = False
+                    waiting_user = False
             if busy or waiting_user:
                 new_reason = 'waiting_user' if waiting_user else 'busy'
                 for x in group:
+                    if new_reason == 'waiting_user' and not x.get('waiting_user_since'):
+                        x['waiting_user_since'] = now
                     if x.get('reason') != new_reason:
                         x['reason'] = new_reason
                         reason_changed = True
@@ -1313,12 +1346,15 @@ def drain_queue(*, seat=None, env=None, now=None):
                     wait_since = float(it['waiting_user_since']) if it.get('waiting_user_since') else now
                     last_probe = float(it.get('pane_probe_at') or 0.0)
                     can_probe = (now - wait_since >= QUESTION_STALE_PROBE_SECONDS) and (now - last_probe >= QUESTION_STALE_PROBE_SECONDS)
-                    _, probed = _maybe_heal_question_in_flight(
+                    healed, probed = _maybe_heal_question_in_flight(
                         sid, session_states, env=env, win=win, run_state=run_state,
                         blocked_seconds=now - wait_since, allow_pane_probe=can_probe,
                     )
                     if probed:
                         it['pane_probe_at'] = now
+                    if healed and waiting_user:
+                        busy = False
+                        waiting_user = False
                 if busy or waiting_user or st.get('question_in_flight') or st.get('background_wait'):
                     new_reason = (
                         'waiting_user' if (waiting_user or st.get('question_in_flight'))

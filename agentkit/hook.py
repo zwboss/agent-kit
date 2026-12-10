@@ -757,7 +757,7 @@ def count_live_subagents(s, *, env=None):
     live = []
     keep = []
     for cid in dict.fromkeys(tracked):
-        conv = antigravity_api.get_conversation(cid, env=env)
+        conv = antigravity_api.get_conversation(cid, env=env, forbid_global=False)
         if conv is None:
             # LS unreachable or transient lookup failure -> fail-open (never count as running).
             keep.append(cid)

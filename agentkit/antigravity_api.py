@@ -135,7 +135,7 @@ def record_ls_env(env=None, *, session_id='', proc_table=None, start_pid=None):
     if not (_valid_loopback(address) and token):
         return False
     app_data_dir = (env.get('ANTIGRAVITY_APP_DATA_DIR') or '').strip()
-    sid = str(session_id or '').strip()
+    sid = str(session_id or env.get('ANTIGRAVITY_CONVERSATION_ID') or '').strip()
     now = time.time()
 
     is_cli = is_antigravity_cli(env=env)
@@ -522,9 +522,40 @@ def _rpc(method, payload, *, env=None, timeout=1.5, endpoint=None):
         return None
 
 
+def _forbid_global_ls_for_session(conversation_id, *, env=None, pane_id='', pane_pid='',
+                                  session_state=None, forbid_global=None):
+    """Return True when querying the global/sender LS for `conversation_id` is unsafe.
+
+    In Antigravity CLI mode (one LS per tmux window), a target session that has an open tmux
+    window (`pane_id`/`pane_pid`) or differs from the caller's `ANTIGRAVITY_CONVERSATION_ID`
+    must NOT fall back to the sender/global LS (which may hold a stale `RUN_STATE_RUNNING`
+    snapshot). Desktop App single-LS mode and self-queries still allow global LS.
+    """
+    if forbid_global is not None:
+        return bool(forbid_global)
+    env = os.environ if env is None else env
+    cid = str(conversation_id or '').strip().lower()
+    if not cid:
+        return False
+    if not is_antigravity_cli(env=env, session_state=session_state, check_cache=True):
+        return False
+    cur_cid = str(env.get('ANTIGRAVITY_CONVERSATION_ID') or '').strip().lower()
+    if cur_cid and cur_cid == cid:
+        return False
+    if pane_id or pane_pid:
+        return True
+    if cur_cid and cur_cid != cid:
+        return True
+    return False
+
+
 def get_conversation(conversation_id, *, env=None, timeout=1.5, pane_id='', pane_pid='',
-                     proc_table=None, saved=None):
-    """Query ConversationService/GetConversation, preferring the session's own verified LS endpoint."""
+                     proc_table=None, saved=None, forbid_global=None):
+    """Query ConversationService/GetConversation, preferring the session's own verified LS endpoint.
+
+    In Antigravity CLI mode, refuses global/sender LS fallback when the target has an open tmux
+    window or differs from the caller's own conversation (unless `forbid_global=False`).
+    """
     if not conversation_id:
         return None
     s_addr, s_tok, _ = session_ls_endpoint(
@@ -539,6 +570,10 @@ def get_conversation(conversation_id, *, env=None, timeout=1.5, pane_id='', pane
         proj = _project_conversation(data)
         if proj:
             return proj
+    if _forbid_global_ls_for_session(
+        conversation_id, env=env, pane_id=pane_id, pane_pid=pane_pid, forbid_global=forbid_global,
+    ):
+        return None
     data = _rpc('GetConversation', {'conversationId': conversation_id}, env=env, timeout=timeout)
     return _project_conversation(data)
 
@@ -580,8 +615,12 @@ def list_conversations(bound_ids=(), *, env=None, timeout=1.5, page_size=100, pa
                 if proj:
                     out[proj['id']] = proj
                     reachable = True
+        elif _forbid_global_ls_for_session(sid, env=env, pane_id=p_id, pane_pid=p_pid):
+            # CLI window without verified per-session LS: drop potentially stale sender/global runState
+            # so callers fall back to the seat's own local session/transcript state.
+            out.pop(sid, None)
         elif sid not in out:
-            proj = get_conversation(sid, env=env, timeout=timeout, saved=saved)
+            proj = get_conversation(sid, env=env, timeout=timeout, pane_id=p_id, pane_pid=p_pid, saved=saved)
             if proj:
                 out[proj['id']] = proj
                 reachable = True
@@ -934,7 +973,7 @@ def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, pause
     now = time.time() if now is None else now
     session_states = load_session_states() if session_states is None else session_states
     paused = store.read_json(store.state('paused.json'), {}) if paused is None else paused
-    brain_dirs = brain_directories() if brain_dirs is None else brain_dirs
+    brain_dirs = brain_directories(env) if brain_dirs is None else brain_dirs
     live_convs = {} if live_convs is None else live_convs
     entry = reg['seats'].get(seat_id, {})
     sids = seat_session_ids(seat_id, reg, session_states)

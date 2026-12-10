@@ -1067,6 +1067,13 @@ def run(argv=None):
         harness = argv[argv.index('--harness') + 1] if '--harness' in argv else 'claude'
         from . import hook
         return hook.main(harness)
+    if (os.environ.get('ANTIGRAVITY_LS_ADDRESS')
+            and argv[:1] not in ([], ['help'], ['version'])
+            and not (argv[:1] == ['dispatch'] and '--watch-queue' in argv)
+            and not (argv[:1] == ['init'] and ('--dry-run' in argv or '--plan' in argv))
+            and store.home().exists()):
+        from . import antigravity_api
+        store.audit(antigravity_api.record_ls_env)
     if argv[:2] == ['rules', 'try']:
         return cmd_rules_try(argv[2:])
     ap = argparse.ArgumentParser(prog='agent-kit', description=t('cli.description'))
