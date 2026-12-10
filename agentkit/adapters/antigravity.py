@@ -62,7 +62,7 @@ def to_tool(call):
     tl = tool(name, 'other', paths=paths, text=json.dumps(args, ensure_ascii=False)[:2000])
     # Routing fields remain available even when a long prompt truncates the text preview.
     if name in ('invoke_subagent', 'call_mcp_tool', 'ConversationService/CreateConversation'):
-        keys = ('TypeName',) if name == 'invoke_subagent' else (
+        keys = ('TypeName', 'Workspace', 'Role', 'Model') if name == 'invoke_subagent' else (
             'ServerName', 'ToolName', 'MethodName', 'method', 'methodName')
         tl['args'] = {k: args[k] for k in keys if isinstance(args.get(k), str)}
         if name != 'invoke_subagent' and (reason := conversation_reuse_reason(args)):
@@ -142,11 +142,79 @@ def last_checkpoint(transcript):
     return last
 
 
+def _parse_source_metadata(raw):
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    s = raw.strip()
+    if s.startswith('{'):
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    out = {}
+    for key in ('rootConversationId', 'parentConversationId', 'conversationId', 'agentId', 'agent_id'):
+        m = re.search(rf'\b{key}\s*[:=]\s*["\']?([0-9a-zA-Z_-]+)["\']?', s)
+        if m:
+            out[key] = m.group(1)
+    if re.search(r'\b(?:isSubagent|is_subagent|subagent)\s*[:=]\s*(?:true|1)\b', s, re.I):
+        out['isSubagent'] = True
+    return out
+
+
+def _detect_subagent(data, env=None):
+    """Detect Antigravity subagent context from payload and ANTIGRAVITY_SOURCE_METADATA.
+
+    Only uses env ANTIGRAVITY_SOURCE_METADATA when its conversationId matches payload conversationId
+    (prevents shared-LS or outer-shell metadata from misclassifying unrelated conversations as subagents).
+    Returns (is_subagent, parent_session_id, agent_id).
+    """
+    env = os.environ if env is None else env
+    payload_conv = str(data.get('conversationId') or '').strip()
+    if data.get('sourceMetadata'):
+        meta = _parse_source_metadata(data.get('sourceMetadata'))
+    else:
+        env_meta = _parse_source_metadata(env.get('ANTIGRAVITY_SOURCE_METADATA', ''))
+        env_conv = str(env_meta.get('conversationId') or '').strip()
+        if payload_conv and env_conv and env_conv.lower() != payload_conv.lower():
+            meta = {}
+        elif payload_conv and not env_conv:
+            meta = {}
+        else:
+            meta = env_meta
+    conv_id = payload_conv or str(meta.get('conversationId') or '').strip()
+    root_id = str(
+        data.get('rootConversationId') or data.get('parentConversationId')
+        or meta.get('rootConversationId') or meta.get('parentConversationId') or ''
+    ).strip()
+    explicit_agent = str(
+        data.get('agentId') or data.get('agent_id') or meta.get('agentId') or meta.get('agent_id') or ''
+    ).strip()
+    explicit_flag = bool(
+        data.get('isSubagent') or data.get('is_subagent') or data.get('subagent')
+        or meta.get('isSubagent') or meta.get('is_subagent') or meta.get('subagent')
+        or explicit_agent
+    )
+    root_differs = bool(root_id and conv_id and root_id.lower() != conv_id.lower())
+    if not (root_differs or explicit_flag):
+        return False, conv_id, ''
+    parent_sid = root_id if root_differs else (root_id or conv_id)
+    agent_id = explicit_agent or (conv_id if root_differs else '') or conv_id or 'subagent'
+    return True, parent_sid, agent_id
+
+
 def parse(data):
     name = data.get('hookEventName', '')
     cwd = data.get('cwd') or (data.get('workspacePaths') or [os.getcwd()])[0]
-    e = {'harness': 'antigravity', 'session': data.get('conversationId', ''), 'cwd': cwd,
+    is_subagent, session_id, agent_id = _detect_subagent(data)
+    e = {'harness': 'antigravity', 'session': session_id, 'cwd': cwd,
          'transcript': data.get('transcriptPath', '') or '', 'prompt': data.get('lastUserInput', '') or ''}
+    if is_subagent:
+        e['is_subagent'] = True
+        e['agent_id'] = agent_id
     if name == 'SessionStart':
         e.update(event='session_start', reason='startup')
     elif name == 'PreInvocation':

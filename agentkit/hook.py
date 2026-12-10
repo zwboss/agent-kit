@@ -55,7 +55,8 @@ def unseated_context(e, s):
     return {'seat': '', 'session': e.get('session', ''), 'registry': {'governance': '', 'seats': {}},
             'domain': '', 'domain_epoch': '', 'tier': 2 if seats.strict() else 1, 'tags': [], 'governance': False,
             'registered': True, 'project': s.get('project', ''), 'state': s, 'harness': e['harness'],
-            'ephemeral': True, 'cwd': e.get('cwd', ''), 'commit': []}
+            'ephemeral': True, 'cwd': e.get('cwd', ''), 'commit': [],
+            'is_subagent': bool(e.get('is_subagent') or e.get('agent_id')), 'agent_id': e.get('agent_id') or ''}
 
 
 def context(e, s, *, reg=None, resolve_identity=True):
@@ -73,7 +74,8 @@ def context(e, s, *, reg=None, resolve_identity=True):
     return {'seat': seat, 'session': sid, 'registry': reg, 'domain': domain, 'domain_epoch': epoch, 'tier': tier,
             'tags': reg['seats'].get(seat, {}).get('tags', []), 'governance': gov,
             'registered': seats._registered(reg, seat, sid), 'project': s.get('project', ''),
-            'state': s, 'harness': e['harness'], 'ephemeral': False, 'cwd': e.get('cwd', ''), 'commit': []}
+            'state': s, 'harness': e['harness'], 'ephemeral': False, 'cwd': e.get('cwd', ''), 'commit': [],
+            'is_subagent': bool(e.get('is_subagent') or e.get('agent_id')), 'agent_id': e.get('agent_id') or ''}
 
 
 def judge(seat, cwd, command='', write='', text='', harness='claude', session_id=''):
@@ -654,6 +656,10 @@ def on_user_turn(e, s, ctx):
             s['inbox_told'] = key
     daily_lines(ctx, s, delivery)
     seat_messages(ctx, delivery)
+    ext_txt = str(e.get('external_prompt') or '')
+    is_bg_task_msg = ext_txt.startswith(('Task id ', 'Background command is still running'))
+    if e.get('harness') == 'antigravity' and is_ext and not e.get('self_todo_wakeup') and not is_bg_task_msg:
+        delivery.add(t('wakeup.source-line-hint'))
     errors_notice(s, delivery)
     if s.get('tmux_window_id') and os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'):
         def _mark_running():
@@ -700,9 +706,74 @@ def shell_tool_key(e):
     return e.get('tool_use_id') or hashlib.sha256((e['cwd'] + '\0' + tool['command']).encode()).hexdigest()
 
 
+_SUBAGENT_CID_RE = re.compile(
+    r'(?:conversationId|conversation_id)["\'\s:=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})',
+    re.I,
+)
+_ANY_UUID_RE = re.compile(r'\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b', re.I)
+
+
+def _extract_subagent_conv_id(response):
+    """Extract a child subagent conversationId UUID from an invoke_subagent toolResponse."""
+    if isinstance(response, dict):
+        for k in ('conversationId', 'conversation_id', 'subagentConversationId', 'id'):
+            val = response.get(k)
+            if isinstance(val, str) and _ANY_UUID_RE.fullmatch(val.strip()):
+                return val.strip().lower()
+        for sub in ('data', 'result', 'output'):
+            if sub in response:
+                found = _extract_subagent_conv_id(response[sub])
+                if found:
+                    return found
+        try:
+            blob = json.dumps(response, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return ''
+    elif isinstance(response, str):
+        blob = response
+    else:
+        return ''
+    m = _SUBAGENT_CID_RE.search(blob)
+    if m:
+        return m.group(1).lower()
+    m2 = _ANY_UUID_RE.search(blob)
+    return m2.group(1).lower() if m2 else ''
+
+
+def count_live_subagents(s, *, env=None):
+    """Query LS GetConversation for tracked child subagent CIDs and return live RUN_STATE_RUNNING IDs.
+
+    Prunes finished non-running CIDs from `s['spawned_subagents']`. Fail-open (returns []) when LS is unreachable.
+    """
+    from . import antigravity_api
+    tracked = [str(c).strip().lower() for c in (s.get('spawned_subagents') or ()) if _ANY_UUID_RE.fullmatch(str(c or '').strip())]
+    if not tracked:
+        return []
+    live = []
+    keep = []
+    for cid in dict.fromkeys(tracked):
+        conv = antigravity_api.get_conversation(cid, env=env)
+        if conv is None:
+            # LS unreachable or transient lookup failure -> fail-open (never count as running).
+            keep.append(cid)
+            continue
+        rs = str(conv.get('runState') or '').upper()
+        if rs == 'RUN_STATE_RUNNING':
+            live.append(cid)
+            keep.append(cid)
+        elif 'WAITING' in rs:
+            keep.append(cid)
+    s['spawned_subagents'] = keep[-20:]
+    return live
+
+
 def on_before_tool(e, s, ctx):
     s['tool_started'] = time.time()
     tl = e.get('tool') or {}
+    if tl.get('name') == 'invoke_subagent':
+        live = count_live_subagents(s)
+        ctx['live_subagents'] = live
+        ctx['live_subagent_count'] = len(live)
     pol = store.path('policy.json')
     if any(store.rel(p) == 'policy.json' for p in tl.get('paths', [])) or 'policy.json' in tl.get('command', ''):
         s['policy_before'] = pol.read_text(errors='replace') if pol.exists() else None
@@ -954,6 +1025,12 @@ def on_after_tool(e, s, ctx):
             record_turn_progress(s, ctx, 'did_work')
         saw_own_write(s, ctx, p)
         jot(journal.wrote, s, ctx, p)
+    if execution_confirmed and tl.get('name') == 'invoke_subagent':
+        child_cid = _extract_subagent_conv_id(tl.get('response'))
+        if child_cid:
+            tracked = [c for c in (s.get('spawned_subagents') or ()) if c != child_cid]
+            tracked.append(child_cid)
+            s['spawned_subagents'] = tracked[-20:]
     if execution_confirmed and (not s['background_wait'] or e.get('agent_id')) and background_wait(tl):
         record_turn_progress(s, ctx, 'background_wait')
     if tl.get('kind') == 'shell' and work_observed and not rejected_paths:
@@ -1062,7 +1139,7 @@ def after_write(p, s, ctx, me, tl, *, work_observed):
     tracks_todo = is_todo or config.extra_match(p, 'todo_files_extra')
     if work_observed and not out and tracks_todo:
         record_turn_progress(s, ctx, 'touched_todo')
-    if tl.get('kind') == 'write':
+    if tl.get('kind') == 'write' or (config.feature('norms') and norms.kind(p, ctx['project'])):
         edits = s['edits']
         edits[p] = edits.get(p, 0) + 1
         normalized = str(p).replace('\\', '/')
@@ -1142,6 +1219,9 @@ def shell_effects(cmd, s, ctx, rejected_paths, *, execution_confirmed, successfu
                 s['touched_durable'] = True
                 if details and details[0] == 'rule':
                     s['touched_rule'] = True
+        elif sub[:1] == ['dispatch']:
+            if execution_confirmed and successful and ctx.get('governance'):
+                s['touched_rule'] = True
         elif sub[:1] in (['memory'], ['norms'], ['rules'], ['seat'], ['error']):
             s['touched_durable'] = True
         for w in shell.mentioned_paths(c, here):

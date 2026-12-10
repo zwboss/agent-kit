@@ -16,7 +16,8 @@ from agentkit.adapters import antigravity
 
 PACKS = ['multi-window', 'codex-collab', 'git-workflow']
 PACK_IDS = {
-    'multi-window': {'PK-seat-reuse-guard', 'PK-tell-must-wakeup', 'PK-ceo-no-hands-on-work'},
+    'multi-window': {'PK-seat-reuse-guard', 'PK-tell-must-wakeup', 'PK-ceo-no-hands-on-work',
+                     'PK-prefer-structured-seat-inspect', 'PK-governance-precheck'},
     'codex-collab': {'PK-backend-code-via-codex', 'PK-codex-model-routing', 'PK-browser-via-codex',
                      'PK-codex-work-verify-remind'},
     'git-workflow': {'PK-prefer-main-branch', 'PK-github-privacy-guard'},

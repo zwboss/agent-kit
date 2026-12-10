@@ -1,4 +1,9 @@
 {
   "max_l3_per_lead": 4,
-  "ceo_guard": {"allowed_write_paths": [], "allowed_git_repos": [], "blocked_commands": []}
+  "governance_precheck": true,
+  "ceo_guard": {
+    "allowed_write_paths": [],
+    "allowed_git_repos": [],
+    "blocked_commands": []
+  }
 }

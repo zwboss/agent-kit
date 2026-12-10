@@ -2426,5 +2426,316 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         )
 
 
+    def test_n0103_norms_edit_triggers_hook_first_even_on_short_affirmative(self):
+        """N-0103 (1): Editing norms.md in state['edits'] triggers AK-rule-landed Hook-first check
+        even when the user only replied with a short affirmative containing no norm-landing keywords."""
+        from agentkit import builtin
+
+        # Short affirmative prompt without any norm-landing keyword, but norms.md was edited!
+        ev = {'event': 'turn_stop', 'reply': '好的，已更新 norms.md。'}
+        ctx_block = {'tier': 1, 'governance': True, 'state': {'prompt': '好的', 'edits': {str(self.home() / 'norms.md'): 1}}}
+        msg = builtin.rule_landed(ev, ctx_block)
+        self.assertIsNotNone(msg)
+
+        # Passes when a rule/Hook was touched this turn.
+        ctx_rule = {'tier': 1, 'governance': True, 'state': {'prompt': '好的', 'edits': {str(self.home() / 'norms.md'): 1}, 'touched_rule': True}}
+        self.assertIsNone(builtin.rule_landed(ev, ctx_rule))
+
+        # Passes when reply gives HOOK_INFEASIBLE explanation.
+        ev_infeasible = {'event': 'turn_stop', 'reply': '该约束涉及语义判断，无法用 Hook 校验，因此只更新了 norms.md。'}
+        self.assertIsNone(builtin.rule_landed(ev_infeasible, ctx_block))
+
+        # Regular non-norms edit with short affirmative does NOT trigger AK-rule-landed.
+        ctx_other = {'tier': 1, 'governance': True, 'state': {'prompt': '好的', 'edits': {'/tmp/app.py': 1}}}
+        self.assertIsNone(builtin.rule_landed(ev, ctx_other))
+
+    def test_n0103_invoke_subagent_args_preserved_beyond_2000_chars(self):
+        """N-0103 (2): Antigravity adapter extracts ('TypeName', 'Workspace', 'Role', 'Model') into tl['args']
+        for invoke_subagent even when Prompt exceeds 2000 characters and truncates tl['text']."""
+        from agentkit.adapters import antigravity as agy_ad
+
+        long_prompt = 'A' * 4500
+        tl = agy_ad.to_tool({
+            'name': 'invoke_subagent',
+            'args': {
+                'Prompt': long_prompt,
+                'TypeName': 'self',
+                'Workspace': 'branch',
+                'Role': 'Code Worker',
+                'Model': 'inherit',
+            },
+        })
+        self.assertLessEqual(len(tl['text']), 2000)
+        self.assertNotIn('branch', tl['text'])  # truncated out of text preview!
+        self.assertEqual(tl.get('args'), {
+            'TypeName': 'self',
+            'Workspace': 'branch',
+            'Role': 'Code Worker',
+            'Model': 'inherit',
+        })
+
+    def test_n0103_antigravity_subagent_detection_and_hard_block_todo_and_push(self):
+        """N-0103 (3): Antigravity adapter detects subagent via payload rootConversationId != conversationId
+        or ANTIGRAVITY_SOURCE_METADATA, sets is_subagent & agent_id, and AK-subagent-guard hard-blocks
+        subagent edits to todo.md and git push while allowing read-only todo access and main-window edits."""
+        from agentkit import hook, todo as todo_mod
+        from agentkit.adapters import antigravity as agy_ad
+        from unittest import mock
+
+        store.write_json(store.path('policy.json'), {'packs': ['coding']})
+        config._cache.clear()
+        parent_sid = self.lead_sid
+        child_sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        todo_path = str(todo_mod.file_of('name:frontend-lead'))
+
+        # Detection via payload rootConversationId != conversationId
+        parsed1 = agy_ad.parse({
+            'hookEventName': 'PreToolUse',
+            'conversationId': child_sid,
+            'rootConversationId': parent_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'edit_file', 'args': {'Path': todo_path, 'Replacement': 'x'}},
+        })
+        self.assertTrue(parsed1.get('is_subagent'))
+        self.assertEqual(parsed1.get('agent_id'), child_sid)
+        self.assertEqual(parsed1.get('session'), parent_sid)
+
+        # Detection via ANTIGRAVITY_SOURCE_METADATA JSON env var
+        meta_json = json.dumps({'rootConversationId': parent_sid, 'conversationId': child_sid})
+        with mock.patch.dict(os.environ, {'ANTIGRAVITY_SOURCE_METADATA': meta_json}):
+            parsed2 = agy_ad.parse({
+                'hookEventName': 'PreToolUse',
+                'conversationId': child_sid,
+                'cwd': str(self.project),
+                'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'git push origin feat'}},
+            })
+        self.assertTrue(parsed2.get('is_subagent'))
+        self.assertEqual(parsed2.get('agent_id'), child_sid)
+        self.assertEqual(parsed2.get('session'), parent_sid)
+
+        # Hard-block subagent editing todo.md via edit_file
+        out_todo, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': child_sid,
+            'rootConversationId': parent_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'edit_file', 'args': {'Path': todo_path, 'Replacement': '- [ ] fake'}},
+        })
+        res_todo = json.loads(out_todo)
+        self.assertEqual(res_todo.get('decision'), 'deny')
+        self.assertIn('PK-subagent-isolation', res_todo.get('reason', ''))
+
+        # Hard-block subagent writing todo.md via shell redirection
+        out_sh_todo, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': child_sid,
+            'rootConversationId': parent_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'run_command', 'args': {'CommandLine': f'echo x >> {todo_path}'}},
+        })
+        res_sh_todo = json.loads(out_sh_todo)
+        self.assertEqual(res_sh_todo.get('decision'), 'deny')
+        self.assertIn('PK-subagent-isolation', res_sh_todo.get('reason', ''))
+
+        # Hard-block subagent running git push
+        out_push, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': child_sid,
+            'rootConversationId': parent_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'git push origin feat/test'}},
+        })
+        res_push = json.loads(out_push)
+        self.assertEqual(res_push.get('decision'), 'deny')
+        self.assertIn('PK-subagent-isolation', res_push.get('reason', ''))
+
+        # Read-only cat on todo.md by subagent is allowed!
+        out_read, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': child_sid,
+            'rootConversationId': parent_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'run_command', 'args': {'CommandLine': f'cat {todo_path}'}},
+        })
+        self.assertEqual(out_read, '')
+
+        # Main window (not a subagent) editing its own todo.md is allowed!
+        out_main, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': parent_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'edit_file', 'args': {'Path': todo_path, 'Replacement': '- [ ] real'}},
+        })
+        self.assertEqual(out_main, '')
+
+    def test_n0103_live_subagents_concurrency_guard_prune_and_fail_open(self):
+        """N-0103 (4): after_tool(invoke_subagent) records child conversationId from toolResponse;
+        before_tool(invoke_subagent) queries LS GetConversation for live RUN_STATE_RUNNING count,
+        blocks launching a 3rd concurrent subagent, allows once one finishes, and fails open when LS is unreachable."""
+        from agentkit import hook, session
+        from unittest import mock
+
+        store.write_json(store.path('policy.json'), {'packs': ['coding']})
+        config._cache.clear()
+        parent_sid = self.lead_sid
+        sub1 = '11111111-aaaa-bbbb-cccc-000000000001'
+        sub2 = '11111111-aaaa-bbbb-cccc-000000000002'
+        self.ls.set_conv(sub1, title='Sub 1', run_state='RUN_STATE_RUNNING')
+        self.ls.set_conv(sub2, title='Sub 2', run_state='RUN_STATE_RUNNING')
+
+        # Record 2 spawned subagents via PostToolUse(invoke_subagent)
+        for sub_id, resp in (
+            (sub1, {'conversationId': sub1, 'status': 'started'}),
+            (sub2, f'Launched subagent conversationId={sub2} in background'),
+        ):
+            hook.handle('antigravity', {
+                'hookEventName': 'PostToolUse',
+                'conversationId': parent_sid,
+                'cwd': str(self.project),
+                'toolCall': {'name': 'invoke_subagent', 'args': {'TypeName': 'self', 'Workspace': 'branch', 'Role': 'W', 'Prompt': 'work'}},
+                'toolResponse': resp,
+            })
+        self.assertEqual(session.load(parent_sid).get('spawned_subagents'), [sub1, sub2])
+
+        # With 2 live RUN_STATE_RUNNING subagents -> 3rd invoke_subagent is BLOCKED!
+        out_block, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': parent_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'invoke_subagent', 'args': {'TypeName': 'self', 'Workspace': 'branch', 'Role': 'W3', 'Prompt': 'third'}},
+        })
+        res_block = json.loads(out_block)
+        self.assertEqual(res_block.get('decision'), 'deny')
+        self.assertIn('PK-subagent-isolation', res_block.get('reason', ''))
+
+        # Once sub1 finishes (RUN_STATE_IDLE), live count drops to 1 and sub1 is pruned -> 3rd invoke_subagent ALLOWED!
+        self.ls.set_conv(sub1, title='Sub 1', run_state='RUN_STATE_IDLE')
+        out_allow, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': parent_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'invoke_subagent', 'args': {'TypeName': 'self', 'Workspace': 'branch', 'Role': 'W3', 'Prompt': 'third'}},
+        })
+        self.assertEqual(out_allow, '')
+        self.assertEqual(session.load(parent_sid).get('spawned_subagents'), [sub2])
+
+        # Fail-open when LS is unreachable (GetConversation returns None): even with 2 tracked CIDs, never false-blocks!
+        s = session.load(parent_sid)
+        s['spawned_subagents'] = [sub1, sub2]
+        session.save(parent_sid, s)
+        with mock.patch.object(antigravity_api, 'get_conversation', return_value=None):
+            out_open, _, _ = hook.handle('antigravity', {
+                'hookEventName': 'PreToolUse',
+                'conversationId': parent_sid,
+                'cwd': str(self.project),
+                'toolCall': {'name': 'invoke_subagent', 'args': {'TypeName': 'self', 'Workspace': 'branch', 'Role': 'W3', 'Prompt': 'offline'}},
+            })
+        self.assertEqual(out_open, '')
+
+
+    def test_n0107_coding_and_multiwindow_packs_wakeup_hint_and_gov_dispatch_rule(self):
+        """N-0107:
+        - coding pack PK-subagent-isolation blocks unisolated `self` subagent (even with >2000 char Prompt),
+          PK-subagent-workspace-remind reminds on custom non-readonly subagent.
+        - multi-window pack PK-prefer-structured-seat-inspect reminds on tmux capture-pane;
+          PK-governance-precheck self-activates only when governance has a reviewer seat and skips reviewer target.
+        - hook.py injects wakeup.source-line-hint ONLY on Antigravity external wakeups (not self_todo).
+        - governance running `agent-kit dispatch` marks touched_rule so editing norms.md + dispatching Hook passes."""
+        from agentkit import hook, rules, session
+
+        store.write_json(store.path('policy.json'), {'packs': ['coding', 'multi-window']})
+        config._cache.clear()
+
+        # 1. coding pack: unisolated `self` blocked even when Prompt > 2000 chars; branch allowed!
+        long_prompt = 'X' * 3000
+        out_uniso, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': self.lead_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'invoke_subagent', 'args': {'Prompt': long_prompt, 'TypeName': 'self', 'Workspace': 'inherit'}},
+        })
+        self.assertEqual(json.loads(out_uniso).get('decision'), 'deny')
+        self.assertIn('PK-subagent-isolation', out_uniso)
+
+        out_iso, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'PreToolUse',
+            'conversationId': self.lead_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'invoke_subagent', 'args': {'Prompt': long_prompt, 'TypeName': 'self', 'Workspace': 'branch'}},
+        })
+        self.assertEqual(out_iso, '')
+
+        # Custom non-readonly subagent triggers remind (not block).
+        ev_custom = {'event': 'before_tool', 'tool': {'name': 'invoke_subagent', 'kind': 'other', 'args': {'TypeName': 'custom-coder'}}}
+        blocks, reminds, _ = rules.run(ev_custom, {'seat': 'name:frontend-lead'})
+        self.assertEqual(blocks, [])
+        self.assertIn('PK-subagent-workspace-remind', [r for r, _ in reminds])
+
+        # 2. multi-window pack: PK-prefer-structured-seat-inspect (remind only) & PK-governance-precheck (dynamic).
+        ev_cap = {'event': 'before_tool', 'tool': {'name': 'run_command', 'kind': 'shell', 'command': 'tmux capture-pane -pt %1'}}
+        b_cap, r_cap, _ = rules.run(ev_cap, {'seat': 'name:frontend-lead'})
+        self.assertEqual(b_cap, [])
+        self.assertIn('PK-prefer-structured-seat-inspect', [r for r, _ in r_cap])
+
+        # Without a reviewer seat registered, PK-governance-precheck is silent (zero noise!).
+        gov_seat = f'dir:{self.project}'
+        ev_disp = {'event': 'before_tool', 'tool': {'name': 'run_command', 'kind': 'shell', 'command': 'agent-kit dispatch name:frontend-lead "do work"'}}
+        _, r_no_rev, _ = rules.run(ev_disp, {'seat': gov_seat, 'governance': True, 'registry': seats.registry()})
+        self.assertNotIn('PK-governance-precheck', [r for r, _ in r_no_rev])
+
+        # Once a reviewer/journal seat IS registered, PK-governance-precheck reminds for non-reviewer targets and skips reviewer itself!
+        seats.admit('name:reviewer-seat', 'independent reviewer', tags_=['journal', 'readonly'])
+        reg_with_rev = seats.registry()
+        _, r_with_rev, _ = rules.run(ev_disp, {'seat': gov_seat, 'governance': True, 'registry': reg_with_rev})
+        self.assertIn('PK-governance-precheck', [r for r, _ in r_with_rev])
+        ev_to_rev = {'event': 'before_tool', 'tool': {'name': 'run_command', 'kind': 'shell', 'command': 'agent-kit dispatch name:reviewer-seat "check this"'}}
+        _, r_to_rev, _ = rules.run(ev_to_rev, {'seat': gov_seat, 'governance': True, 'registry': reg_with_rev})
+        self.assertNotIn('PK-governance-precheck', [r for r, _ in r_to_rev])
+
+        # 3. External native wakeup injects source-line hint on Antigravity (not on self_todo wakeup).
+        tr = self.home() / 'brain' / self.lead_sid / '.system_generated' / 'logs' / 'transcript.jsonl'
+        tr.parent.mkdir(parents=True, exist_ok=True)
+        s = session.load(self.lead_sid)
+        s.update(sid=self.lead_sid, seat='name:frontend-lead', prompt='old', last_user_input='old')
+        session.save(self.lead_sid, s)
+        dispatch.record_external_wakeup(self.lead_sid, '请查收收件箱任务 N-0999 并按要求执行', ref='N-0999')
+        out_ext, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'PreInvocation', 'conversationId': self.lead_sid,
+            'cwd': str(self.project), 'invocationNum': 0, 'lastUserInput': 'old', 'transcriptPath': str(tr),
+        })
+        ext_msgs = [x['systemMessage']['systemMessage'] for x in json.loads(out_ext)['injectSteps']]
+        self.assertIn(t('wakeup.source-line-hint'), ext_msgs)
+        # Also verify zh rendering of wakeup.source-line-hint.
+        config.set_config(language='zh')
+        dispatch.record_external_wakeup(self.lead_sid, '请查收收件箱任务 N-0998 并按要求执行', ref='N-0998')
+        out_ext_zh, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'PreInvocation', 'conversationId': self.lead_sid,
+            'cwd': str(self.project), 'invocationNum': 0, 'lastUserInput': 'old', 'transcriptPath': str(tr),
+        })
+        self.assertIn('首行注明', out_ext_zh)
+
+        # self_todo wakeup does NOT inject the external sender source-line hint.
+        dispatch.record_external_wakeup(self.lead_sid, '【空闲待办接力】请处理本窗口待办：Task 1', ref='self-todo:1', kind='self_todo')
+        out_self, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'PreInvocation', 'conversationId': self.lead_sid,
+            'cwd': str(self.project), 'invocationNum': 0, 'lastUserInput': 'old', 'transcriptPath': str(tr),
+        })
+        self.assertNotIn('首行注明', out_self)
+        self.assertNotIn('Woken by an external native message', out_self)
+
+        # 4. Governance running `agent-kit dispatch` marks touched_rule=True.
+        s_gov = session.load(self.gov_sid)
+        s_gov.update(sid=self.gov_sid, seat=gov_seat, touched_rule=False)
+        session.save(self.gov_sid, s_gov)
+        hook.handle('antigravity', {
+            'hookEventName': 'PostToolUse',
+            'conversationId': self.gov_sid,
+            'cwd': str(self.project),
+            'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'agent-kit dispatch name:frontend-lead "add hook"'}},
+            'toolResponse': {'exitCode': 0, 'stdout': 'N-0001 dispatched'},
+        })
+        self.assertTrue(session.load(self.gov_sid).get('touched_rule'))
+
+
 if __name__ == '__main__':
     unittest.main()

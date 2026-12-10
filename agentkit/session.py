@@ -37,6 +37,7 @@ def _load_state(sid):
         s.setdefault(k, v if not isinstance(v, (list, dict)) else type(v)())
     s.setdefault('pending', [])
     s.setdefault('seen', {})
+    s.setdefault('spawned_subagents', [])
     return s
 
 

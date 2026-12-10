@@ -1303,15 +1303,29 @@ def norm_landing_guide(e, ctx):
         return norm_landing_message(ctx, norm_landing_role(ctx))
 
 
+def _edited_norms(st):
+    edits = st.get('edits') or {}
+    if not isinstance(edits, dict):
+        return False
+    return any(Path(str(p)).name == 'norms.md' and bool(n) for p, n in edits.items())
+
+
 def rule_landed(e, ctx):
     st = ctx.get('state') or {}
+    reply = e.get('reply', '') or ''
+    if re.search(r'不用落到文件|not a standing rule|already covered by', reply, re.I):
+        return None
+    # Direct norms.md edits always require a Hook guard or an explicit HOOK_INFEASIBLE explanation,
+    # even when the user replied with a short affirmative without explicit norm-landing keywords.
+    if _edited_norms(st) and not st.get('touched_rule') and not HOOK_INFEASIBLE.search(reply):
+        return t('rule.rule-landed-hook-first')
     said = st.get('prompt') or e.get('prompt') or ''
     said = re.sub(r'<[a-z-]+[^>]*>.*?</[a-z-]+>', ' ', said, flags=re.S)
     if not said.strip() or said.lstrip().startswith('<'):
         return None
     explicit = norm_landing_request(said)
     word = explicit or (len(said) <= 600 and fuzzy_standing_instruction(said, self_test=ctx.get('self_test')))
-    if not word or re.search(r'不用落到文件|not a standing rule|already covered by', e.get('reply', ''), re.I):
+    if not word:
         return None
     if explicit:
         role = norm_landing_role(ctx)
@@ -1319,7 +1333,7 @@ def rule_landed(e, ctx):
             return t('rule.rule-landed-work', guide=norm_landing_message(ctx, role))
         if not (st.get('touched_durable') or st.get('proposed')):
             return norm_landing_message(ctx, role)
-        if not st.get('touched_rule') and not HOOK_INFEASIBLE.search(e.get('reply') or ''):
+        if not st.get('touched_rule') and not HOOK_INFEASIBLE.search(reply):
             return t('rule.rule-landed-hook-first')
     elif not (st.get('touched_durable') or st.get('proposed')):
         return t('rule.rule-landed', word=word)
@@ -1504,7 +1518,13 @@ RULES = [
                   ({'event': 'turn_stop', 'tier': 1, 'governance': False, 'reply': 'Done.',
                     'state': {'prompt': '把这个落成规范', 'proposed': True, 'touched_rule': True}}, 'pass'),
                   ({'event': 'turn_stop', 'reply': 'This cannot be checked mechanically.',
-                    'state': {'prompt': '把这个落成规范', 'touched_durable': True}}, 'pass')]),
+                    'state': {'prompt': '把这个落成规范', 'touched_durable': True}}, 'pass'),
+                  ({'event': 'turn_stop', 'reply': '好的，已更新 norms.md。',
+                    'state': {'prompt': '好的', 'edits': {'/tmp/norms.md': 1}}}, 'block'),
+                  ({'event': 'turn_stop', 'reply': '已同步更新 Hook 守卫和 norms.md。',
+                    'state': {'prompt': '好的', 'edits': {'/tmp/norms.md': 1}, 'touched_rule': True}}, 'pass'),
+                  ({'event': 'turn_stop', 'reply': '无法用 Hook 校验，因此只更新了 norms.md。',
+                    'state': {'prompt': '好的', 'edits': {'/tmp/norms.md': 1}}}, 'pass')]),
     Rule('AK-reply-language', ['turn_stop'], reply_language, fields=F(
         reversible='yes', evidence='final replies drifted to English after long autonomous work',
         detect='share of CJK letters in the final reply, code, paths and identifiers left out'),
