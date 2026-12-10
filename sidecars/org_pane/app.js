@@ -609,10 +609,8 @@
     const g = state.graph;
     if (!g) return;
     const canvas = $('org-canvas');
-    const resetBtn = $('reset-layout-btn');
     const isFree = Boolean(state.customLayout);
     canvas.classList.toggle('is-free-layout', isFree);
-    resetBtn.classList.toggle('hidden', !isFree);
 
     if (isFree) {
       const domainById = new Map((g.domains || []).map(d => [d.id, d]));
@@ -1325,6 +1323,7 @@
     state.customLayout = null;
     savePrefs();
     renderMap();
+    fetchGraph({ force: true });
     showToast('已恢复自动布局');
   });
 
