@@ -119,6 +119,47 @@ def mine(seat):
     return parse(store.managed_path(f, f.parent))
 
 
+def self_todo_title_hash(title):
+    return hashlib.sha1(str(title or '').strip().encode('utf-8')).hexdigest()[:12]
+
+
+def eligible_self_todos(seat, *, today=None):
+    """Return eligible local todo items for idle self-relay, sorted by priority.
+
+    Strict filter (pure file parse, never executes `verify` commands):
+    - no `waiting`, no `after`, no `verify`
+    - either no `due` field, or a valid canonical `due <= today`
+    Priority: due items (earliest due first, then file order), followed by plain items (file order).
+    """
+    if not seat:
+        return []
+    f = file_of(seat, create=False)
+    if not f.is_file():
+        return []
+    today_date = date.fromisoformat(today or store.today())
+    due_items = []
+    plain_items = []
+    for it in parse(store.managed_path(f, f.parent)):
+        if it.get('waiting') or it.get('after') or it.get('verify'):
+            continue
+        if 'due' in it:
+            d = parse_due(it['due'])
+            if d is None or d > today_date:
+                continue
+            due_items.append((d, it.get('line', 0), it))
+        else:
+            plain_items.append((it.get('line', 0), it))
+    due_items.sort(key=lambda x: (x[0], x[1]))
+    plain_items.sort(key=lambda x: x[0])
+    return [x[2] for x in due_items] + [x[1] for x in plain_items]
+
+
+def next_self_todo(seat, *, today=None):
+    """Return the single highest-priority eligible local todo item, or None."""
+    items = eligible_self_todos(seat, today=today)
+    return items[0] if items else None
+
+
 def add(seat, title, done_when):
     """Append an item to a seat's file with one to-do field per line in done_when."""
     f = file_of(seat, create=False)

@@ -612,6 +612,12 @@ def on_user_turn(e, s, ctx):
     if begin_turn(e, s):
         s['turns_since_base'] = s.get('turns_since_base', 0) + 1
     delivery = session.Delivery(session_budget())
+    if ctx.get('seat') and not e.get('self_todo_wakeup'):
+        if store.state('dispatch-queue.json').exists() or store.state('self-todo-guard.json').exists():
+            def _cancel_self_todo():
+                from . import dispatch
+                dispatch.cancel_self_todo(ctx['seat'], reason='user_or_external_turn', reset_streak=True)
+            store.audit(_cancel_self_todo)
     said = e.get('prompt', '')
     is_ext = bool(e.get('external_wakeup'))
     flags = None if is_ext else prompt_flags(s, ctx, said)
@@ -1205,14 +1211,34 @@ def on_turn_stop(e, s, ctx):
     for rule, _ in out:
         jot(journal.blocked, s, ctx, rule, at_stop=True)
     if not out:  # the turn ends here (sent back, it goes on and ends later)
+        was_question = bool(s.get('question_in_flight'))
+        has_bg_wait = bool(s.get('background_wait'))
+        has_reply = bool(str(reply or '').strip())
+        has_err = False
+        if e.get('transcript') and has_reply and not was_question and not has_bg_wait:
+            try:
+                tp = Path(e['transcript'])
+                if len(tp.parents) >= 4:
+                    from . import antigravity_api
+                    tr_info = antigravity_api._transcript_info(s.get('sid', ''), [tp.parents[3]])
+                    if tr_info and (tr_info.get('model_error') or tr_info.get('tool_error') or tr_info.get('waiting_question')):
+                        has_err = True
+            except OSError:
+                pass
+        allow_self_todo = bool(has_reply and not was_question and not has_bg_wait and not has_err)
         s['question_in_flight'] = False
         s['last_turn_end'] = time.time()
         jot(journal.close, s, 'done', reply)
         in_tm = bool(os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'))
-        if in_tm or store.state('dispatch-queue.json').exists():
+        has_todo_file = bool(ctx.get('seat') and todo.file_of(ctx['seat'], create=False).is_file())
+        if in_tm or store.state('dispatch-queue.json').exists() or has_todo_file:
             def _after_stop():
                 from . import dispatch
-                dispatch.on_turn_finished(ctx['seat'])
+                dispatch.on_turn_finished(
+                    ctx['seat'],
+                    session_id=ctx.get('session', ''),
+                    allow_self_todo=allow_self_todo,
+                )
             store.audit(_after_stop)
     r = {'block': out}
     if not out and config.config().get('show_background'):
@@ -1258,6 +1284,10 @@ def on_pre_invocation(e, s, ctx):
             ext_label = (ext_marker.get('trigger') if ext_marker else '') or ext_tr_text
             e['external_wakeup'] = True
             e['external_prompt'] = ext_label
+            e['self_todo_wakeup'] = bool(
+                (ext_marker and ext_marker.get('kind') == 'self_todo')
+                or str(ext_label or '').startswith('【空闲待办接力】')
+            )
             e['prompt'] = ''
         e['event'] = 'user_turn'
         return on_user_turn(e, s, ctx)

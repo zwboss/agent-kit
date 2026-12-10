@@ -4,17 +4,21 @@ import os
 import subprocess
 import time
 
-from . import activity, antigravity_api, config, govern, seats, store, tmux
+from . import activity, antigravity_api, config, govern, seats, store, tmux, todo
 
 QUEUE_FILE = 'dispatch-queue.json'
 GUARD_FILE = 'dispatch-guard.json'
+SELF_TODO_GUARD_FILE = 'self-todo-guard.json'
 EXTERNAL_WAKEUP_FILE = 'external-wakeups.json'
 WATCHER_LOCK = 'dispatch-watcher.lock'
 DEFAULT_TRIGGER = '请查收收件箱任务 {id} 并按要求执行'
 DEFAULT_UPSTREAM_TRIGGER = '请查收治理收件箱 {id} 并处理'
+SELF_TODO_PREFIX = '【空闲待办接力】'
 DEFAULT_MAX_HOPS = 3
 DEFAULT_COOLDOWN_SECONDS = 30.0
 DEFAULT_ACTIVE_QUIET_SECONDS = 25.0
+DEFAULT_SELF_TODO_IDLE_SECONDS = 60.0
+DEFAULT_SELF_TODO_MAX_CONSECUTIVE = 3
 MAX_GUARD_ENTRIES = 200
 
 
@@ -37,6 +41,99 @@ def active_quiet_seconds():
     if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
         return DEFAULT_ACTIVE_QUIET_SECONDS
     return float(val)
+
+
+def self_todo_idle_seconds():
+    val = config.policy().get('self_todo_idle_seconds', DEFAULT_SELF_TODO_IDLE_SECONDS)
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+        return DEFAULT_SELF_TODO_IDLE_SECONDS
+    return float(val)
+
+
+def self_todo_max_consecutive():
+    val = config.policy().get('self_todo_max_consecutive', DEFAULT_SELF_TODO_MAX_CONSECUTIVE)
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        return DEFAULT_SELF_TODO_MAX_CONSECUTIVE
+    return val
+
+
+def self_todo_excluded(seat):
+    if not seat:
+        return True
+    pol = config.policy()
+    excluded = pol.get('self_todo_except_seats') or pol.get('self_todo_exclude_seats') or ()
+    if not isinstance(excluded, (list, tuple, set)):
+        return False
+    slug = seat.partition(':')[2] if ':' in seat else seat
+    return any(isinstance(x, str) and x.strip() in (seat, slug) for x in excluded)
+
+
+def format_self_todo_trigger(title):
+    clean = ' '.join(str(title or '').splitlines()).strip()[:160]
+    return (
+        f'{SELF_TODO_PREFIX}请处理本窗口待办：{clean}'
+        '（只读调研可甩 research 子代理，独立代码改动可用 branch 隔离，'
+        '同工作区或运维治理事项直接在主线程推进，完成后由主窗复核并勾销 todo.md）'
+    )
+
+
+def self_todo_guard_key(seat, title, *, today=None):
+    day = today or store.today()
+    th = todo.self_todo_title_hash(title)
+    return f'self-todo:{day}:{seat}:{th}'
+
+
+def _read_self_todo_guard():
+    data = store.read_json(store.state(SELF_TODO_GUARD_FILE), {})
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault('triggered', {})
+    data.setdefault('consecutive', {})
+    return data
+
+
+def _record_self_todo_wakeup(seat, guard_key, title, *, now=None):
+    now = time.time() if now is None else float(now)
+    cutoff = now - 7 * 86400
+    path = store.state(SELF_TODO_GUARD_FILE)
+    with store.update_json(path, within=store.state()) as g:
+        trig = g.setdefault('triggered', {})
+        for k in list(trig):
+            if isinstance(trig.get(k), dict) and float(trig[k].get('at', 0)) < cutoff:
+                trig.pop(k, None)
+        trig[guard_key] = {'at': now, 'seat': seat, 'title': str(title or '')[:160]}
+        streak = g.setdefault('consecutive', {})
+        streak[seat] = int(streak.get(seat) or 0) + 1
+
+
+def reset_self_todo_streak(seat):
+    if not seat:
+        return
+    path = store.state(SELF_TODO_GUARD_FILE)
+    if not path.exists():
+        return
+    with store.update_json(path, within=store.state()) as g:
+        streak = g.get('consecutive')
+        if isinstance(streak, dict) and seat in streak:
+            streak[seat] = 0
+
+
+def cancel_self_todo(seat, *, reason='interrupted_by_turn', reset_streak=False):
+    """Cancel any queued `self_todo` wakeup for `seat` and optionally reset consecutive streak."""
+    cancelled = 0
+    path = store.state(QUEUE_FILE)
+    if seat and path.exists():
+        with store.update_json(path, within=store.state()) as d:
+            for it in d.get('items') or ():
+                if (isinstance(it, dict) and it.get('status') == 'queued'
+                        and it.get('seat') == seat and it.get('direction') == 'self_todo'):
+                    it['status'] = 'cancelled'
+                    it['closed'] = store.now()
+                    it['note'] = reason
+                    cancelled += 1
+    if reset_streak and seat:
+        reset_self_todo_streak(seat)
+    return cancelled
 
 
 def _read_queue():
@@ -151,7 +248,7 @@ def _register_chain(item_id, *, reply_to='', chain_id=''):
         return resolved, _chain_hops(g, resolved), dict(g)
 
 
-def record_external_wakeup(session_id, trigger, *, ref='', now=None):
+def record_external_wakeup(session_id, trigger, *, ref='', kind='', now=None):
     """Record a pending native `agentapi send-message` wakeup for `session_id` so hook.py
     recognizes the incoming `PreInvocation` (invocationNum=0 with stale lastUserInput)."""
     sid = str(session_id or '').strip()
@@ -166,7 +263,10 @@ def record_external_wakeup(session_id, trigger, *, ref='', now=None):
             for k in list(items):
                 if float((items.get(k) or {}).get('at', 0)) < cutoff:
                     items.pop(k, None)
-            items[sid] = {'at': now, 'trigger': str(trigger or '')[:240], 'ref': str(ref or '')}
+            entry = {'at': now, 'trigger': str(trigger or '')[:240], 'ref': str(ref or '')}
+            if kind:
+                entry['kind'] = str(kind)
+            items[sid] = entry
     except OSError:
         pass
 
@@ -215,6 +315,8 @@ def _wakeup_title(direction='', group=None):
         if dirs == {'downstream'}:
             return 'agent-kit 派单'
         return 'agent-kit 派单/回报'
+    if direction == 'self_todo':
+        return 'agent-kit 待办接力'
     if direction == 'upstream':
         return 'agent-kit 回报'
     if direction == 'downstream':
@@ -270,17 +372,35 @@ def _item_key(entry):
 
 
 def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction='downstream',
-            item_id='', source_seat='', chain_id='', not_before=0.0, guard_key=''):
+            item_id='', source_seat='', chain_id='', not_before=0.0, guard_key='',
+            todo_title='', todo_hash=''):
     path = store.state(QUEUE_FILE)
     key = item_id or notice_id
+    dedupe_key = key or guard_key
     woken_key = guard_key or key
     with store.update_json(path, within=store.state()) as d:
         d.setdefault('next', 1)
         d.setdefault('items', [])
-        # Guardrail (a): do not duplicate a queued wakeup for the same item/notice.
-        if key:
+        # Self-todo cap: at most 1 queued self_todo per seat (updates in place without inbox spam).
+        if direction == 'self_todo':
             for existing in d['items']:
-                if isinstance(existing, dict) and existing.get('status') == 'queued' and _item_key(existing) == key:
+                if (isinstance(existing, dict) and existing.get('status') == 'queued'
+                        and existing.get('seat') == seat and existing.get('direction') == 'self_todo'):
+                    existing['session'] = session_id or existing.get('session', '')
+                    existing['trigger'] = trigger
+                    existing['reason'] = reason or existing.get('reason', 'self_todo_idle')
+                    existing['guard_key'] = guard_key
+                    existing['todo_title'] = todo_title
+                    existing['todo_hash'] = todo_hash
+                    existing['not_before'] = float(not_before or 0.0)
+                    return existing['id']
+        # Guardrail (a): do not duplicate a queued wakeup for the same item/notice/guard_key.
+        if dedupe_key:
+            for existing in d['items']:
+                if not isinstance(existing, dict) or existing.get('status') != 'queued':
+                    continue
+                ex_key = _item_key(existing) or existing.get('guard_key', '')
+                if ex_key == dedupe_key or (guard_key and existing.get('guard_key') == guard_key):
                     if reason:
                         existing['reason'] = reason
                     if guard_key:
@@ -298,7 +418,7 @@ def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction
             'session': session_id,
             'notice_id': notice_id,
             'item_id': item_id,
-            'chain_id': chain_id or key,
+            'chain_id': chain_id or dedupe_key,
             'trigger': trigger,
             'reason': reason,
             'not_before': float(not_before or 0.0),
@@ -309,6 +429,10 @@ def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction
         }
         if woken_key and woken_key != key:
             entry['guard_key'] = woken_key
+        if todo_title:
+            entry['todo_title'] = todo_title
+        if todo_hash:
+            entry['todo_hash'] = todo_hash
         d['items'].append(entry)
         # Prune old completed entries (> 50).
         done = [it for it in d['items'] if it.get('status') != 'queued']
@@ -711,6 +835,84 @@ def _format_merged_trigger(group):
     return f"请查收收件箱任务 {', '.join(notices)} 并按要求执行"
 
 
+def schedule_self_todo(seat, *, session_id='', env=None, start_watcher=True, now=None, today=None):
+    """Schedule an idle self-relay wakeup for the highest-priority eligible local todo of `seat`."""
+    env = os.environ if env is None else env
+    now = time.time() if now is None else float(now)
+    idle_s = self_todo_idle_seconds()
+    if idle_s <= 0 or not config.feature('todo'):
+        return {'seat': seat or '', 'action': 'disabled'}
+    if not seat or self_todo_excluded(seat):
+        return {'seat': seat or '', 'action': 'excluded'}
+    # External queued wakeup takes strict precedence over self_todo.
+    if any(q.get('direction') != 'self_todo' for q in queued_for(seat)):
+        cancel_self_todo(seat, reason='yielded_to_external', reset_streak=False)
+        return {'seat': seat, 'action': 'yielded'}
+    sguard = _read_self_todo_guard()
+    if int((sguard.get('consecutive') or {}).get(seat) or 0) >= self_todo_max_consecutive():
+        return {'seat': seat, 'action': 'max-consecutive'}
+    reg = seats.registry(cache_import=False)
+    session_states = antigravity_api.load_session_states()
+    sids = antigravity_api.seat_session_ids(seat, reg, session_states)
+    sid = session_id if (session_id and antigravity_api.UUID_SID.fullmatch(str(session_id))) else (sids[0] if sids else '')
+    if not _can_use_agentapi(sid, session_states, env=env, prefer_cache=True):
+        return {'seat': seat, 'action': 'no-agentapi'}
+    day = today or store.today()
+    triggered = sguard.get('triggered') or {}
+    chosen = None
+    chosen_key = ''
+    for it in todo.eligible_self_todos(seat, today=day):
+        gkey = self_todo_guard_key(seat, it['title'], today=day)
+        if gkey not in triggered:
+            chosen = it
+            chosen_key = gkey
+            break
+    if not chosen:
+        cancel_self_todo(seat, reason='no_eligible_todo', reset_streak=False)
+        return {'seat': seat, 'action': 'no-eligible-todo'}
+    trigger = format_self_todo_trigger(chosen['title'])
+    th = todo.self_todo_title_hash(chosen['title'])
+    not_before = now + idle_s
+    qid = enqueue(
+        seat, '', trigger, session_id=sid, reason='self_todo_idle', direction='self_todo',
+        item_id='', source_seat='self', chain_id=chosen_key, not_before=not_before,
+        guard_key=chosen_key, todo_title=chosen['title'], todo_hash=th,
+    )
+    if start_watcher:
+        ensure_watcher(env=env)
+    return {'seat': seat, 'action': 'queued', 'queue_id': qid, 'guard_key': chosen_key,
+            'title': chosen['title'], 'not_before': not_before}
+
+
+def _live_bg_tasks_for_seats(target_seats, reg, session_states, *, env=None, live_convs=None):
+    """Check attributed live bg_tasks for `target_seats` using CID-aware attribution."""
+    if not target_seats or not tmux.in_tmux(env):
+        return {}
+    try:
+        _, bg_meta = tmux.map_seats_to_windows(reg, session_states=session_states, env=env, include_bg_meta=True)
+    except Exception:
+        return {}
+    if not bg_meta:
+        return {}
+    seat_sids_map = {}
+    sid_to_seat = {}
+    for seat_id in sorted(reg.get('seats') or {}):
+        sids = antigravity_api.seat_session_ids(seat_id, reg, session_states)
+        seat_sids_map[seat_id] = sids
+        for sid in sids:
+            sl = str(sid).lower()
+            if sl and sl not in sid_to_seat:
+                sid_to_seat[sl] = seat_id
+    live_convs = live_convs or {}
+    host_running = {
+        seat_id: any((live_convs.get(sid) or {}).get('runState') == 'RUN_STATE_RUNNING' for sid in sids)
+        for seat_id, sids in seat_sids_map.items()
+    }
+    return antigravity_api.attribute_bg_tasks(
+        bg_meta, sid_to_seat, host_running_by_seat=host_running, seat_sids=seat_sids_map,
+    )
+
+
 def drain_queue(*, seat=None, env=None, now=None):
     """Attempt to wake any queued seats that have become idle and passed cooldown; cancel handled items."""
     env = os.environ if env is None else env
@@ -721,11 +923,20 @@ def drain_queue(*, seat=None, env=None, now=None):
     reg = seats.registry(cache_import=False)
     session_states = antigravity_api.load_session_states()
     guard = _read_guard()
+    self_guard = _read_self_todo_guard()
     limit = max_hops()
+    self_limit = self_todo_max_consecutive()
+    self_idle_enabled = self_todo_idle_seconds() > 0 and config.feature('todo')
     events = []
     with store.update_json(path, within=store.state()) as d:
         items = d.get('items') or []
+        external_queued_seats = {
+            it.get('seat', '')
+            for it in items
+            if isinstance(it, dict) and it.get('status') == 'queued' and it.get('direction') != 'self_todo'
+        }
         by_seat = {}
+        self_by_seat = {}
         for it in items:
             if not isinstance(it, dict) or it.get('status') != 'queued':
                 continue
@@ -735,6 +946,52 @@ def drain_queue(*, seat=None, env=None, now=None):
             key = _item_key(it)
             woken_key = it.get('guard_key') or key
             direction = it.get('direction') or ('upstream' if it.get('item_id') else 'downstream')
+            if direction == 'self_todo':
+                # Never mix self_todo with external wakeups: yield & cancel immediately.
+                if target in external_queued_seats:
+                    it['status'] = 'cancelled'
+                    it['closed'] = store.now()
+                    it['note'] = 'yielded to external wakeup'
+                    events.append({'seat': target, 'direction': 'self_todo', 'guard_key': woken_key,
+                                   'action': 'cancelled-yielded'})
+                    continue
+                if not self_idle_enabled or self_todo_excluded(target):
+                    it['status'] = 'cancelled'
+                    it['closed'] = store.now()
+                    it['note'] = 'self_todo disabled'
+                    events.append({'seat': target, 'direction': 'self_todo', 'guard_key': woken_key,
+                                   'action': 'cancelled-disabled'})
+                    continue
+                if woken_key and woken_key in (self_guard.get('triggered') or {}):
+                    it['status'] = 'already-woken'
+                    it['closed'] = store.now()
+                    it['note'] = 'already triggered today'
+                    events.append({'seat': target, 'direction': 'self_todo', 'guard_key': woken_key,
+                                   'action': 'already-woken'})
+                    continue
+                if int((self_guard.get('consecutive') or {}).get(target) or 0) >= self_limit:
+                    it['status'] = 'degraded'
+                    it['closed'] = store.now()
+                    it['note'] = f'max consecutive self_todo ({self_limit}) reached'
+                    events.append({'seat': target, 'direction': 'self_todo', 'guard_key': woken_key,
+                                   'action': 'degraded-max-consecutive'})
+                    continue
+                not_before = float(it.get('not_before') or 0.0)
+                if not_before > now and it.get('reason') != 'active_quiet_wait':
+                    continue
+                # Re-verify live todo.parse() right before sending; cancel as stale if removed/changed.
+                eligible_now = todo.eligible_self_todos(target)
+                want_hash = it.get('todo_hash') or (todo.self_todo_title_hash(it.get('todo_title', '')) if it.get('todo_title') else '')
+                still_valid = any(todo.self_todo_title_hash(x['title']) == want_hash for x in eligible_now) if want_hash else bool(eligible_now)
+                if not still_valid:
+                    it['status'] = 'stale'
+                    it['closed'] = store.now()
+                    it['note'] = 'todo removed or no longer eligible'
+                    events.append({'seat': target, 'direction': 'self_todo', 'guard_key': woken_key,
+                                   'action': 'stale'})
+                    continue
+                self_by_seat[target] = it
+                continue
             if woken_key and woken_key in (guard.get('woken_items') or {}):
                 it['status'] = 'already-woken'
                 it['closed'] = store.now()
@@ -881,6 +1138,91 @@ def drain_queue(*, seat=None, env=None, now=None):
                     'action': 'woken',
                     'run_state': run_state,
                 })
+        # Drain self_todo separately (NEVER mixed with external messages, NEVER falls back to tmux send_wakeup).
+        if self_by_seat:
+            live_convs_cache = {}
+            self_details = {}
+            for target in self_by_seat:
+                sid, run_state, busy, waiting_user, conv = _seat_run_state_detail(
+                    target, reg, session_states=session_states, env=env,
+                )
+                self_details[target] = (sid, run_state, busy, waiting_user, conv)
+                if sid and isinstance(conv, dict):
+                    live_convs_cache[sid] = conv
+            bg_by_seat = _live_bg_tasks_for_seats(
+                list(self_by_seat), reg, session_states, env=env, live_convs=live_convs_cache,
+            )
+            for target, it in self_by_seat.items():
+                sid, run_state, busy, waiting_user, conv = self_details[target]
+                use_agentapi = _can_use_agentapi(sid, session_states, env=env, prefer_cache=True)
+                if not use_agentapi or not antigravity_api.ls_reachable(env=env, prefer_cache=True):
+                    it['attempts'] = int(it.get('attempts') or 0) + 1
+                    it['status'] = 'degraded'
+                    it['reason'] = 'ls_offline'
+                    it['closed'] = store.now()
+                    it['note'] = 'agentapi/ls unavailable for self_todo (no tmux fallback)'
+                    events.append({'seat': target, 'direction': 'self_todo',
+                                   'guard_key': it.get('guard_key', ''), 'action': 'degraded-ls-offline'})
+                    continue
+                st = (session_states or {}).get(sid) or {}
+                if busy or waiting_user or st.get('question_in_flight') or st.get('background_wait'):
+                    new_reason = (
+                        'waiting_user' if (waiting_user or st.get('question_in_flight'))
+                        else ('background_wait' if st.get('background_wait') else 'busy')
+                    )
+                    if it.get('reason') != new_reason:
+                        it['reason'] = new_reason
+                        reason_changed = True
+                    continue
+                if bg_by_seat.get(target):
+                    if it.get('reason') != 'bg_tasks':
+                        it['reason'] = 'bg_tasks'
+                        reason_changed = True
+                    continue
+                win = tmux.find_seat_window(target, reg, session_states=session_states, env=env) if in_tm else None
+                if win:
+                    quiet_reason, quiet_until = _check_active_window_guard(
+                        sid, win, session_states, conv=conv, env=env, now=now,
+                    )
+                    if quiet_reason:
+                        if it.get('reason') != quiet_reason:
+                            it['reason'] = quiet_reason
+                            reason_changed = True
+                        if quiet_until and float(it.get('not_before') or 0.0) != quiet_until:
+                            it['not_before'] = quiet_until
+                        continue
+                sent = antigravity_api.send_agentapi_message(
+                    sid, it['trigger'], title=_wakeup_title('self_todo'), env=env, prefer_cache=True,
+                )
+                it['attempts'] = int(it.get('attempts') or 0) + 1
+                if sent.get('ok'):
+                    gkey = it.get('guard_key', '')
+                    record_external_wakeup(sid, it['trigger'], ref=gkey, kind='self_todo', now=now)
+                    it['status'] = 'woken'
+                    it['closed'] = store.now()
+                    _record_self_todo_wakeup(target, gkey, it.get('todo_title', ''), now=now)
+                    self_guard = _read_self_todo_guard()
+                    events.append({
+                        'seat': target,
+                        'direction': 'self_todo',
+                        'guard_key': gkey,
+                        'action': 'woken',
+                        'transport': 'agentapi',
+                        'run_state': run_state,
+                    })
+                else:
+                    # Strict no-tmux-fallback for self_todo: mark degraded and stop.
+                    it['status'] = 'degraded'
+                    it['reason'] = sent.get('reason') or 'agentapi_failed'
+                    it['closed'] = store.now()
+                    it['note'] = 'agentapi failed for self_todo (no tmux fallback)'
+                    events.append({
+                        'seat': target,
+                        'direction': 'self_todo',
+                        'guard_key': it.get('guard_key', ''),
+                        'action': 'degraded-agentapi-failed',
+                        'reason': it['reason'],
+                    })
     if events or reason_changed:
         _best_effort_sync(env)
     return events
@@ -949,13 +1291,16 @@ def watch_queue(*, poll_interval=3.0, max_seconds=3600, env=None):
     return 0
 
 
-def on_turn_finished(seat, *, env=None):
-    """Hook callback after a turn stops: trigger queued wakeup watcher and sync tmux badges."""
+def on_turn_finished(seat, *, session_id='', allow_self_todo=False, env=None, start_watcher=True, now=None):
+    """Hook callback after a turn stops: trigger queued wakeup watcher, schedule idle self-todo relay, and sync tmux badges."""
     env = os.environ if env is None else env
     in_tm = tmux.in_tmux(env)
+    has_external = bool(seat and any(q.get('direction') != 'self_todo' for q in queued_for(seat)))
     if seat and queued_for(seat):
-        if in_tm or antigravity_api.resolve_agentapi_cmd(env=env):
+        if start_watcher and (in_tm or antigravity_api.resolve_agentapi_cmd(env=env)):
             ensure_watcher(env=env)
+    if seat and allow_self_todo and not has_external:
+        schedule_self_todo(seat, session_id=session_id, env=env, start_watcher=start_watcher, now=now)
     if in_tm:
         _best_effort_sync(env)
 

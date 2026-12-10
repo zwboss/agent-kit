@@ -2215,5 +2215,216 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertNotIn('ANTIGRAVITY_CSRF_TOKEN', dumped)
 
 
+    def test_n0096_self_todo_eligibility_priority_hook_guards_and_cancel_reset(self):
+        """N-0096 (1a/1b/1c/1d):
+        - todo.eligible_self_todos excludes waiting/after/verify (never runs verify) and future/invalid due,
+          prioritizing due <= today before plain items.
+        - hook.py on_turn_stop outside tmux with todo.md present skips self_todo on question_in_flight,
+          background_wait, empty reply, or stop-block, and schedules 1 self_todo on normal finish without
+          writing to inbox.json.
+        - on_user_turn cancels queued self_todo and resets consecutive streak on real user / external turn,
+          while preserving streak on self_todo's own wakeup."""
+        from agentkit import hook, session, todo as todo_mod
+        from unittest import mock
+
+        tmp = Path(tempfile.mkdtemp(prefix='ak-n0096-1-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        fake_agentapi, _, _ = self._make_fake_agentapi(tmp)
+        os.environ.pop('AGENT_KIT_DISABLE_AGENTAPI', None)
+        os.environ['AGENT_KIT_AGENTAPI_CMD'] = str(fake_agentapi)
+        os.environ.pop('TMUX', None)  # non-tmux first run!
+
+        lead = 'name:frontend-lead'
+        self.ls.set_conv(self.lead_sid, title='Frontend Lead', run_state='RUN_STATE_IDLE')
+        todo_mod.file_of(lead).write_text(
+            '- [ ] Waiting on human\n  waiting: user\n'
+            '- [ ] Depends on another job\n  after: upstream deploy\n'
+            '- [ ] Has verify command\n  verify: echo should-never-run\n'
+            '- [ ] Future due task\n  due: 2099-12-31\n'
+            '- [ ] Plain task first\n'
+            '- [ ] Overdue task high priority\n  due: 2020-01-01\n'
+        )
+        with mock.patch.object(todo_mod, 'run_verify', side_effect=AssertionError('verify must never run in hook')):
+            eligible = todo_mod.eligible_self_todos(lead, today='2026-12-10')
+        self.assertEqual([x['title'] for x in eligible], ['Overdue task high priority', 'Plain task first'])
+
+        tr = self.home() / 'brain' / self.lead_sid / '.system_generated' / 'logs' / 'transcript.jsonl'
+        tr.parent.mkdir(parents=True, exist_ok=True)
+        # Seed session state bound to lead.
+        s = session.load(self.lead_sid)
+        s.update(sid=self.lead_sid, seat=lead, prompt='hi', last_user_input='hi')
+        session.save(self.lead_sid, s)
+
+        def write_reply(text):
+            tr.write_text(json.dumps({
+                'type': 'PLANNER_RESPONSE', 'stepId': 'st-1', 'text': text,
+            }) + '\n', encoding='utf-8')
+
+        # 1a: question_in_flight / background_wait / empty reply must NOT schedule self_todo.
+        with mock.patch.object(dispatch, 'ensure_watcher', return_value=True):
+            for mut, reply_txt in (
+                ({'question_in_flight': True, 'background_wait': False}, 'Waiting for your choice.'),
+                ({'question_in_flight': False, 'background_wait': True}, 'Waiting on background job.'),
+                ({'question_in_flight': False, 'background_wait': False}, ''),
+            ):
+                s = session.load(self.lead_sid)
+                s.update(mut)
+                session.save(self.lead_sid, s)
+                write_reply(reply_txt)
+                hook.handle('antigravity', {
+                    'hookEventName': 'Stop', 'conversationId': self.lead_sid,
+                    'cwd': str(self.project), 'transcriptPath': str(tr),
+                })
+                self.assertEqual([q for q in dispatch.queue_items('queued') if q.get('direction') == 'self_todo'], [])
+
+            # Normal turn finish outside tmux (with todo.md present, no prior dispatch-queue.json!) schedules 1 self_todo.
+            s = session.load(self.lead_sid)
+            s.update(question_in_flight=False, background_wait=False)
+            session.save(self.lead_sid, s)
+            write_reply('All done cleanly.')
+            hook.handle('antigravity', {
+                'hookEventName': 'Stop', 'conversationId': self.lead_sid,
+                'cwd': str(self.project), 'transcriptPath': str(tr),
+            })
+
+        queued = [q for q in dispatch.queue_items('queued') if q.get('direction') == 'self_todo']
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]['todo_title'], 'Overdue task high priority')
+        self.assertIn('【空闲待办接力】', queued[0]['trigger'])
+        self.assertIn('research', queued[0]['trigger'])
+        self.assertIn('branch', queued[0]['trigger'])
+        self.assertIn('todo.md', queued[0]['trigger'])
+        # ZERO fake N-xxxx notices written to seat inbox.json!
+        self.assertEqual(store.read_json(govern.seatbox(lead), {}).get('items', []), [])
+
+        # 1c: Simulate self_todo wakeup -> streak stays intact; then real user turn -> cancels & resets streak to 0!
+        dispatch._record_self_todo_wakeup(lead, 'self-todo:2026-12-10:k1', 'Overdue task high priority')
+        self.assertEqual(dispatch._read_self_todo_guard()['consecutive'].get(lead), 1)
+        # Self-todo's own wakeup arrives via PreInvocation (invocationNum=0, stale lastUserInput, kind='self_todo').
+        dispatch.record_external_wakeup(self.lead_sid, queued[0]['trigger'], ref=queued[0]['guard_key'], kind='self_todo')
+        hook.handle('antigravity', {
+            'hookEventName': 'PreInvocation', 'conversationId': self.lead_sid,
+            'cwd': str(self.project), 'invocationNum': 0, 'lastUserInput': 'hi', 'transcriptPath': str(tr),
+        })
+        self.assertEqual(dispatch._read_self_todo_guard()['consecutive'].get(lead), 1)
+
+        # Real user prompt arrives -> cancels queued self_todo AND resets streak to 0!
+        hook.handle('antigravity', {
+            'hookEventName': 'PreInvocation', 'conversationId': self.lead_sid,
+            'cwd': str(self.project), 'invocationNum': 0, 'lastUserInput': 'new real user task', 'transcriptPath': str(tr),
+        })
+        self.assertEqual([q for q in dispatch.queue_items('queued') if q.get('direction') == 'self_todo'], [])
+        self.assertEqual(dispatch._read_self_todo_guard()['consecutive'].get(lead), 0)
+
+    def test_n0096_self_todo_pitfalls_dedupe_yield_stale_bg_cap_policy_and_no_tmux_fallback(self):
+        """N-0096 (2a/2b/2c/2d/2e/2f):
+        - (2a) enqueue dedupes by guard_key and caps queued self_todo at 1 per seat.
+        - (2b) external queued message cancels/yields self_todo (never mixed); stale todo cancels on re-verify;
+          live bg_tasks blocks sending without degrading.
+        - (2c) self-todo-guard.json enforces 1x/day per todo and max 3 consecutive independent of max_hops.
+        - (2d) policy self_todo_idle_seconds=0 disables globally; self_todo_except_seats excludes seat.
+        - (2e) agentapi failure / LS offline marks degraded and NEVER falls back to tmux.send_wakeup."""
+        from agentkit import todo as todo_mod
+        from unittest import mock
+
+        tmp = Path(tempfile.mkdtemp(prefix='ak-n0096-2-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        fake_agentapi, log_file, fail_flag = self._make_fake_agentapi(tmp)
+        os.environ.pop('AGENT_KIT_DISABLE_AGENTAPI', None)
+        os.environ['AGENT_KIT_AGENTAPI_CMD'] = str(fake_agentapi)
+
+        lead = 'name:frontend-lead'
+        reg = seats.registry()
+        opened = tmux.open_seat_window(lead, reg, session_id=self.lead_sid, focus=False, env=os.environ)
+        self.ls.set_conv(self.lead_sid, title='Frontend Lead', run_state='RUN_STATE_IDLE')
+        todo_mod.file_of(lead).write_text(
+            '- [ ] Task Alpha\n'
+            '- [ ] Task Beta\n'
+            '- [ ] Task Gamma\n'
+            '- [ ] Task Delta\n'
+        )
+        base_t = 1_820_000_000.0
+
+        # (2a) Repeated schedule_self_todo keeps at most 1 queued self_todo per seat (updates in place).
+        r1 = dispatch.schedule_self_todo(lead, session_id=self.lead_sid, env=os.environ, start_watcher=False, now=base_t)
+        r2 = dispatch.schedule_self_todo(lead, session_id=self.lead_sid, env=os.environ, start_watcher=False, now=base_t + 5)
+        self.assertEqual(r1['action'], 'queued')
+        self.assertEqual(r1['queue_id'], r2['queue_id'])
+        self.assertEqual(len([q for q in dispatch.queue_items('queued') if q.get('direction') == 'self_todo']), 1)
+
+        # Before 60s idle buffer elapses, drain_queue does NOT send.
+        self.assertEqual(dispatch.drain_queue(env=os.environ, now=base_t + 30.0), [])
+
+        # (2b) Live bg_tasks holds self_todo without sending.
+        with mock.patch.object(dispatch, '_live_bg_tasks_for_seats', return_value={lead: ['pytest tests/']}):
+            ev_bg = dispatch.drain_queue(env=os.environ, now=base_t + 70.0)
+        self.assertEqual(ev_bg, [])
+        self.assertEqual(dispatch.queue_items('queued')[0]['reason'], 'bg_tasks')
+
+        # (2b) External wakeup queued for same seat cancels/yields self_todo (never mixed in same group!).
+        mid = govern.tell(lead, 'external task from CEO', kind='dispatch')
+        dispatch.enqueue(lead, mid, f'请查收收件箱任务 {mid} 并按要求执行', session_id=self.lead_sid,
+                         reason='busy', direction='downstream', not_before=base_t + 200.0)
+        ev_yield = dispatch.drain_queue(env=os.environ, now=base_t + 75.0)
+        self.assertTrue(any(e.get('action') == 'cancelled-yielded' and e.get('direction') == 'self_todo' for e in ev_yield))
+        # Clear external queued item so subsequent checks test self_todo cleanly.
+        with store.update_json(store.state(dispatch.QUEUE_FILE), within=store.state()) as d:
+            d['items'] = [x for x in d['items'] if x.get('status') != 'queued']
+
+        # (2b) Real-time todo.parse() re-verification marks stale if todo removed before drain.
+        dispatch.schedule_self_todo(lead, session_id=self.lead_sid, env=os.environ, start_watcher=False, now=base_t + 100.0)
+        todo_mod.file_of(lead).write_text('- [ ] Task Beta\n- [ ] Task Gamma\n- [ ] Task Delta\n')
+        ev_stale = dispatch.drain_queue(env=os.environ, now=base_t + 170.0)
+        self.assertTrue(any(e.get('action') == 'stale' and e.get('direction') == 'self_todo' for e in ev_stale))
+
+        # (2c) Consecutive cap = 3 (and 1x/day per todo) independent of cross-seat max_hops!
+        todo_mod.file_of(lead).write_text(
+            '- [ ] Task 1\n- [ ] Task 2\n- [ ] Task 3\n- [ ] Task 4\n'
+        )
+        t_cur = base_t + 300.0
+        for idx, expected_title in enumerate(('Task 1', 'Task 2', 'Task 3')):
+            sr = dispatch.schedule_self_todo(lead, session_id=self.lead_sid, env=os.environ, start_watcher=False, now=t_cur)
+            self.assertEqual(sr['action'], 'queued')
+            self.assertEqual(sr['title'], expected_title)
+            with mock.patch.object(dispatch, '_live_bg_tasks_for_seats', return_value={}):
+                ev = dispatch.drain_queue(env=os.environ, now=t_cur + 65.0)
+            self.assertEqual(len(ev), 1)
+            self.assertEqual(ev[0]['action'], 'woken')
+            t_cur += 100.0
+        # 4th consecutive self_todo is blocked by consecutive cap 3!
+        sr4 = dispatch.schedule_self_todo(lead, session_id=self.lead_sid, env=os.environ, start_watcher=False, now=t_cur)
+        self.assertEqual(sr4['action'], 'max-consecutive')
+        # Reset streak -> Task 1/2/3 are STILL blocked by 1x/day guard, so Task 4 is selected!
+        dispatch.reset_self_todo_streak(lead)
+        sr4_after = dispatch.schedule_self_todo(lead, session_id=self.lead_sid, env=os.environ, start_watcher=False, now=t_cur)
+        self.assertEqual(sr4_after['action'], 'queued')
+        self.assertEqual(sr4_after['title'], 'Task 4')
+
+        # (2e) Strict NO tmux fallback on agentapi failure even when tmux window IS open & ready!
+        fail_flag.write_text('1')
+        before_tmux = [a for a in self.tmux_calls() if a[:1] == ['send-keys']]
+        with mock.patch.object(dispatch, '_live_bg_tasks_for_seats', return_value={}):
+            ev_fail = dispatch.drain_queue(env=os.environ, now=t_cur + 65.0)
+        after_tmux = [a for a in self.tmux_calls() if a[:1] == ['send-keys']]
+        self.assertEqual(before_tmux, after_tmux)  # ZERO tmux send-keys calls!
+        self.assertEqual(len(ev_fail), 1)
+        self.assertIn(ev_fail[0]['action'], ('degraded-agentapi-failed', 'degraded-ls-offline'))
+        fail_flag.unlink()
+
+        # (2d) Policy self_todo_idle_seconds=0 disables globally; self_todo_except_seats excludes seat.
+        store.write_json(store.path('policy.json'), {'self_todo_idle_seconds': 0})
+        config._cache.clear()
+        self.assertEqual(
+            dispatch.schedule_self_todo(lead, session_id=self.lead_sid, env=os.environ, start_watcher=False, now=t_cur)['action'],
+            'disabled',
+        )
+        store.write_json(store.path('policy.json'), {'self_todo_idle_seconds': 60, 'self_todo_except_seats': [lead]})
+        config._cache.clear()
+        self.assertEqual(
+            dispatch.schedule_self_todo(lead, session_id=self.lead_sid, env=os.environ, start_watcher=False, now=t_cur)['action'],
+            'excluded',
+        )
+
+
 if __name__ == '__main__':
     unittest.main()
