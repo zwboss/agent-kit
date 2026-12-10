@@ -3,6 +3,7 @@ import http.server
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -3473,6 +3474,77 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
             res_local_busy = dispatch.dispatch(lead, 'wait while locally active', env=ceo_cli_env, start_watcher=False, now=1_800_000_240.0)
             self.assertEqual(res_local_busy['action'], 'queued')
             self.assertEqual(res_local_busy['reason'], 'busy')
+
+    def test_bg_ignore_custom_patterns_validation_and_subtree_pruning(self):
+        """patterns.bg_ignore filters custom companion daemons (including child subtrees), rejects
+        non-strings / empty / whitespace-only / invalid regexes with warnings without swallowing real
+        background tasks, preserves built-in ignore patterns, and caches compiled regex tuples."""
+        # Default policy ships patterns.bg_ignore as empty list without warnings.
+        self.assertEqual(config.default_policy()['patterns']['bg_ignore'], [])
+        self.assertEqual(config.policy()['patterns']['bg_ignore'], [])
+        self.assertEqual(config.policy_warnings(), [])
+
+        proc_by_pid = {
+            '100': {'pid': '100', 'ppid': '1', 'stat': 'S', 'args': '-zsh'},
+            '101': {'pid': '101', 'ppid': '100', 'stat': 'S+', 'args': 'agy --conversation ' + self.lead_sid},
+            '102': {'pid': '102', 'ppid': '101', 'stat': 'S', 'args': 'node /opt/sidecars/org_pane/mcp_server.mjs'},
+            '103': {'pid': '103', 'ppid': '101', 'stat': 'S', 'args': 'python3 /opt/tools/companion_watcher.py --daemon'},
+            '104': {'pid': '104', 'ppid': '103', 'stat': 'S', 'args': 'sleep 60'},
+            '105': {'pid': '105', 'ppid': '101', 'stat': 'R', 'args': 'python3 /work/build_runner.py --suite full'},
+        }
+        proc_by_ppid = {
+            '1': ['100'],
+            '100': ['101'],
+            '101': ['102', '103', '105'],
+            '103': ['104'],
+        }
+
+        # 1. Baseline (no custom bg_ignore): built-in MCP server is ignored, companion + child + worker appear.
+        base_tasks = tmux.extract_bg_tasks('100', proc_by_pid, proc_by_ppid)
+        self.assertIn('companion_watcher.py --daemon', base_tasks)
+        self.assertIn('sleep 60', base_tasks)
+        self.assertIn('build_runner.py --suite full', base_tasks)
+        self.assertFalse(any('mcp_server' in x for x in base_tasks))
+
+        # 2. Custom policy patterns.bg_ignore with mixed valid, empty, whitespace, non-string, and invalid regex:
+        #    only valid non-empty regex takes effect; invalid entries record policy_warnings and never crash
+        #    or swallow real tasks; companion daemon AND its child subtree (sleep 60) are pruned.
+        self.policy(patterns={'bg_ignore': ['', '   \t\n ', 123, None, '[unclosed', r'companion_watcher\.py']})
+        pol = config.policy()
+        self.assertEqual(pol['patterns']['bg_ignore'], [r'companion_watcher\.py'])
+        warnings = config.policy_warnings()
+        self.assertEqual(len(warnings), 5)
+        for idx in range(5):
+            self.assertTrue(any(f'patterns.bg_ignore[{idx}]' in w for w in warnings), warnings)
+
+        filtered = tmux.extract_bg_tasks('100', proc_by_pid, proc_by_ppid)
+        self.assertEqual(filtered, ['build_runner.py --suite full'])
+
+        # 3. Non-list patterns.bg_ignore falls back to [] with warning and preserves real tasks + built-in ignores.
+        self.policy(patterns={'bg_ignore': 'companion_watcher'})
+        self.assertEqual(config.policy()['patterns']['bg_ignore'], [])
+        self.assertTrue(any('patterns.bg_ignore' in w for w in config.policy_warnings()))
+        restored = tmux.extract_bg_tasks('100', proc_by_pid, proc_by_ppid)
+        self.assertIn('companion_watcher.py --daemon', restored)
+        self.assertIn('build_runner.py --suite full', restored)
+        self.assertFalse(any('mcp_server' in x for x in restored))
+
+        # 4. Direct extra_ignore injection (including empty, whitespace, invalid regex, non-string) is safe,
+        #    preserves built-in _BG_IGNORE_PATTERNS, and uses tuple-keyed compiled regex cache.
+        self.policy(patterns={'bg_ignore': []})
+        injected = tmux.extract_bg_tasks(
+            '100', proc_by_pid, proc_by_ppid,
+            extra_ignore=['', '   ', 42, '[bad', r'COMPANION_WATCHER\.PY'],
+        )
+        self.assertEqual(injected, ['build_runner.py --suite full'])
+        only_empty = tmux.extract_bg_tasks('100', proc_by_pid, proc_by_ppid, extra_ignore=['', '   \t '])
+        self.assertIn('build_runner.py --suite full', only_empty)
+        self.assertFalse(any('mcp_server' in x for x in only_empty))
+        c1 = tmux._compile_bg_ignore((r'companion_watcher\.py',))
+        c2 = tmux._compile_bg_ignore((r'companion_watcher\.py',))
+        self.assertIs(c1, c2)
+        self.assertEqual(len(c1), 1)
+        self.assertTrue(bool(c1[0].flags & re.I))
 
 
 if __name__ == '__main__':

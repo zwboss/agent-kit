@@ -190,7 +190,10 @@ def validated_patterns(pol, defaults):
         if isinstance(default, list) and isinstance(value, list):
             valid = []
             for i, pattern in enumerate(value):
-                err = regex_error(pattern, compile_pattern)
+                if key == 'bg_ignore' and (not isinstance(pattern, str) or not pattern.strip()):
+                    err = 'expected a non-empty string' if isinstance(pattern, str) else 'expected a string'
+                else:
+                    err = regex_error(pattern, compile_pattern)
                 if err:
                     warnings.append(bad_pattern(f'{field}[{i}]', err))
                 else:

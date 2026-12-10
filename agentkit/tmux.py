@@ -1,4 +1,5 @@
 """tmux integration for CLI+tmux seats: window creation, mapping, wakeup, and live status badges."""
+import functools
 import os
 import re
 import shlex
@@ -137,6 +138,43 @@ _BG_IGNORE_PATTERNS = (
     re.compile(r'\bagent-kit\s+(?:hook|org|dispatch\s+--watch-queue)\b', re.I),
     re.compile(r'^ps\s+-axo\b', re.I),
 )
+
+
+@functools.lru_cache(maxsize=64)
+def _compile_bg_ignore(patterns_tuple):
+    compiled = []
+    for pat in patterns_tuple:
+        if not isinstance(pat, str) or not pat.strip():
+            continue
+        try:
+            compiled.append(re.compile(pat, re.I))
+        except (re.error, OverflowError, RecursionError):
+            continue
+    return tuple(compiled)
+
+
+def _bg_ignore_patterns(extra_ignore=None):
+    if extra_ignore is None:
+        try:
+            from . import config
+            raw = (config.policy().get('patterns') or {}).get('bg_ignore') or ()
+        except Exception:
+            raw = ()
+    else:
+        raw = extra_ignore
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        return _BG_IGNORE_PATTERNS
+    raw_strs = []
+    extra_compiled = []
+    for item in raw:
+        if isinstance(item, re.Pattern):
+            if item.pattern and item.pattern.strip():
+                extra_compiled.append(item)
+        elif isinstance(item, str) and item.strip():
+            raw_strs.append(item)
+    if not raw_strs and not extra_compiled:
+        return _BG_IGNORE_PATTERNS
+    return _BG_IGNORE_PATTERNS + _compile_bg_ignore(tuple(raw_strs)) + tuple(extra_compiled)
 _HARNESS_PROC_NAMES = {'agy', 'claude', 'codex'}
 _SHELL_PROC_NAMES = {'sh', 'zsh', 'bash', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'login', 'tmux'}
 
@@ -302,7 +340,7 @@ def _pane_tree_pids(pane_pid, proc_by_ppid):
     return visited
 
 
-def extract_bg_tasks(pane_pid, proc_by_pid, proc_by_ppid, *, include_meta=False, read_cids=None):
+def extract_bg_tasks(pane_pid, proc_by_pid, proc_by_ppid, *, include_meta=False, read_cids=None, extra_ignore=None):
     """Extract live non-infra background tasks running under a tmux pane's harness PID.
 
     Filters out zombies (stat containing Z), persistent MCP/sidecar servers (org_pane/mcp_server.mjs),
@@ -323,13 +361,15 @@ def extract_bg_tasks(pane_pid, proc_by_pid, proc_by_ppid, *, include_meta=False,
                 root_pid = cpid
                 break
 
+    ignore_patterns = _bg_ignore_patterns(extra_ignore)
+
     def is_ignored(args, stat_s=''):
         if 'Z' in (stat_s or '').upper():
             return True
         base = _proc_basename(args)
         if base in _HARNESS_PROC_NAMES or _is_bare_shell(args):
             return True
-        return any(pat.search(args or '') for pat in _BG_IGNORE_PATTERNS)
+        return any(pat.search(args or '') for pat in ignore_patterns)
 
     # Collect descendant tree under root_pid, preferring real leaf/child tasks over `zsh -c` wrappers.
     visited = {root_pid}
@@ -347,8 +387,8 @@ def extract_bg_tasks(pane_pid, proc_by_pid, proc_by_ppid, *, include_meta=False,
         args = info.get('args', '')
         if 'Z' in stat_s.upper():
             continue
-        if any(pat.search(args) for pat in _BG_IGNORE_PATTERNS):
-            continue  # skip infra subtrees (MCP server, sidecar, language_server, agent-kit hook)
+        if any(pat.search(args) for pat in ignore_patterns):
+            continue  # skip infra and configured ignored subtrees
         descendants.append(info)
         for cpid in proc_by_ppid.get(pid, ()):
             if cpid not in visited:
