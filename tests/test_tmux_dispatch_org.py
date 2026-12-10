@@ -112,10 +112,21 @@ def find_win(target):
 
 if cmd == 'display-message':
     fmt = argv[-1]
+    target = argv[argv.index('-t') + 1] if '-t' in argv else ''
+    w = None
+    if target:
+        for cand in st['windows']:
+            if target in (cand['pane_id'], cand['window_id'], str(cand['window_index']), cand['window_name']):
+                w = cand
+                break
+    if w is None:
+        w = st['windows'][0] if st['windows'] else {'window_id': '@0', 'window_index': 0, 'window_name': 'main', 'pane_id': '%0', 'opts': {}}
     if fmt == '#{session_name}':
         print(st['session'])
+    elif fmt == '#{window_id}\t#{pane_pid}\t#{@agent_kit_session}':
+        opts = w.get('opts', {})
+        print(f"{w['window_id']}\t{w.get('pane_pid', '999999')}\t{opts.get('@agent_kit_session', '')}")
     else:
-        w = st['windows'][0] if st['windows'] else {'window_id': '@0', 'window_index': 0, 'window_name': 'main', 'pane_id': '%0'}
         print(f"{st['session']}\t{w['window_id']}\t{w['window_index']}\t{w['window_name']}\t{w['pane_id']}")
 elif cmd == 'list-windows':
     for w in st['windows']:
@@ -138,7 +149,7 @@ elif cmd == 'list-panes':
             w['window_id'],
             w['window_name'],
             w['pane_id'],
-            '999999',
+            str(w.get('pane_pid', '999999')),
             'zsh',
             w.get('cwd', '/tmp'),
             opts.get('@agent_kit_seat', ''),
@@ -253,10 +264,11 @@ class FakeTmuxMixin:
         os.environ['FAKE_TMUX_STATE'] = str(self.tmux_state)
         os.environ['FAKE_TMUX_LOG'] = str(self.tmux_log)
         os.environ.pop('AGENT_KIT_NO_TMUX', None)
+        os.environ['AGENT_KIT_DISABLE_AGENTAPI'] = '1'
 
     def teardown_fake_tmux(self):
         os.environ['PATH'] = self.old_path
-        for k in ('TMUX', 'TMUX_PANE', 'FAKE_TMUX_STATE', 'FAKE_TMUX_LOG'):
+        for k in ('TMUX', 'TMUX_PANE', 'FAKE_TMUX_STATE', 'FAKE_TMUX_LOG', 'AGENT_KIT_DISABLE_AGENTAPI', 'AGENT_KIT_AGENTAPI_CMD'):
             os.environ.pop(k, None)
 
     def tmux_calls(self):
@@ -1477,6 +1489,241 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         )
         self.assertIsNotNone(blocked)
         self.assertIn('agent-kit dispatch', blocked)
+
+
+    def test_n0082_agentapi_resolve_live_env_injection_and_native_wakeup(self):
+        """N-0082: resolve_agentapi_cmd avoids ANTIGRAVITY_AGENTAPI_EXE=.../agy trap;
+        native agentapi send-message injects live cached LS env, bypasses pane user_typing/ui_overlay
+        without tmux send-keys, preserves RUN_STATE_RUNNING & active_quiet_wait, and degrades cleanly."""
+        tmp = Path(tempfile.mkdtemp(prefix='ak-agentapi-test-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+
+        # 1. Binary lookup avoids ANTIGRAVITY_AGENTAPI_EXE=/path/to/agy trap!
+        fake_agy = tmp / 'agy'
+        fake_agy.write_text('#!/bin/sh\nexit 0\n')
+        fake_agy.chmod(0o755)
+        empty_app = tmp / 'empty-app'
+        empty_app.mkdir()
+        cmd_from_agy = antigravity_api.resolve_agentapi_cmd(env={
+            'PATH': '',
+            'ANTIGRAVITY_APP_DATA_DIR': str(empty_app),
+            'ANTIGRAVITY_AGENTAPI_EXE': str(fake_agy),
+        })
+        self.assertEqual(cmd_from_agy, [str(fake_agy), 'agentapi'])
+
+        # Prefer app_data_dir/bin/agentapi wrapper when present.
+        app_bin = tmp / 'app' / 'bin'
+        app_bin.mkdir(parents=True)
+        log_file = tmp / 'agentapi.jsonl'
+        fail_flag = tmp / 'should_fail'
+        fake_agentapi = app_bin / 'agentapi'
+        fake_agentapi.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, os, sys\n'
+            'from pathlib import Path\n'
+            f'log = Path({str(log_file)!r})\n'
+            f'fail = Path({str(fail_flag)!r})\n'
+            'rec = {"argv": sys.argv[1:], "addr": os.environ.get("ANTIGRAVITY_LS_ADDRESS", ""), '
+            '"tok": os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")}\n'
+            'with log.open("a") as fh: fh.write(json.dumps(rec, ensure_ascii=False) + "\\n")\n'
+            'sys.exit(1 if fail.exists() else 0)\n',
+            encoding='utf-8',
+        )
+        fake_agentapi.chmod(0o755)
+        cmd_from_wrapper = antigravity_api.resolve_agentapi_cmd(env={
+            'PATH': '',
+            'ANTIGRAVITY_APP_DATA_DIR': str(tmp / 'app'),
+            'ANTIGRAVITY_AGENTAPI_EXE': str(fake_agy),
+        })
+        self.assertEqual(cmd_from_wrapper, [str(fake_agentapi)])
+
+        # 2. Native agentapi wakeup works even when pane has user_typing / ui_overlay (ZERO tmux send-keys!).
+        gov_seat = f'dir:{self.project}'
+        reg = seats.registry()
+        opened = tmux.open_seat_window(gov_seat, reg, session_id=self.gov_sid, focus=True, env=os.environ)
+        win_id, pane_id = opened['window_id'], opened['pane_id']
+        self.ls.set_conv(self.gov_sid, title='CEO', run_state='RUN_STATE_IDLE')
+
+        rule = '─' * 40
+        st = json.loads(self.tmux_state.read_text())
+        st.setdefault('pane_text', {})[pane_id] = f'{rule}\n> 用户正在打字草稿 [Image #1]\n{rule}\naccept-edits'
+        st['clients'] = []  # detached so Layer 2 quiet guard doesn't block
+        self.tmux_state.write_text(json.dumps(st, ensure_ascii=False))
+
+        os.environ.pop('AGENT_KIT_DISABLE_AGENTAPI', None)
+        os.environ['AGENT_KIT_AGENTAPI_CMD'] = str(fake_agentapi)
+        base_t = 1_800_000_000.0
+        iid = govern.add('proposal', '[policy] native agentapi test', 'name:frontend-lead', str(self.project),
+                         session=self.lead_sid, target='global')
+        res = dispatch.wake_upstream(iid, source_seat='name:frontend-lead', env=os.environ,
+                                     start_watcher=False, now=base_t)
+        self.assertEqual(res['action'], 'woken')
+        self.assertEqual(res.get('transport'), 'agentapi')
+        # Zero tmux send-keys wakeup calls!
+        tmux_sends = [a for a in self.tmux_calls() if a[:1] == ['send-keys'] and '-l' in a and '请查收' in a[-1]]
+        self.assertEqual(tmux_sends, [])
+        calls = [json.loads(line) for line in log_file.read_text().splitlines()]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]['argv'][0], 'send-message')
+        self.assertEqual(calls[0]['argv'][1], '--title=agent-kit 回报')
+        self.assertEqual(calls[0]['argv'][2], self.gov_sid)
+        self.assertIn(iid, calls[0]['argv'][3])
+        self.assertEqual(calls[0]['addr'], os.environ['ANTIGRAVITY_LS_ADDRESS'])
+        self.assertEqual(calls[0]['tok'], os.environ['ANTIGRAVITY_CSRF_TOKEN'])
+
+        # 3. Guardrails still hold under native agentapi: active_quiet_wait queues and detached watch_queue
+        #    injects fresh cached LS env from state/antigravity-ls.json instead of stale inherited env!
+        t2 = base_t + 100.0
+        st = json.loads(self.tmux_state.read_text())
+        st['clients'] = [{'session': 'test-sess', 'window_id': win_id, 'activity': t2 - 5.0}]
+        self.tmux_state.write_text(json.dumps(st, ensure_ascii=False))
+        iid2 = govern.add('proposal', '[policy] active quiet + fresh cache', 'name:frontend-lead', str(self.project),
+                          session=self.lead_sid, target='global')
+        res2 = dispatch.wake_upstream(iid2, source_seat='name:frontend-lead', env=os.environ,
+                                      start_watcher=False, now=t2)
+        self.assertEqual(res2['action'], 'queued')
+        self.assertEqual(res2['reason'], 'active_quiet_wait')
+
+        # Simulate LS restart cached in state/antigravity-ls.json while detached watcher holds stale env.
+        antigravity_api.record_ls_env({
+            'ANTIGRAVITY_LS_ADDRESS': os.environ['ANTIGRAVITY_LS_ADDRESS'],
+            'ANTIGRAVITY_CSRF_TOKEN': os.environ['ANTIGRAVITY_CSRF_TOKEN'],
+        })
+        stale_env = dict(os.environ, ANTIGRAVITY_LS_ADDRESS='127.0.0.1:1', ANTIGRAVITY_CSRF_TOKEN='stale-tok')
+        drained = dispatch.drain_queue(env=stale_env, now=t2 + 30.0)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]['action'], 'woken')
+        calls = [json.loads(line) for line in log_file.read_text().splitlines()]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]['addr'], os.environ['ANTIGRAVITY_LS_ADDRESS'])
+        self.assertEqual(calls[1]['tok'], os.environ['ANTIGRAVITY_CSRF_TOKEN'])
+
+        # 4. When agentapi fails, fallback checks pane readiness and queues on user_typing (never corrupts draft).
+        fail_flag.write_text('1')
+        t3 = t2 + 120.0
+        st = json.loads(self.tmux_state.read_text())
+        st['clients'] = []
+        self.tmux_state.write_text(json.dumps(st, ensure_ascii=False))
+        iid3 = govern.add('proposal', '[policy] agentapi failure fallback', 'name:frontend-lead', str(self.project),
+                          session=self.lead_sid, target='global')
+        res3 = dispatch.wake_upstream(iid3, source_seat='name:frontend-lead', env=os.environ,
+                                      start_watcher=False, now=t3)
+        self.assertEqual(res3['action'], 'queued')
+        self.assertEqual(res3['reason'], 'user_typing')
+
+    def test_n0082_shared_ls_tmux_pane_contamination_guard_and_pass3_defense(self):
+        """Shared LS inheriting another window's TMUX_PANE must NOT pollute a different session's state
+        or hijack that window in map_seats_to_windows()."""
+        gov_seat = f'dir:{self.project}'
+        reg = seats.registry()
+        opened_gov = tmux.open_seat_window(gov_seat, reg, session_id=self.gov_sid, focus=True, env=os.environ)
+        gov_pane, gov_win = opened_gov['pane_id'], opened_gov['window_id']
+
+        # Attach fake pane_pid for gov_pane running CEO's conversation UUID.
+        st = json.loads(self.tmux_state.read_text())
+        for w in st['windows']:
+            if w['pane_id'] == gov_pane:
+                w['pane_pid'] = '5001'
+        self.tmux_state.write_text(json.dumps(st, ensure_ascii=False))
+
+        proc_table = (
+            {'5001': {'pid': '5001', 'ppid': '1', 'stat': 'S+', 'args': f'agy --conversation {self.gov_sid}'}},
+            {'1': ['5001']},
+        )
+        # Positive match for CEO's own sid; rejected (foreign=True) for frontend-lead's sid!
+        self.assertEqual(
+            tmux.verify_pane_session(gov_pane, self.gov_sid, harness='antigravity', env=os.environ, proc_table=proc_table),
+            (True, gov_win, False),
+        )
+        self.assertEqual(
+            tmux.verify_pane_session(gov_pane, self.lead_sid, harness='antigravity', env=os.environ, proc_table=proc_table),
+            (False, '', True),
+        )
+
+        # Defense-in-depth: even if lead's saved session state had stale polluted tmux_pane=gov_pane,
+        # map_seats_to_windows Pass 3 refuses to steal CEO's window!
+        from unittest import mock
+        fake_states = {
+            self.lead_sid: {'sid': self.lead_sid, 'seat': 'name:frontend-lead', 'tmux_pane': gov_pane, 'tmux_window_id': gov_win},
+        }
+        # Clear @agent_kit_seat on gov_win so Pass 3 is actually exercised.
+        st = json.loads(self.tmux_state.read_text())
+        for w in st['windows']:
+            w['opts'] = {}
+        self.tmux_state.write_text(json.dumps(st, ensure_ascii=False))
+        with mock.patch.object(tmux, '_process_table', return_value=proc_table):
+            mapped = tmux.map_seats_to_windows(reg, session_states=fake_states, env=os.environ)
+        self.assertEqual(mapped.get(gov_seat, {}).get('window_id'), gov_win)
+        self.assertNotIn('name:frontend-lead', mapped)
+
+    def test_n0082_external_agent_turn_detection_and_stale_prompt_isolation(self):
+        """External Agent wakeup (invocationNum=0 with stale lastUserInput) triggers on_user_turn even
+        when continuing is stale, delivers unread notices, does NOT misfire AK-rule-landed on stale prompt,
+        and keeps invocationNum=1 in step without resetting the turn."""
+        gov_seat = f'dir:{self.project}'
+        lead = 'name:frontend-lead'
+        tr = self.home() / 'brain' / self.lead_sid / '.system_generated' / 'logs' / 'transcript.jsonl'
+        tr.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1. Previous user turn had a standing instruction ("以后每次都要核对") and left a stale continuing=True.
+        stale_prompt = '以后每次都要核对一遍再汇报'
+        s_lead = session.load(self.lead_sid)
+        s_lead.update(
+            sid=self.lead_sid, seat=lead, prompt=stale_prompt, last_user_input=stale_prompt,
+            continuing=True, continuing_at=time.time() - 60.0, turn_start=time.time() - 120.0,
+        )
+        session.save(self.lead_sid, s_lead)
+
+        # Queue a dispatched task and record an external wakeup + [Message] transcript step.
+        mid = govern.tell(lead, '请完成本次接口验收', kind='dispatch', actor=(gov_seat, self.gov_sid))
+        trigger = f'请查收收件箱任务 {mid} 并按要求执行'
+        dispatch.record_external_wakeup(self.lead_sid, trigger, ref=mid)
+        tr.write_text(
+            json.dumps({'step_index': 1, 'type': 'USER_INPUT', 'content': stale_prompt}) + '\n'
+            + json.dumps({
+                'step_index': 2,
+                'type': 'SYSTEM_MESSAGE',
+                'content': f'<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T02:30:00Z sender={self.gov_sid} content={trigger}\n</SYSTEM_MESSAGE>',
+            }) + '\n',
+            encoding='utf-8',
+        )
+
+        # 2. PreInvocation invocationNum=0 arrives with stale lastUserInput -> MUST trigger on_user_turn and deliver N-xxxx!
+        out0, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'PreInvocation',
+            'conversationId': self.lead_sid,
+            'cwd': str(self.project),
+            'invocationNum': 0,
+            'lastUserInput': stale_prompt,
+            'transcriptPath': str(tr),
+        })
+        self.assertIn(mid, out0)
+        s_after0 = session.load(self.lead_sid)
+        # Stale standing prompt must NOT be reused as s['prompt'] or journal prompt!
+        self.assertEqual(s_after0['prompt'], '')
+        self.assertEqual(s_after0['last_user_input'], stale_prompt)
+        self.assertEqual((s_after0.get('j') or {}).get('prompt', ''), trigger)
+        turn_start0 = s_after0['turn_start']
+
+        # 3. Stop hook at end of External Agent turn must NOT misfire AK-rule-landed on stale "以后..."!
+        stop_out, _, _ = hook.handle('antigravity', {
+            'hookEventName': 'Stop',
+            'conversationId': self.lead_sid,
+            'cwd': str(self.project),
+            'transcriptPath': str(tr),
+        })
+        self.assertNotIn('AK-rule-landed', stop_out)
+
+        # 4. Follow-up step (invocationNum=1 with same stale lastUserInput) stays in step, does NOT start a new turn.
+        hook.handle('antigravity', {
+            'hookEventName': 'PreInvocation',
+            'conversationId': self.lead_sid,
+            'cwd': str(self.project),
+            'invocationNum': 1,
+            'lastUserInput': stale_prompt,
+            'transcriptPath': str(tr),
+        })
+        self.assertEqual(session.load(self.lead_sid)['turn_start'], turn_start0)
 
 
 if __name__ == '__main__':

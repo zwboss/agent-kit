@@ -279,6 +279,83 @@ def extract_bg_tasks(pane_pid, proc_by_pid, proc_by_ppid):
     return tasks
 
 
+_CONV_FLAG_RE = re.compile(
+    r'(?:--conversation|--resume|-r)(?:=|\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b',
+    re.I,
+)
+
+
+def _pane_tree_cmds(pane_pid, proc_by_pid, proc_by_ppid):
+    if not pane_pid or not proc_by_pid:
+        return []
+    pane_pid = str(pane_pid)
+    cmds = []
+    visited = set()
+    queue = [pane_pid]
+    while queue:
+        pid = queue.pop(0)
+        if pid in visited:
+            continue
+        visited.add(pid)
+        info = proc_by_pid.get(pid)
+        if info and info.get('args'):
+            cmds.append(info['args'])
+        for cpid in proc_by_ppid.get(pid, ()):
+            if cpid not in visited:
+                queue.append(cpid)
+    return cmds
+
+
+def _pane_conversation_ids(pane_pid, proc_by_pid, proc_by_ppid):
+    found = set()
+    for cmd in _pane_tree_cmds(pane_pid, proc_by_pid, proc_by_ppid):
+        for m in _CONV_FLAG_RE.finditer(cmd):
+            found.add(m.group(1).lower())
+    return found
+
+
+def verify_pane_session(pane_id, session_id, *, harness='', env=None, proc_table=None):
+    """Verify whether `pane_id` actually belongs to `session_id` (prevents shared-LS TMUX_PANE pollution).
+
+    Returns (matched_bool, window_id_str, foreign_bool):
+      - `foreign_bool=True` means `pane_id` is actively running a DIFFERENT conversation UUID.
+      - For Antigravity UUID sessions, requires positive verification (process tree contains `session_id`
+        or window `@agent_kit_session == session_id`) before accepting the pane.
+    """
+    if not pane_id or not in_tmux(env):
+        return False, '', False
+    p = run_tmux(
+        'display-message', '-p', '-t', pane_id,
+        '#{window_id}\t#{pane_pid}\t#{@agent_kit_session}',
+        env=env,
+    )
+    if not p or p.returncode != 0 or not p.stdout.strip():
+        return False, '', False
+    parts = p.stdout.strip().split('\t')
+    win_id = parts[0].strip() if len(parts) >= 1 else ''
+    pane_pid = parts[1].strip() if len(parts) >= 2 else ''
+    tag_sid = parts[2].strip() if len(parts) >= 3 else ''
+
+    sid = str(session_id or '').strip()
+    sid_low = sid.lower()
+    by_pid, by_ppid = _process_table() if proc_table is None else proc_table
+    cmds = _pane_tree_cmds(pane_pid, by_pid, by_ppid)
+    conv_ids = _pane_conversation_ids(pane_pid, by_pid, by_ppid)
+
+    if sid and any(sid in cmd for cmd in cmds):
+        return True, win_id, False
+    if sid and conv_ids and sid_low not in conv_ids:
+        return False, '', True
+    if tag_sid:
+        if sid and tag_sid == sid:
+            return True, win_id, False
+        if sid and tag_sid != sid:
+            return False, '', True
+    if harness == 'antigravity' and sid:
+        return False, '', False
+    return bool(win_id), win_id, False
+
+
 def _window_entry(win, pane, bg_tasks=None):
     return {
         'session': win['session'],
@@ -365,12 +442,20 @@ def map_seats_to_windows(reg, *, session_states=None, env=None):
         for seat_id in sorted(reg['seats']):
             if seat_id in mapped:
                 continue
+            sids_low = {s.lower() for s in (sid_map.get(seat_id) or ()) if isinstance(s, str)}
             for sid in sid_map.get(seat_id) or ():
                 st = session_states.get(sid) or {}
                 wid = st.get('tmux_window_id', '')
                 if not wid and st.get('tmux_pane') in pane_by_id:
                     wid = pane_by_id[st['tmux_pane']]['window_id']
-                if wid in win_by_id and claim(seat_id, win_by_id[wid]):
+                if wid not in win_by_id:
+                    continue
+                pane = pane_by_win.get(wid)
+                if pane and pane.get('pane_pid') and sids_low:
+                    conv_ids = _pane_conversation_ids(pane['pane_pid'], by_pid, by_ppid)
+                    if conv_ids and not (conv_ids & sids_low):
+                        continue
+                if claim(seat_id, win_by_id[wid]):
                     break
 
     # Pass 1: explicit @agent_kit_seat window tag.

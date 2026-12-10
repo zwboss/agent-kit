@@ -8,6 +8,7 @@ from . import activity, antigravity_api, config, govern, seats, store, tmux
 
 QUEUE_FILE = 'dispatch-queue.json'
 GUARD_FILE = 'dispatch-guard.json'
+EXTERNAL_WAKEUP_FILE = 'external-wakeups.json'
 WATCHER_LOCK = 'dispatch-watcher.lock'
 DEFAULT_TRIGGER = '请查收收件箱任务 {id} 并按要求执行'
 DEFAULT_UPSTREAM_TRIGGER = '请查收治理收件箱 {id} 并处理'
@@ -148,6 +149,77 @@ def _register_chain(item_id, *, reply_to='', chain_id=''):
     with store.update_json(path, within=store.state()) as g:
         resolved = _resolve_chain(g, item_id, reply_to=reply_to, explicit_chain=chain_id)
         return resolved, _chain_hops(g, resolved), dict(g)
+
+
+def record_external_wakeup(session_id, trigger, *, ref='', now=None):
+    """Record a pending native `agentapi send-message` wakeup for `session_id` so hook.py
+    recognizes the incoming `PreInvocation` (invocationNum=0 with stale lastUserInput)."""
+    sid = str(session_id or '').strip()
+    if not sid:
+        return
+    now = time.time() if now is None else float(now)
+    path = store.state(EXTERNAL_WAKEUP_FILE)
+    try:
+        with store.update_json(path, within=store.state()) as d:
+            items = d.setdefault('items', {})
+            cutoff = now - 300.0
+            for k in list(items):
+                if float((items.get(k) or {}).get('at', 0)) < cutoff:
+                    items.pop(k, None)
+            items[sid] = {'at': now, 'trigger': str(trigger or '')[:240], 'ref': str(ref or '')}
+    except OSError:
+        pass
+
+
+def consume_external_wakeup(session_id, *, max_age=180.0, now=None):
+    """Consume and return a recent external wakeup marker for `session_id`, or None."""
+    sid = str(session_id or '').strip()
+    if not sid:
+        return None
+    path = store.state(EXTERNAL_WAKEUP_FILE)
+    if not path.exists():
+        return None
+    now = time.time() if now is None else float(now)
+    found = None
+    try:
+        with store.update_json(path, within=store.state()) as d:
+            items = d.get('items')
+            if isinstance(items, dict) and sid in items:
+                entry = items.pop(sid, None)
+                if isinstance(entry, dict) and now - float(entry.get('at', 0)) <= max_age:
+                    found = entry
+    except OSError:
+        return None
+    return found
+
+
+def _can_use_agentapi(sid, session_states, *, env=None, prefer_cache=False):
+    """Return True if `sid` is an Antigravity UUID session with native `agentapi` + live LS available."""
+    if not sid or not antigravity_api.UUID_SID.fullmatch(str(sid)):
+        return False
+    st = (session_states or {}).get(sid) or {}
+    harness = str(st.get('harness') or '').strip().lower()
+    if harness and harness != 'antigravity':
+        return False
+    if not antigravity_api.resolve_agentapi_cmd(env=env):
+        return False
+    addr, tok = antigravity_api.ls_endpoint(env=env, prefer_cache=prefer_cache)
+    return bool(addr and tok)
+
+
+def _wakeup_title(direction='', group=None):
+    if group:
+        dirs = {x.get('direction') or ('upstream' if x.get('item_id') else 'downstream') for x in group}
+        if dirs == {'upstream'}:
+            return 'agent-kit 回报'
+        if dirs == {'downstream'}:
+            return 'agent-kit 派单'
+        return 'agent-kit 派单/回报'
+    if direction == 'upstream':
+        return 'agent-kit 回报'
+    if direction == 'downstream':
+        return 'agent-kit 派单'
+    return 'agent-kit 派单/回报'
 
 
 def _log_guard_warning(seat, text):
@@ -361,13 +433,15 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
     session_states = antigravity_api.load_session_states()
     sid, run_state, busy, waiting_user, conv = _seat_run_state_detail(target_seat, reg, session_states=session_states, env=env)
     base['run_state'] = run_state
+    use_agentapi = _can_use_agentapi(sid, session_states, env=env, prefer_cache=False)
 
-    if not tmux.in_tmux(env):
+    in_tm = tmux.in_tmux(env)
+    win = tmux.find_seat_window(target_seat, reg, session_states=session_states, env=env) if in_tm else None
+    if not in_tm and not use_agentapi:
         base['action'] = 'no-window'
         return base
 
-    win = tmux.find_seat_window(target_seat, reg, session_states=session_states, env=env)
-    if not win:
+    if in_tm and not win:
         if auto_open and sid:
             rem, until = _cooldown_remaining(guard, source_seat, target_seat, now)
             if rem > 0:
@@ -393,7 +467,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
         base['action'] = 'no-window'
         return base
 
-    base['window'] = win['window_name']
+    base['window'] = win['window_name'] if win else ''
 
     rem, until = _cooldown_remaining(guard, source_seat, target_seat, now)
     if busy or waiting_user:
@@ -410,36 +484,38 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
         base.update(action='queued', queue_id=qid, reason=reason)
         return base
 
-    pane_state = tmux.check_pane_input(win['pane_id'], env=env)
-    if pane_state != 'ready':
-        qid = enqueue(
-            target_seat, notice_id, trigger, session_id=sid,
-            reason=pane_state,
-            direction=direction, item_id=item_id, source_seat=source_seat,
-            chain_id=chain_id, not_before=until if rem > 0 else 0.0,
+    if win:
+        quiet_reason, quiet_until = _check_active_window_guard(
+            sid, win, session_states, conv=conv, env=env, now=now
         )
-        if start_watcher:
-            ensure_watcher(env=env)
-        _best_effort_sync(env)
-        base.update(action='queued', queue_id=qid, reason=pane_state)
-        return base
+        if quiet_reason:
+            nb = max(quiet_until, until if rem > 0 else 0.0)
+            qid = enqueue(
+                target_seat, notice_id, trigger, session_id=sid,
+                reason=quiet_reason,
+                direction=direction, item_id=item_id, source_seat=source_seat,
+                chain_id=chain_id, not_before=nb,
+            )
+            if start_watcher:
+                ensure_watcher(env=env)
+            _best_effort_sync(env)
+            base.update(action='queued', queue_id=qid, reason=quiet_reason)
+            return base
 
-    quiet_reason, quiet_until = _check_active_window_guard(
-        sid, win, session_states, conv=conv, env=env, now=now
-    )
-    if quiet_reason:
-        nb = max(quiet_until, until if rem > 0 else 0.0)
-        qid = enqueue(
-            target_seat, notice_id, trigger, session_id=sid,
-            reason=quiet_reason,
-            direction=direction, item_id=item_id, source_seat=source_seat,
-            chain_id=chain_id, not_before=nb,
-        )
-        if start_watcher:
-            ensure_watcher(env=env)
-        _best_effort_sync(env)
-        base.update(action='queued', queue_id=qid, reason=quiet_reason)
-        return base
+    if not use_agentapi:
+        pane_state = tmux.check_pane_input(win['pane_id'], env=env)
+        if pane_state != 'ready':
+            qid = enqueue(
+                target_seat, notice_id, trigger, session_id=sid,
+                reason=pane_state,
+                direction=direction, item_id=item_id, source_seat=source_seat,
+                chain_id=chain_id, not_before=until if rem > 0 else 0.0,
+            )
+            if start_watcher:
+                ensure_watcher(env=env)
+            _best_effort_sync(env)
+            base.update(action='queued', queue_id=qid, reason=pane_state)
+            return base
 
     # Guardrail (c): same-pair cooldown coalesces rapid wakeups into a single delayed queue drain.
     if rem > 0:
@@ -454,12 +530,41 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
         base.update(action='cooldown', queue_id=qid, reason='cooldown', cooldown_remaining=round(rem, 1))
         return base
 
-    woken = tmux.send_wakeup(win['pane_id'], trigger, env=env)
+    woken = False
+    transport = ''
+    if use_agentapi:
+        sent = antigravity_api.send_agentapi_message(
+            sid, trigger, title=_wakeup_title(direction), env=env, prefer_cache=False,
+        )
+        if sent.get('ok'):
+            record_external_wakeup(sid, trigger, ref=key, now=now)
+            woken = True
+            transport = 'agentapi'
+        elif win:
+            pane_state = tmux.check_pane_input(win['pane_id'], env=env)
+            if pane_state != 'ready':
+                qid = enqueue(
+                    target_seat, notice_id, trigger, session_id=sid,
+                    reason=pane_state,
+                    direction=direction, item_id=item_id, source_seat=source_seat,
+                    chain_id=chain_id, not_before=until if rem > 0 else 0.0,
+                )
+                if start_watcher:
+                    ensure_watcher(env=env)
+                _best_effort_sync(env)
+                base.update(action='queued', queue_id=qid, reason=pane_state)
+                return base
+            woken = tmux.send_wakeup(win['pane_id'], trigger, env=env)
+            transport = 'tmux' if woken else ''
+    elif win:
+        woken = tmux.send_wakeup(win['pane_id'], trigger, env=env)
+        transport = 'tmux' if woken else ''
+
     if woken:
         _record_wakeup([key], source_seat=source_seat, target_seat=target_seat,
                        chain_ids={key: chain_id}, now=now)
         _best_effort_sync(env)
-        base.update(action='woken', hops=hops + 1)
+        base.update(action='woken', transport=transport, hops=hops + 1)
         return base
 
     qid = enqueue(
@@ -652,13 +757,15 @@ def drain_queue(*, seat=None, env=None, now=None):
             by_seat.setdefault(target, []).append(it)
 
         reason_changed = False
+        in_tm = tmux.in_tmux(env)
         for target, group in by_seat.items():
-            if not tmux.in_tmux(env):
-                continue
-            win = tmux.find_seat_window(target, reg, session_states=session_states, env=env)
-            if not win or not win.get('pane_id'):
-                continue
             sid, run_state, busy, waiting_user, conv = _seat_run_state_detail(target, reg, session_states=session_states, env=env)
+            use_agentapi = _can_use_agentapi(sid, session_states, env=env, prefer_cache=True)
+            win = tmux.find_seat_window(target, reg, session_states=session_states, env=env) if in_tm else None
+            if not use_agentapi and (not win or not win.get('pane_id')):
+                continue
+            if in_tm and not win:
+                continue
             if busy or waiting_user:
                 new_reason = 'waiting_user' if waiting_user else 'busy'
                 for x in group:
@@ -666,26 +773,45 @@ def drain_queue(*, seat=None, env=None, now=None):
                         x['reason'] = new_reason
                         reason_changed = True
                 continue
-            pane_state = tmux.check_pane_input(win['pane_id'], env=env)
-            if pane_state != 'ready':
-                for x in group:
-                    if x.get('reason') != pane_state:
-                        x['reason'] = pane_state
-                        reason_changed = True
-                continue
-            quiet_reason, quiet_until = _check_active_window_guard(
-                sid, win, session_states, conv=conv, env=env, now=now
-            )
-            if quiet_reason:
-                for x in group:
-                    if x.get('reason') != quiet_reason:
-                        x['reason'] = quiet_reason
-                        reason_changed = True
-                    if quiet_until and float(x.get('not_before') or 0.0) != quiet_until:
-                        x['not_before'] = quiet_until
-                continue
+            if win:
+                quiet_reason, quiet_until = _check_active_window_guard(
+                    sid, win, session_states, conv=conv, env=env, now=now
+                )
+                if quiet_reason:
+                    for x in group:
+                        if x.get('reason') != quiet_reason:
+                            x['reason'] = quiet_reason
+                            reason_changed = True
+                        if quiet_until and float(x.get('not_before') or 0.0) != quiet_until:
+                            x['not_before'] = quiet_until
+                    continue
             trigger = _format_merged_trigger(group)
-            ok = tmux.send_wakeup(win['pane_id'], trigger, env=env)
+            ok = False
+            if use_agentapi:
+                sent = antigravity_api.send_agentapi_message(
+                    sid, trigger, title=_wakeup_title(group=group), env=env, prefer_cache=True,
+                )
+                if sent.get('ok'):
+                    record_external_wakeup(sid, trigger, ref=_item_key(group[0]), now=now)
+                    ok = True
+                elif win and win.get('pane_id'):
+                    pane_state = tmux.check_pane_input(win['pane_id'], env=env)
+                    if pane_state != 'ready':
+                        for x in group:
+                            if x.get('reason') != pane_state:
+                                x['reason'] = pane_state
+                                reason_changed = True
+                        continue
+                    ok = tmux.send_wakeup(win['pane_id'], trigger, env=env)
+            elif win and win.get('pane_id'):
+                pane_state = tmux.check_pane_input(win['pane_id'], env=env)
+                if pane_state != 'ready':
+                    for x in group:
+                        if x.get('reason') != pane_state:
+                            x['reason'] = pane_state
+                            reason_changed = True
+                    continue
+                ok = tmux.send_wakeup(win['pane_id'], trigger, env=env)
             woken_keys = []
             chain_map = {}
             sources = set()
@@ -725,7 +851,7 @@ def drain_queue(*, seat=None, env=None, now=None):
 def ensure_watcher(*, env=None):
     """Spawn a single detached background queue watcher if not already running."""
     env = os.environ if env is None else env
-    if not tmux.in_tmux(env):
+    if not tmux.in_tmux(env) and not antigravity_api.resolve_agentapi_cmd(env=env):
         return False
     lock_path = store.state(WATCHER_LOCK)
     lock_path.parent.mkdir(parents=True, exist_ok=True)

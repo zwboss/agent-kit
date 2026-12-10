@@ -613,9 +613,11 @@ def on_user_turn(e, s, ctx):
         s['turns_since_base'] = s.get('turns_since_base', 0) + 1
     delivery = session.Delivery(session_budget())
     said = e.get('prompt', '')
-    flags = prompt_flags(s, ctx, said)
+    is_ext = bool(e.get('external_wakeup'))
+    flags = None if is_ext else prompt_flags(s, ctx, said)
+    j_prompt = e.get('external_prompt', '') if is_ext else (said if flags is not None else '')
     if not s.get('j'):
-        jot(journal.start, s, ctx, said if flags is not None else '', flags or [], auto=flags is None)
+        jot(journal.start, s, ctx, j_prompt, flags or [], auto=flags is None)
     elif flags:
         s['j']['flags'] = list(dict.fromkeys(s['j']['flags'] + flags))
     start = needs_base(e, s)
@@ -1199,6 +1201,7 @@ def on_turn_stop(e, s, ctx):
     for rule, msg in trials:
         rules.log_block(e, ctx, rule, 'trial', msg)
     s['continuing'] = bool(out)  # Antigravity: the continuation after a stop block is the same turn
+    s['continuing_at'] = time.time() if out else 0.0
     for rule, _ in out:
         jot(journal.blocked, s, ctx, rule, at_stop=True)
     if not out:  # the turn ends here (sent back, it goes on and ends later)
@@ -1219,16 +1222,42 @@ def on_turn_stop(e, s, ctx):
 
 
 def on_pre_invocation(e, s, ctx):
-    """Antigravity: a new user turn, or the next step of the same turn. A continuation after a stop check
-    counts once; after that the same words start a new turn again."""
-    continuing = s.get('continuing')
+    """Antigravity: a new user turn, an External Agent wakeup, or the next step of the same turn.
+    A continuation after a stop check counts once (within 15s); stale `continuing` never swallows
+    a new user turn or External Agent `agentapi send-message` wakeup."""
+    continuing = bool(s.get('continuing'))
+    cont_at = float(s.get('continuing_at') or 0.0)
     s['continuing'] = False
+    s['continuing_at'] = 0.0
+    if continuing and cont_at and (time.time() - cont_at > 15.0):
+        continuing = False
     if e.get('checkpoint') and e['checkpoint'] != s.get('checkpoint_seen'):
         if s.get('checkpoint_seen') is not None or s.get('base_at'):
             s['compacted_at'] = time.time()  # the history was compacted: give the base picture again
         s['checkpoint_seen'] = e['checkpoint']
-    new = e.get('prompt', '') != s.get('prompt', '') or (e.get('invocation', 0) == 0 and not continuing)
+    raw_prompt = e.get('prompt', '')
+    prev_user_input = s['last_user_input'] if 'last_user_input' in s else s.get('prompt', '')
+    prompt_changed = raw_prompt != prev_user_input
+    inv0 = e.get('invocation', 0) == 0
+    ext_marker = None
+    ext_step_id, ext_tr_text = '', ''
+    if inv0 and not prompt_changed:
+        from . import dispatch
+        from .adapters import antigravity as agy_ad
+        ext_marker = dispatch.consume_external_wakeup(s.get('sid', ''))
+        ext_step_id, ext_tr_text = agy_ad.last_external_message(e.get('transcript', ''))
+    is_new_ext_step = bool(ext_step_id and ext_step_id != s.get('last_external_step', ''))
+    is_ext_wakeup = bool(inv0 and not prompt_changed and (ext_marker or is_new_ext_step))
+    new = prompt_changed or (inv0 and (not continuing or is_ext_wakeup))
     if new:
+        s['last_user_input'] = raw_prompt
+        if is_ext_wakeup:
+            if ext_step_id:
+                s['last_external_step'] = ext_step_id
+            ext_label = (ext_marker.get('trigger') if ext_marker else '') or ext_tr_text
+            e['external_wakeup'] = True
+            e['external_prompt'] = ext_label
+            e['prompt'] = ''
         e['event'] = 'user_turn'
         return on_user_turn(e, s, ctx)
     e['event'] = 'step'
@@ -1400,13 +1429,25 @@ def run_event(harness, ad, e, started):
             store.audit(_cache_ls)
         if not agent_id and os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'):
             pane = os.environ.get('TMUX_PANE', '')
-            if pane and (s.get('tmux_pane') != pane or not s.get('tmux_window_id')):
-                s['tmux_pane'] = pane
+            if pane:
                 try:
                     from . import tmux
-                    info = tmux.current_pane_info()
-                    if info.get('window_id'):
-                        s['tmux_window_id'] = info['window_id']
+                    if s.get('tmux_pane') != pane or not s.get('tmux_window_id'):
+                        matched, wid, _ = tmux.verify_pane_session(pane, sid, harness=harness)
+                        if matched:
+                            s['tmux_pane'] = pane
+                            if wid:
+                                s['tmux_window_id'] = wid
+                    if s.get('tmux_pane') and s.get('tmux_pane') != pane:
+                        _, _, foreign = tmux.verify_pane_session(s['tmux_pane'], sid, harness=harness)
+                        if foreign:
+                            s.pop('tmux_pane', None)
+                            s.pop('tmux_window_id', None)
+                    elif s.get('tmux_pane') == pane:
+                        _, _, foreign = tmux.verify_pane_session(pane, sid, harness=harness)
+                        if foreign:
+                            s.pop('tmux_pane', None)
+                            s.pop('tmux_window_id', None)
                 except Exception:
                     pass
         if e.get('transcript'):

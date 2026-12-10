@@ -7,6 +7,8 @@ when the server is unavailable.
 import json
 import os
 import re
+import shutil
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -65,21 +67,120 @@ def record_ls_env(env=None):
         return False
 
 
-def ls_endpoint(env=None):
-    """Return (address, token) from env or cached hook state, or ('', '') when unavailable."""
-    env = os.environ if env is None else env
-    address = (env.get('ANTIGRAVITY_LS_ADDRESS') or '').strip()
-    token = (env.get('ANTIGRAVITY_CSRF_TOKEN') or '').strip()
-    if _valid_loopback(address) and token:
-        return address, token
+def _cached_ls_info():
     saved = store.read_json(store.state(LS_CACHE), {})
-    if isinstance(saved, dict):
-        s_addr = (saved.get('address') or '').strip()
-        s_tok = (saved.get('token') or '').strip()
-        if _valid_loopback(s_addr) and s_tok:
-            return s_addr, s_tok
+    if not isinstance(saved, dict):
+        return '', '', ''
+    s_addr = (saved.get('address') or '').strip()
+    s_tok = (saved.get('token') or '').strip()
+    s_dir = (saved.get('app_data_dir') or '').strip()
+    if _valid_loopback(s_addr) and s_tok:
+        return s_addr, s_tok, s_dir
+    return '', '', s_dir
+
+
+def ls_endpoint(env=None, *, prefer_cache=False):
+    """Return (address, token) from env or cached hook state, or ('', '') when unavailable.
+
+    When `prefer_cache=True` (e.g., long-lived detached watch_queue daemon), prefer freshly cached
+    state/antigravity-ls.json over potentially stale inherited env variables.
+    """
+    env = os.environ if env is None else env
+    e_addr = (env.get('ANTIGRAVITY_LS_ADDRESS') or '').strip()
+    e_tok = (env.get('ANTIGRAVITY_CSRF_TOKEN') or '').strip()
+    env_valid = _valid_loopback(e_addr) and bool(e_tok)
+    c_addr, c_tok, _ = _cached_ls_info()
+    cache_valid = bool(c_addr and c_tok)
+    if prefer_cache and cache_valid:
+        return c_addr, c_tok
+    if env_valid:
+        return e_addr, e_tok
+    if cache_valid:
+        return c_addr, c_tok
     return '', ''
 
+
+def resolve_agentapi_cmd(env=None):
+    """Resolve the native `agentapi` command prefix, avoiding the `ANTIGRAVITY_AGENTAPI_EXE=.../agy` trap.
+
+    Returns an argv prefix list such as `['/path/to/agentapi']` or `['/path/to/agy', 'agentapi']`,
+    or None when unavailable (or disabled via AGENT_KIT_DISABLE_AGENTAPI=1).
+    """
+    env = os.environ if env is None else env
+    if str(env.get('AGENT_KIT_DISABLE_AGENTAPI') or '').strip().lower() in ('1', 'true', 'yes'):
+        return None
+    override = (env.get('AGENT_KIT_AGENTAPI_CMD') or '').strip()
+    if override:
+        p = Path(override).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return [str(p)] if p.name == 'agentapi' else [str(p), 'agentapi']
+    _, _, cached_dir = _cached_ls_info()
+    app_dirs = []
+    for cand in (env.get('ANTIGRAVITY_APP_DATA_DIR'), cached_dir, str(Path.home() / '.gemini' / 'antigravity-cli')):
+        if cand and cand not in app_dirs:
+            app_dirs.append(cand)
+    for d in app_dirs:
+        wrapper = Path(d).expanduser() / 'bin' / 'agentapi'
+        if wrapper.is_file() and os.access(wrapper, os.X_OK):
+            return [str(wrapper)]
+    found = shutil.which('agentapi', path=env.get('PATH'))
+    if found:
+        return [found]
+    for exe_cand in (env.get('ANTIGRAVITY_AGENTAPI_EXE'), shutil.which('agy', path=env.get('PATH')),
+                     str(Path.home() / '.local' / 'bin' / 'agy')):
+        if not exe_cand:
+            continue
+        p = Path(exe_cand).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return [str(p)] if p.name == 'agentapi' else [str(p), 'agentapi']
+    return None
+
+
+def send_agentapi_message(conversation_id, content, *, title='agent-kit 派单/回报', env=None,
+                          prefer_cache=False, timeout=10.0):
+    """Deliver a native External Agent message via `agentapi send-message` with live LS env injected."""
+    env = os.environ if env is None else env
+    cid = str(conversation_id or '').strip()
+    body = ' '.join(str(content or '').splitlines()).strip()
+    if not cid or not body:
+        return {'ok': False, 'reason': 'invalid_args'}
+    cmd_prefix = resolve_agentapi_cmd(env=env)
+    if not cmd_prefix:
+        return {'ok': False, 'reason': 'no_agentapi'}
+
+    primary = ls_endpoint(env=env, prefer_cache=prefer_cache)
+    alternate = ls_endpoint(env=env, prefer_cache=not prefer_cache)
+    seen_ep = []
+    for ep in (primary, alternate):
+        if ep[0] and ep[1] and ep not in seen_ep:
+            seen_ep.append(ep)
+    if not seen_ep:
+        return {'ok': False, 'reason': 'no_ls_endpoint'}
+
+    _, _, cached_dir = _cached_ls_info()
+    argv = [*cmd_prefix, 'send-message']
+    if title:
+        argv.append(f'--title={title}')
+    argv.extend([cid, body])
+
+    last_err = ''
+    for address, token in seen_ep:
+        sub_env = dict(env)
+        sub_env['ANTIGRAVITY_LS_ADDRESS'] = address
+        sub_env['ANTIGRAVITY_CSRF_TOKEN'] = token
+        if cached_dir and not sub_env.get('ANTIGRAVITY_APP_DATA_DIR'):
+            sub_env['ANTIGRAVITY_APP_DATA_DIR'] = cached_dir
+        try:
+            p = subprocess.run(
+                argv, env=sub_env, capture_output=True, text=True,
+                timeout=timeout, stdin=subprocess.DEVNULL,
+            )
+            if p.returncode == 0:
+                return {'ok': True, 'returncode': 0, 'address': address, 'stdout': (p.stdout or '').strip()}
+            last_err = (p.stderr or p.stdout or f'exit {p.returncode}').strip()[:200]
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            last_err = str(exc)[:200]
+    return {'ok': False, 'reason': 'agentapi_failed', 'error': last_err}
 
 def _project_conversation(conv):
     if not isinstance(conv, dict):
@@ -205,7 +306,12 @@ def _transcript_info(sid, brain_dirs):
             has_step = True
             last_step = step
             stype = str(step.get('type') or '')
-            if stype == 'USER_INPUT':
+            is_ext_msg = (
+                stype == 'SYSTEM_MESSAGE'
+                and '[Message]' in str(step.get('content') or '')
+                and 'PreInvocation hook:' not in str(step.get('content') or '')
+            )
+            if stype == 'USER_INPUT' or is_ext_msg:
                 turn_ended = False
                 waiting_question = False
                 pending_calls = []

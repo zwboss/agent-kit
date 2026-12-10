@@ -70,6 +70,44 @@ def to_tool(call):
     return tl
 
 
+def is_external_message_step(step):
+    """Return True if a transcript step is an External Agent `[Message]` delivery (not a hook injection)."""
+    if not isinstance(step, dict):
+        return False
+    if str(step.get('type') or '').upper() != 'SYSTEM_MESSAGE':
+        return False
+    content = str(step.get('content') or '')
+    return '[Message]' in content and 'PreInvocation hook:' not in content
+
+
+def last_external_message(transcript):
+    """If the latest input boundary in `transcript` is an External Agent `[Message]` step (not `USER_INPUT`),
+    return (step_id, cleaned_content); otherwise return ('', '')."""
+    last_kind = ''
+    last_id = ''
+    last_text = ''
+    for line in tail_lines(transcript, 200_000):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        stype = str(d.get('type') or '').upper()
+        if stype == 'USER_INPUT':
+            last_kind, last_id, last_text = 'user', str(d.get('step_index', '')), ''
+        elif is_external_message_step(d):
+            raw = str(d.get('content') or '')
+            m = re.search(r'content=(.*?)(?:</SYSTEM_MESSAGE>|$)', raw, re.S)
+            extracted = (m.group(1) if m else raw).strip()
+            last_kind = 'external'
+            last_id = str(d.get('step_index', '')) or str(d.get('created_at', '')) or 'ext'
+            last_text = ' '.join(extracted.splitlines()).strip()[:200]
+    if last_kind == 'external':
+        return last_id, last_text
+    return '', ''
+
+
 def last_reply(transcript):
     """Best effort: the last assistant/model text in the transcript. Unknown shapes give ''."""
     text = ''
@@ -78,8 +116,8 @@ def last_reply(transcript):
             d = json.loads(line)
         except ValueError:
             continue
-        if str(d.get('type') or '').upper() == 'USER_INPUT':
-            text = ''  # a new user input: earlier replies are not this turn's
+        if str(d.get('type') or '').upper() == 'USER_INPUT' or is_external_message_step(d):
+            text = ''  # a new user input or external wakeup: earlier replies are not this turn's
             continue
         role = d.get('role') or d.get('type') or (d.get('message') or {}).get('role') or ''
         if str(role).lower() in ('assistant', 'model', 'planner_response', 'agent'):
