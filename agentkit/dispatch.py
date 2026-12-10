@@ -270,9 +270,10 @@ def _item_key(entry):
 
 
 def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction='downstream',
-            item_id='', source_seat='', chain_id='', not_before=0.0):
+            item_id='', source_seat='', chain_id='', not_before=0.0, guard_key=''):
     path = store.state(QUEUE_FILE)
     key = item_id or notice_id
+    woken_key = guard_key or key
     with store.update_json(path, within=store.state()) as d:
         d.setdefault('next', 1)
         d.setdefault('items', [])
@@ -282,12 +283,14 @@ def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction
                 if isinstance(existing, dict) and existing.get('status') == 'queued' and _item_key(existing) == key:
                     if reason:
                         existing['reason'] = reason
+                    if guard_key:
+                        existing['guard_key'] = guard_key
                     if not_before and float(existing.get('not_before') or 0.0) < not_before:
                         existing['not_before'] = float(not_before)
                     return existing['id']
         qid = f"Q-{d['next']:04d}"
         d['next'] += 1
-        d['items'].append({
+        entry = {
             'id': qid,
             'seat': seat,
             'source_seat': source_seat or '',
@@ -303,7 +306,10 @@ def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction
             'attempts': 0,
             'created': store.now(),
             'created_unix': time.time(),
-        })
+        }
+        if woken_key and woken_key != key:
+            entry['guard_key'] = woken_key
+        d['items'].append(entry)
         # Prune old completed entries (> 50).
         done = [it for it in d['items'] if it.get('status') != 'queued']
         queued = [it for it in d['items'] if it.get('status') == 'queued']
@@ -390,12 +396,14 @@ def _check_active_window_guard(sid, win, session_states, *, conv=None, env=None,
 
 
 def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, source_seat, chain_id,
-                    text='', auto_open=False, cwd='', harness='', env=None, start_watcher=True, now=None):
+                    text='', auto_open=False, cwd='', harness='', env=None, start_watcher=True, now=None,
+                    guard_key=''):
     """Shared state-aware wakeup engine with single-shot, max-hops, and same-pair cooldown guardrails."""
     env = os.environ if env is None else env
     now = time.time() if now is None else float(now)
     reg = seats.registry(cache_import=False)
     key = item_id or notice_id
+    woken_key = guard_key or key
     guard = _read_guard()
     limit = max_hops()
     hops = _chain_hops(guard, chain_id)
@@ -417,7 +425,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
     }
 
     # Guardrail (a): each item / notice may trigger at most ONE wakeup.
-    if key and key in (guard.get('woken_items') or {}):
+    if woken_key and woken_key in (guard.get('woken_items') or {}):
         base['action'] = 'already-woken'
         return base
 
@@ -437,18 +445,14 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
 
     in_tm = tmux.in_tmux(env)
     win = tmux.find_seat_window(target_seat, reg, session_states=session_states, env=env) if in_tm else None
-    if not in_tm and not use_agentapi:
-        base['action'] = 'no-window'
-        return base
-
-    if in_tm and not win:
-        if auto_open and sid:
+    if not win and not use_agentapi:
+        if in_tm and auto_open and sid:
             rem, until = _cooldown_remaining(guard, source_seat, target_seat, now)
             if rem > 0:
                 qid = enqueue(
                     target_seat, notice_id, trigger, session_id=sid, reason='cooldown',
                     direction=direction, item_id=item_id, source_seat=source_seat,
-                    chain_id=chain_id, not_before=until,
+                    chain_id=chain_id, not_before=until, guard_key=guard_key,
                 )
                 if start_watcher:
                     ensure_watcher(env=env)
@@ -459,8 +463,8 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
                 target_seat, reg, session_id=sid, cwd=cwd, harness=harness, prompt=init_prompt, focus=False, env=env
             )
             if opened.get('ok'):
-                _record_wakeup([key], source_seat=source_seat, target_seat=target_seat,
-                               chain_ids={key: chain_id}, now=now)
+                _record_wakeup([woken_key], source_seat=source_seat, target_seat=target_seat,
+                               chain_ids={woken_key: chain_id}, now=now)
                 _best_effort_sync(env)
                 base.update(action='launched', window=opened.get('window_name', ''), hops=hops + 1)
                 return base
@@ -476,7 +480,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
             target_seat, notice_id, trigger, session_id=sid,
             reason=reason,
             direction=direction, item_id=item_id, source_seat=source_seat,
-            chain_id=chain_id, not_before=until if rem > 0 else 0.0,
+            chain_id=chain_id, not_before=until if rem > 0 else 0.0, guard_key=guard_key,
         )
         if start_watcher:
             ensure_watcher(env=env)
@@ -494,7 +498,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
                 target_seat, notice_id, trigger, session_id=sid,
                 reason=quiet_reason,
                 direction=direction, item_id=item_id, source_seat=source_seat,
-                chain_id=chain_id, not_before=nb,
+                chain_id=chain_id, not_before=nb, guard_key=guard_key,
             )
             if start_watcher:
                 ensure_watcher(env=env)
@@ -509,7 +513,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
                 target_seat, notice_id, trigger, session_id=sid,
                 reason=pane_state,
                 direction=direction, item_id=item_id, source_seat=source_seat,
-                chain_id=chain_id, not_before=until if rem > 0 else 0.0,
+                chain_id=chain_id, not_before=until if rem > 0 else 0.0, guard_key=guard_key,
             )
             if start_watcher:
                 ensure_watcher(env=env)
@@ -522,7 +526,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
         qid = enqueue(
             target_seat, notice_id, trigger, session_id=sid, reason='cooldown',
             direction=direction, item_id=item_id, source_seat=source_seat,
-            chain_id=chain_id, not_before=until,
+            chain_id=chain_id, not_before=until, guard_key=guard_key,
         )
         if start_watcher:
             ensure_watcher(env=env)
@@ -532,11 +536,12 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
 
     woken = False
     transport = ''
+    agentapi_res = None
     if use_agentapi:
-        sent = antigravity_api.send_agentapi_message(
+        agentapi_res = antigravity_api.send_agentapi_message(
             sid, trigger, title=_wakeup_title(direction), env=env, prefer_cache=False,
         )
-        if sent.get('ok'):
+        if agentapi_res.get('ok'):
             record_external_wakeup(sid, trigger, ref=key, now=now)
             woken = True
             transport = 'agentapi'
@@ -547,7 +552,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
                     target_seat, notice_id, trigger, session_id=sid,
                     reason=pane_state,
                     direction=direction, item_id=item_id, source_seat=source_seat,
-                    chain_id=chain_id, not_before=until if rem > 0 else 0.0,
+                    chain_id=chain_id, not_before=until if rem > 0 else 0.0, guard_key=guard_key,
                 )
                 if start_watcher:
                     ensure_watcher(env=env)
@@ -561,16 +566,24 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
         transport = 'tmux' if woken else ''
 
     if woken:
-        _record_wakeup([key], source_seat=source_seat, target_seat=target_seat,
-                       chain_ids={key: chain_id}, now=now)
+        _record_wakeup([woken_key], source_seat=source_seat, target_seat=target_seat,
+                       chain_ids={woken_key: chain_id}, now=now)
         _best_effort_sync(env)
         base.update(action='woken', transport=transport, hops=hops + 1)
         return base
 
+    # LS offline anti-spin protection: when LS is offline/unreachable and there is no fallback tmux
+    # window, degrade cleanly to the on-disk inbox/notice instead of spawning an idle watch_queue daemon.
+    if use_agentapi and not win:
+        err_reason = (agentapi_res or {}).get('reason', '')
+        if err_reason in ('no_ls_endpoint', 'no_agentapi', 'ls_offline') or not antigravity_api.ls_reachable(env=env, prefer_cache=False):
+            base.update(action='ls-offline', reason=err_reason or 'ls_offline')
+            return base
+
     qid = enqueue(
         target_seat, notice_id, trigger, session_id=sid, reason='send_failed',
         direction=direction, item_id=item_id, source_seat=source_seat,
-        chain_id=chain_id,
+        chain_id=chain_id, guard_key=guard_key,
     )
     if start_watcher:
         ensure_watcher(env=env)
@@ -579,7 +592,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
 
 
 def dispatch(seat, text, *, actor=None, trigger='', auto_open=True, cwd='', harness='', env=None,
-             start_watcher=True, reply_to='', chain_id='', kind='dispatch', now=None):
+             start_watcher=True, reply_to='', chain_id='', kind='dispatch', now=None, source_seat=None):
     """Write a dispatched task to `seat`'s inbox and wake it immediately if idle, or queue if busy."""
     if kind == 'closed':
         return {
@@ -592,8 +605,14 @@ def dispatch(seat, text, *, actor=None, trigger='', auto_open=True, cwd='', harn
             'window': '',
             'queue_id': '',
         }
-    source_seat = actor[0] if isinstance(actor, (tuple, list)) and actor else (seats.governance() or '')
-    mid = govern.tell(seat, text, ref=reply_to, actor=actor, kind='dispatch')
+    if source_seat is None:
+        resolved_source = actor[0] if isinstance(actor, (tuple, list)) and actor else (seats.governance() or '')
+        tell_sender = None
+    else:
+        resolved_source = str(source_seat)
+        tell_sender = resolved_source
+    source_seat = resolved_source
+    mid = govern.tell(seat, text, ref=reply_to, actor=actor, kind='dispatch', sender=tell_sender)
     resolved_chain, _, _ = _register_chain(mid, reply_to=reply_to, chain_id=chain_id)
     short_trigger = (trigger or DEFAULT_TRIGGER.format(id=mid)).strip()
     return _attempt_wakeup(
@@ -627,7 +646,8 @@ def resolve_upstream_seat(item, reg=None):
 
 
 def wake_upstream(item_id, *, source_seat='', reply_to='', chain_id='', trigger='',
-                  auto_open=False, cwd='', harness='', env=None, start_watcher=True, now=None):
+                  auto_open=False, cwd='', harness='', env=None, start_watcher=True, now=None,
+                  guard_key=''):
     """State-aware upstream wakeup for a governance/domain inbox item `I-xxxx`."""
     item = _inbox_item(item_id)
     if not item or item.get('status') != 'open':
@@ -675,6 +695,7 @@ def wake_upstream(item_id, *, source_seat='', reply_to='', chain_id='', trigger=
         env=env,
         start_watcher=start_watcher,
         now=now,
+        guard_key=guard_key,
     )
 
 
@@ -712,8 +733,9 @@ def drain_queue(*, seat=None, env=None, now=None):
             if seat and target != seat:
                 continue
             key = _item_key(it)
+            woken_key = it.get('guard_key') or key
             direction = it.get('direction') or ('upstream' if it.get('item_id') else 'downstream')
-            if key and key in (guard.get('woken_items') or {}):
+            if woken_key and woken_key in (guard.get('woken_items') or {}):
                 it['status'] = 'already-woken'
                 it['closed'] = store.now()
                 it['note'] = 'already woken once'
@@ -764,8 +786,6 @@ def drain_queue(*, seat=None, env=None, now=None):
             win = tmux.find_seat_window(target, reg, session_states=session_states, env=env) if in_tm else None
             if not use_agentapi and (not win or not win.get('pane_id')):
                 continue
-            if in_tm and not win:
-                continue
             if busy or waiting_user:
                 new_reason = 'waiting_user' if waiting_user else 'busy'
                 for x in group:
@@ -787,6 +807,7 @@ def drain_queue(*, seat=None, env=None, now=None):
                     continue
             trigger = _format_merged_trigger(group)
             ok = False
+            sent = None
             if use_agentapi:
                 sent = antigravity_api.send_agentapi_message(
                     sid, trigger, title=_wakeup_title(group=group), env=env, prefer_cache=True,
@@ -812,6 +833,23 @@ def drain_queue(*, seat=None, env=None, now=None):
                             reason_changed = True
                     continue
                 ok = tmux.send_wakeup(win['pane_id'], trigger, env=env)
+            if not ok and use_agentapi and not win:
+                err_reason = (sent or {}).get('reason', '')
+                if err_reason in ('no_ls_endpoint', 'no_agentapi', 'ls_offline') or not antigravity_api.ls_reachable(env=env, prefer_cache=True):
+                    for x in group:
+                        x['attempts'] = int(x.get('attempts') or 0) + 1
+                        x['status'] = 'degraded'
+                        x['reason'] = 'ls_offline'
+                        x['closed'] = store.now()
+                        x['note'] = 'ls offline without tmux fallback'
+                    events.append({
+                        'seat': target,
+                        'notice_id': ', '.join(x['notice_id'] for x in group if x.get('notice_id')),
+                        'item_id': ', '.join(x['item_id'] for x in group if x.get('item_id')),
+                        'action': 'ls-offline',
+                        'reason': 'ls_offline',
+                    })
+                    continue
             woken_keys = []
             chain_map = {}
             sources = set()
@@ -820,10 +858,10 @@ def drain_queue(*, seat=None, env=None, now=None):
                 if ok:
                     x['status'] = 'woken'
                     x['closed'] = store.now()
-                    k = _item_key(x)
+                    k = x.get('guard_key') or _item_key(x)
                     if k:
                         woken_keys.append(k)
-                        chain_map[k] = x.get('chain_id') or k
+                        chain_map[k] = x.get('chain_id') or _item_key(x) or k
                     sources.add(x.get('source_seat', ''))
             if ok:
                 _record_wakeup(
@@ -914,11 +952,12 @@ def watch_queue(*, poll_interval=3.0, max_seconds=3600, env=None):
 def on_turn_finished(seat, *, env=None):
     """Hook callback after a turn stops: trigger queued wakeup watcher and sync tmux badges."""
     env = os.environ if env is None else env
-    if not tmux.in_tmux(env):
-        return
+    in_tm = tmux.in_tmux(env)
     if seat and queued_for(seat):
-        ensure_watcher(env=env)
-    _best_effort_sync(env)
+        if in_tm or antigravity_api.resolve_agentapi_cmd(env=env):
+            ensure_watcher(env=env)
+    if in_tm:
+        _best_effort_sync(env)
 
 
 def _best_effort_sync(env=None):

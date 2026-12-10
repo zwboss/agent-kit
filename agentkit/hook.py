@@ -1208,7 +1208,8 @@ def on_turn_stop(e, s, ctx):
         s['question_in_flight'] = False
         s['last_turn_end'] = time.time()
         jot(journal.close, s, 'done', reply)
-        if os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'):
+        in_tm = bool(os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'))
+        if in_tm or store.state('dispatch-queue.json').exists():
             def _after_stop():
                 from . import dispatch
                 dispatch.on_turn_finished(ctx['seat'])

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import time
 import urllib.error
@@ -136,6 +137,45 @@ def resolve_agentapi_cmd(env=None):
     return None
 
 
+_LS_OFFLINE_ERR_RE = re.compile(
+    r'connection refused|dial tcp|connect:|no route to host|network is unreachable|timed out|\beof\b|unavailable',
+    re.I,
+)
+
+
+def _split_loopback(address):
+    addr = str(address or '').strip()
+    if not _valid_loopback(addr):
+        return '', 0
+    if addr.startswith('['):
+        host, _, port_s = addr[1:].partition(']:')
+    else:
+        host, _, port_s = addr.rpartition(':')
+    try:
+        return host, int(port_s)
+    except ValueError:
+        return '', 0
+
+
+def ls_reachable(env=None, *, prefer_cache=False, timeout=0.5):
+    """Fast loopback TCP probe checking whether any candidate LS endpoint is currently accepting connections."""
+    env = os.environ if env is None else env
+    seen = []
+    for ep in (ls_endpoint(env=env, prefer_cache=prefer_cache), ls_endpoint(env=env, prefer_cache=not prefer_cache)):
+        if ep[0] and ep[1] and ep[0] not in seen:
+            seen.append(ep[0])
+    for address in seen:
+        host, port = _split_loopback(address)
+        if not host or not port:
+            continue
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def send_agentapi_message(conversation_id, content, *, title='agent-kit 派单/回报', env=None,
                           prefer_cache=False, timeout=10.0):
     """Deliver a native External Agent message via `agentapi send-message` with live LS env injected."""
@@ -180,7 +220,8 @@ def send_agentapi_message(conversation_id, content, *, title='agent-kit 派单/�
             last_err = (p.stderr or p.stdout or f'exit {p.returncode}').strip()[:200]
         except (OSError, subprocess.TimeoutExpired) as exc:
             last_err = str(exc)[:200]
-    return {'ok': False, 'reason': 'agentapi_failed', 'error': last_err}
+    offline = (not ls_reachable(env=env, prefer_cache=prefer_cache)) or bool(_LS_OFFLINE_ERR_RE.search(last_err))
+    return {'ok': False, 'reason': 'ls_offline' if offline else 'agentapi_failed', 'error': last_err}
 
 def _project_conversation(conv):
     if not isinstance(conv, dict):

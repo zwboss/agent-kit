@@ -1726,5 +1726,301 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertEqual(session.load(self.lead_sid)['turn_start'], turn_start0)
 
 
+    def _make_fake_agentapi(self, tmp, *, fail_if_dead=False):
+        app_bin = tmp / 'app' / 'bin'
+        app_bin.mkdir(parents=True, exist_ok=True)
+        log_file = tmp / 'agentapi.jsonl'
+        fail_flag = tmp / 'should_fail'
+        script = app_bin / 'agentapi'
+        body = (
+            '#!/usr/bin/env python3\n'
+            'import json, os, socket, sys\n'
+            'from pathlib import Path\n'
+            f'log = Path({str(log_file)!r})\n'
+            f'fail = Path({str(fail_flag)!r})\n'
+            f'check_conn = {bool(fail_if_dead)!r}\n'
+            'addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")\n'
+            'tok = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")\n'
+            'rec = {"argv": sys.argv[1:], "addr": addr, "tok": tok}\n'
+            'with log.open("a") as fh: fh.write(json.dumps(rec, ensure_ascii=False) + "\\n")\n'
+            'if fail.exists():\n'
+            '    sys.stderr.write("connect: connection refused\\n")\n'
+            '    sys.exit(1)\n'
+            'if check_conn and ":" in addr:\n'
+            '    host, _, port_s = addr.rpartition(":")\n'
+            '    try:\n'
+            '        with socket.create_connection((host, int(port_s)), timeout=0.5):\n'
+            '            pass\n'
+            '    except OSError as exc:\n'
+            '        sys.stderr.write(f"dial tcp {addr}: connect: connection refused ({exc})\\n")\n'
+            '        sys.exit(1)\n'
+            'sys.exit(0)\n'
+        )
+        script.write_text(body, encoding='utf-8')
+        script.chmod(0o755)
+        return script, log_file, fail_flag
+
+    def test_n0087_non_tmux_unopened_window_agentapi_and_system_source(self):
+        """N-0087 (1a/1b/1c/1d):
+        - (1a) Non-tmux on_turn_finished triggers ensure_watcher when queued_for(seat) is non-empty and agentapi exists.
+        - (1b) Inside tmux when target has NO window (not win), use_agentapi=True wakes directly in both
+          _attempt_wakeup and drain_queue; use_agentapi=False still returns no-window.
+        - (1c) govern.add('escalate', ...) outside tmux still wakes upstream via agentapi.
+        - (1d) dispatch(..., source_seat='system') uses system sender & cooldown bucket without polluting CEO cooldown."""
+        from unittest import mock
+        tmp = Path(tempfile.mkdtemp(prefix='ak-n0087-1-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        fake_agentapi, log_file, _ = self._make_fake_agentapi(tmp)
+
+        gov_seat = f'dir:{self.project}'
+        lead = 'name:frontend-lead'
+        self.ls.set_conv(self.gov_sid, title='CEO', run_state='RUN_STATE_IDLE')
+        self.ls.set_conv(self.lead_sid, title='Frontend Lead', run_state='RUN_STATE_IDLE')
+        os.environ.pop('AGENT_KIT_DISABLE_AGENTAPI', None)
+        os.environ['AGENT_KIT_AGENTAPI_CMD'] = str(fake_agentapi)
+
+        # (1b) Inside tmux, NO tmux window opened for CEO at all: use_agentapi=True wakes directly!
+        base_t = time.time() - 600.0
+        iid1 = govern.add('proposal', '[policy] unopened-win agentapi', lead, str(self.project),
+                          session=self.lead_sid, target='global')
+        res1 = dispatch.wake_upstream(iid1, source_seat=lead, env=os.environ, start_watcher=False, now=base_t)
+        self.assertEqual(res1['action'], 'woken')
+        self.assertEqual(res1.get('transport'), 'agentapi')
+
+        # (1b) Inside tmux, NO tmux window opened, busy -> queued -> becomes idle -> drain_queue wakes via agentapi!
+        self.ls.set_conv(self.gov_sid, title='CEO', run_state='RUN_STATE_RUNNING')
+        iid2 = govern.add('proposal', '[policy] unopened-win drain', lead, str(self.project),
+                          session=self.lead_sid, target='global')
+        res2 = dispatch.wake_upstream(iid2, source_seat=lead, env=os.environ, start_watcher=False, now=base_t + 60.0)
+        self.assertEqual(res2['action'], 'queued')
+        self.ls.set_conv(self.gov_sid, title='CEO', run_state='RUN_STATE_IDLE')
+        drained = dispatch.drain_queue(env=os.environ, now=base_t + 70.0)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]['action'], 'woken')
+
+        # (1b) With agentapi disabled and no window, still returns no-window.
+        os.environ['AGENT_KIT_DISABLE_AGENTAPI'] = '1'
+        iid3 = govern.add('proposal', '[policy] no-agentapi no-win', lead, str(self.project),
+                          session=self.lead_sid, target='global')
+        res3 = dispatch.wake_upstream(iid3, source_seat=lead, env=os.environ, start_watcher=False, now=base_t + 120.0)
+        self.assertEqual(res3['action'], 'no-window')
+        os.environ.pop('AGENT_KIT_DISABLE_AGENTAPI', None)
+
+        # (1d) source_seat='system' uses sender='system' and does NOT collide with CEO -> lead cooldown!
+        sys_res = dispatch.dispatch(
+            lead, 'daily system reminder', actor=None, source_seat='system',
+            auto_open=False, start_watcher=False, env=os.environ, now=base_t + 200.0,
+        )
+        self.assertEqual(sys_res['action'], 'woken')
+        box = store.read_json(govern.seatbox(lead), {})
+        sys_item = next(x for x in box['items'] if x['id'] == sys_res['notice_id'])
+        self.assertEqual(sys_item.get('from'), 'system')
+        # Immediate CEO dispatch (5s later, well inside 30s cooldown) is NOT throttled by system's cooldown!
+        ceo_res = dispatch.dispatch(
+            lead, 'urgent ceo task', actor=(gov_seat, self.gov_sid),
+            auto_open=False, start_watcher=False, env=os.environ, now=base_t + 205.0,
+        )
+        self.assertEqual(ceo_res['action'], 'woken')
+
+        # (1a) Outside tmux, on_turn_finished triggers ensure_watcher when seat has queued wakeups and agentapi exists.
+        no_tmux_env = {k: v for k, v in os.environ.items() if k != 'TMUX'}
+        dispatch.enqueue(lead, 'N-9999', 'test trigger', session_id=self.lead_sid, reason='busy')
+        with mock.patch.object(dispatch, 'ensure_watcher', return_value=True) as mock_watch:
+            dispatch.on_turn_finished(lead, env=no_tmux_env)
+            mock_watch.assert_called_once()
+
+        # (1c) Outside tmux, govern.add('escalate', ...) invokes _wake_blocking -> wakes upstream via agentapi!
+        saved_tmux = os.environ.pop('TMUX', None)
+        try:
+            before_calls = len(log_file.read_text().splitlines()) if log_file.exists() else 0
+            esc_id = govern.add('admit', 'blocking seat admit outside tmux', lead, str(self.project), session=self.lead_sid, target='global')
+            after_calls = len(log_file.read_text().splitlines()) if log_file.exists() else 0
+            self.assertGreater(after_calls, before_calls)
+            last_call = json.loads(log_file.read_text().splitlines()[-1])
+            self.assertIn(esc_id, last_call['argv'][3])
+            self.assertEqual(last_call['argv'][2], self.gov_sid)
+        finally:
+            if saved_tmux is not None:
+                os.environ['TMUX'] = saved_tmux
+
+    def test_n0087_daily_todo_waiting_filter_aggregation_brief_and_inbox_dedupe(self):
+        """N-0087 (2a/2b/2c & 3a/3b/3c):
+        - todo.check_all exposes waiting=bool(it.get('waiting')).
+        - daily.run aggregates due/changed non-waiting todos into 1 system dispatch per seat per day,
+          never wakes waiting: user items, and dedupes via state/daily-wakeup.json.
+        - brief_reader wakes journal seat once with review+digest (no duplicate govern.tell notice).
+        - unapproved / selfcheck / confirm wake upstream only when new or content/fingerprint changed,
+          preserving govern.confirm_needed and govern.digest return signatures."""
+        from agentkit import daily, journal, memory, todo as todo_mod
+        from unittest import mock
+
+        tmp = Path(tempfile.mkdtemp(prefix='ak-n0087-2-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        fake_agentapi, log_file, _ = self._make_fake_agentapi(tmp)
+        os.environ.pop('AGENT_KIT_DISABLE_AGENTAPI', None)
+        os.environ['AGENT_KIT_AGENTAPI_CMD'] = str(fake_agentapi)
+        os.environ.pop('TMUX', None)  # simulate launchd outside tmux!
+
+        gov_seat = f'dir:{self.project}'
+        lead = 'name:frontend-lead'
+        wait_seat = 'name:wait-worker'
+        journal_seat = 'name:journal-reviewer'
+        wait_sid = '44444444-4444-4444-4444-444444444444'
+        journal_sid = '55555555-5555-5555-5555-555555555555'
+        seats.admit(wait_seat, 'waiting worker', session_id=wait_sid)
+        seats.admit(journal_seat, 'daily journal reviewer', session_id=journal_sid, tags_=['journal', 'readonly'])
+
+        for sid, title in (
+            (self.gov_sid, 'CEO'),
+            (self.lead_sid, 'Frontend Lead'),
+            (wait_sid, 'Waiting Worker'),
+            (journal_sid, 'Journal Reviewer'),
+        ):
+            self.ls.set_conv(sid, title=title, run_state='RUN_STATE_IDLE')
+
+        # 2(a/b/c): lead has 2 actionable items (due + changed) AND 1 waiting: user due item;
+        # wait_seat has ONLY a waiting: user due item (must NOT be woken!).
+        todo_mod.approve('echo changed-now')
+        todo_mod.file_of(lead).write_text(
+            '- [ ] Renew TLS cert\n  due: 2020-01-01\n'
+            '- [ ] Build status changed\n  verify: echo changed-now\n  open-if: still-pending\n'
+            '- [ ] Waiting for boss\n  due: 2020-01-01\n  waiting: user\n'
+            '- [ ] Unapproved check\n  verify: echo needs-approval\n'
+        )
+        todo_mod.file_of(wait_seat).write_text(
+            '- [ ] Blocked on human decision\n  due: 2020-01-01\n  waiting: user\n'
+        )
+
+        # Verify todo.check_all() exposes waiting bool accurately.
+        checked_rows = todo_mod.check_all()
+        by_title = {r['title']: r for r in checked_rows}
+        self.assertIs(by_title['Renew TLS cert']['waiting'], False)
+        self.assertIs(by_title['Build status changed']['waiting'], False)
+        self.assertIs(by_title['Waiting for boss']['waiting'], True)
+        self.assertIs(by_title['Blocked on human decision']['waiting'], True)
+
+        # Verify return signatures of govern.digest and govern.confirm_needed remain compatible.
+        self.assertIsInstance(govern.digest(), str)
+        domain_id = seats.registry()['seats'][lead]['leads_domain']
+        rule_file = memory.domain_dir(domain_id) / 'check-confirm.md'
+        rule_file.parent.mkdir(parents=True, exist_ok=True)
+        rule_file.write_text(
+            '---\nname: dom-confirm-rule\ndescription: test rule\nwhen:\n  event: shell\n  pattern: zzz\naction: remind\n---\nno\n'
+        )
+        pol = config.policy()
+        pol['confirm_new_rules'] = True
+        store.write_json(store.path('policy.json'), pol)
+        config._cache.clear()
+        self.assertIsInstance(govern.confirm_needed(rule_file), list)
+
+        # Run daily.run() #1
+        with mock.patch.object(dispatch, 'ensure_watcher', return_value=True):
+            daily.run()
+
+        # Check lead received EXACTLY ONE aggregated daily-todo dispatch (not 2, and excludes waiting: user).
+        lead_box = store.read_json(govern.seatbox(lead), {}).get('items', [])
+        self.assertEqual(len(lead_box), 1)
+        self.assertEqual(lead_box[0].get('from'), 'system')
+        self.assertIn('Renew TLS cert', lead_box[0]['text'])
+        self.assertIn('Build status changed', lead_box[0]['text'])
+        self.assertNotIn('Waiting for boss', lead_box[0]['text'])
+
+        # Check wait_seat received ZERO notices/wakeups!
+        wait_box = store.read_json(govern.seatbox(wait_seat), {}).get('items', [])
+        self.assertEqual(wait_box, [])
+
+        # Check journal seat received EXACTLY ONE brief notice (no duplicate tell!) covering review + digest.
+        journal_box = store.read_json(govern.seatbox(journal_seat), {}).get('items', [])
+        self.assertEqual(len(journal_box), 1)
+        self.assertEqual(journal_box[0].get('from'), 'system')
+
+        # Check state/daily-wakeup.json recorded todo, brief, and inbox entries.
+        dw = store.read_json(store.state('daily-wakeup.json'), {})
+        self.assertIn(f"daily-todo:{store.today()}:{lead}", dw.get('todo', {}))
+        self.assertNotIn(f"daily-todo:{store.today()}:{wait_seat}", dw.get('todo', {}))
+        self.assertIn(journal_seat, dw.get('brief', {}))
+        unapproved_item = next(x for x in govern.open_items() if x['kind'] == 'unapproved')
+        self.assertIn(unapproved_item['id'], dw.get('inbox', {}))
+
+        calls_after_run1 = [json.loads(line) for line in log_file.read_text().splitlines()]
+        woken_sids = {c['argv'][2] for c in calls_after_run1}
+        self.assertIn(self.lead_sid, woken_sids)
+        self.assertIn(journal_sid, woken_sids)
+        self.assertIn(self.gov_sid, woken_sids)
+        self.assertNotIn(wait_sid, woken_sids)
+
+        # Run daily.run() #2 with NO changes -> deduped! ZERO additional notices or agentapi calls!
+        with mock.patch.object(dispatch, 'ensure_watcher', return_value=True):
+            daily.run()
+        self.assertEqual(len(store.read_json(govern.seatbox(lead), {}).get('items', [])), 1)
+        self.assertEqual(len(store.read_json(govern.seatbox(journal_seat), {}).get('items', [])), 1)
+        calls_after_run2 = [json.loads(line) for line in log_file.read_text().splitlines()]
+        self.assertEqual(len(calls_after_run2), len(calls_after_run1))
+
+        # Mutate unapproved command list (fingerprint changes on the SAME open inbox item ID) -> wakes again!
+        todo_mod.file_of(lead).write_text(
+            todo_mod.file_of(lead).read_text() + '- [ ] Second unapproved\n  verify: echo second-unapproved\n'
+        )
+        # Advance dispatch cooldown so the immediate re-wakeup is sent right away rather than cooled down.
+        with store.update_json(store.state(dispatch.GUARD_FILE), within=store.state()) as g:
+            g['pair_last_wake'] = {}
+        with mock.patch.object(dispatch, 'ensure_watcher', return_value=True):
+            daily.run()
+        calls_after_run3 = [json.loads(line) for line in log_file.read_text().splitlines()]
+        self.assertGreater(len(calls_after_run3), len(calls_after_run2))
+        self.assertTrue(any(unapproved_item['id'] in c['argv'][3] for c in calls_after_run3[len(calls_after_run2):]))
+
+    def test_n0087_ls_offline_anti_spin_protection(self):
+        """N-0087 (4): When LS is offline/unreachable (dead cached port / connection refused) and no fallback
+        tmux window exists, dispatch and wake_upstream degrade to passive on-disk notice/inbox without
+        enqueueing or spawning watch_queue; drain_queue also degrades offline items cleanly."""
+        from unittest import mock
+
+        tmp = Path(tempfile.mkdtemp(prefix='ak-n0087-4-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        fake_agentapi, _, _ = self._make_fake_agentapi(tmp, fail_if_dead=True)
+
+        # Simulate launchd outside tmux with a dead stale LS port cached in state/antigravity-ls.json.
+        antigravity_api.record_ls_env({
+            'ANTIGRAVITY_LS_ADDRESS': '127.0.0.1:1',
+            'ANTIGRAVITY_CSRF_TOKEN': 'stale-dead-token',
+        })
+        offline_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ('TMUX', 'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN', 'AGENT_KIT_DISABLE_AGENTAPI')
+        }
+        offline_env['AGENT_KIT_AGENTAPI_CMD'] = str(fake_agentapi)
+
+        lead = 'name:frontend-lead'
+        with mock.patch.object(dispatch, 'ensure_watcher', return_value=True) as mock_watch:
+            res = dispatch.dispatch(
+                lead, 'launchd daily notice while LS offline', actor=None,
+                source_seat='system', auto_open=False, start_watcher=True, env=offline_env,
+            )
+            self.assertEqual(res['action'], 'ls-offline')
+            self.assertEqual(res['queue_id'], '')
+            self.assertEqual(dispatch.queue_items('queued'), [])
+            mock_watch.assert_not_called()
+
+        # Notice is still durably saved on disk in lead's seatbox!
+        box = store.read_json(govern.seatbox(lead), {}).get('items', [])
+        self.assertTrue(any(x['id'] == res['notice_id'] for x in box))
+
+        # Upstream wakeup while LS is offline and no tmux fallback also degrades cleanly.
+        iid = govern.add('unapproved', 'offline unapproved check', lead, str(self.project))
+        with mock.patch.object(dispatch, 'ensure_watcher', return_value=True) as mock_watch:
+            up = dispatch.wake_upstream(iid, source_seat='system', auto_open=False, start_watcher=True, env=offline_env)
+            self.assertEqual(up['action'], 'ls-offline')
+            self.assertEqual(dispatch.queue_items('queued'), [])
+            mock_watch.assert_not_called()
+
+        # Pre-existing queued item drains to degraded/ls_offline rather than spinning forever.
+        dispatch.enqueue(lead, res['notice_id'], 'queued before LS died', session_id=self.lead_sid, reason='busy')
+        drained = dispatch.drain_queue(env=offline_env)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]['action'], 'ls-offline')
+        self.assertEqual(dispatch.queue_items('queued'), [])
+
+
 if __name__ == '__main__':
     unittest.main()

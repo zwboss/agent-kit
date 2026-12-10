@@ -125,9 +125,8 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
             push(receiver, t('inbox.notify', id=iid, kind=kind, text=text[:200]))
         if kind in BLOCKING:
             def _wake_blocking():
-                from . import dispatch, tmux
-                if tmux.in_tmux():
-                    dispatch.wake_upstream(iid, source_seat=seat, reply_to=reply_to, auto_open=False)
+                from . import dispatch
+                dispatch.wake_upstream(iid, source_seat=seat, reply_to=reply_to, auto_open=False)
             store.audit(_wake_blocking)
     return iid
 

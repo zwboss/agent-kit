@@ -154,15 +154,186 @@ def prune_prompts(days=7):
             pl.unlink()
 
 
-def brief_reader(item, pages):
-    """The journal seat does the review: it is told where the review and yesterday's page are (and woken, with
-    a notify_command)."""
+DAILY_WAKEUP_FILE = 'daily-wakeup.json'
+DAILY_WAKEUP_TTL = 30 * 86400
+
+
+def _read_daily_wakeup():
+    data = store.read_json(store.state(DAILY_WAKEUP_FILE), {})
+    return data if isinstance(data, dict) else {}
+
+
+def _record_daily_wakeup(section, key, payload, *, now=None):
+    now = time.time() if now is None else float(now)
+    cutoff = now - DAILY_WAKEUP_TTL
+    path = store.state(DAILY_WAKEUP_FILE)
+    with store.update_json(path, within=store.state()) as d:
+        sec = d.setdefault(section, {})
+        for k in list(sec):
+            if isinstance(sec.get(k), dict) and float(sec[k].get('at', 0)) < cutoff:
+                sec.pop(k, None)
+        entry = dict(payload)
+        entry['at'] = now
+        sec[key] = entry
+
+
+def _inbox_item_by_id(iid):
+    if not iid:
+        return None
+    for it in govern.inbox().get('items') or []:
+        if isinstance(it, dict) and it.get('id') == iid:
+            return it
+    return None
+
+
+def _open_inbox_by_dedupe(dedupe, *, kind='', origin=None):
+    if not dedupe:
+        return ''
+    for it in reversed(govern.open_items()):
+        if it.get('dedupe') != dedupe:
+            continue
+        if kind and it.get('kind') != kind:
+            continue
+        if origin is not None and it.get('origin_domain', '') != origin:
+            continue
+        return it.get('id', '')
+    return ''
+
+
+def _item_digest(item):
+    if not isinstance(item, dict):
+        return ''
+    blob = json.dumps([
+        item.get('id', ''),
+        item.get('kind', ''),
+        item.get('text', ''),
+        item.get('fingerprint', ''),
+        item.get('handler', ''),
+        item.get('origin_domain', ''),
+    ], ensure_ascii=False)
+    return hashlib.sha256(blob.encode('utf-8')).hexdigest()
+
+
+def _wake_daily_todos(rows, *, today=None, env=None, start_watcher=True, now=None):
+    """Aggregate actionable (due/changed, non-waiting) todos per seat into at most 1 daily dispatch."""
+    from . import dispatch
+    today = today or store.today()
+    reg = seats.registry(cache_import=False)
+    registered = set((reg.get('seats') or {}).keys())
+    by_seat = {}
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        seat = row.get('seat', '')
+        if not seat or seat not in registered:
+            continue
+        if row.get('state') not in ('due', 'changed'):
+            continue
+        if row.get('waiting'):
+            continue
+        by_seat.setdefault(seat, []).append(row)
+    if not by_seat:
+        return []
+    state = _read_daily_wakeup().get('todo') or {}
+    results = []
+    for seat, items in by_seat.items():
+        dedupe_key = f'daily-todo:{today}:{seat}'
+        if dedupe_key in state:
+            continue
+        lines = [f'今日待办提醒（{len(items)} 项到期/状态变化，请空闲时处理）：']
+        for it in items[:10]:
+            out_s = str(it.get('output') or '').strip()
+            suffix = f' ({out_s[:100]})' if out_s else ''
+            lines.append(f"- [{it['state']}] {it['title']}{suffix}")
+        if len(items) > 10:
+            lines.append(f'... 另有 {len(items) - 10} 项，请查看本席位 todo.md')
+        text = '\n'.join(lines)
+        res = dispatch.dispatch(
+            seat, text, actor=None, source_seat='system', auto_open=False,
+            start_watcher=start_watcher, env=env, now=now,
+        )
+        _record_daily_wakeup('todo', dedupe_key, {
+            'seat': seat,
+            'count': len(items),
+            'notice_id': res.get('notice_id', ''),
+            'action': res.get('action', ''),
+        }, now=now)
+        results.append(res)
+    return results
+
+
+def _wake_inbox_item(iid, *, env=None, start_watcher=True, now=None):
+    """Wake the upstream handler of an open inbox item only when newly created or content/fingerprint changed."""
+    if not iid:
+        return None
+    item = _inbox_item_by_id(iid)
+    if not item or item.get('status') != 'open':
+        return None
+    fp = _item_digest(item)
+    seen = (_read_daily_wakeup().get('inbox') or {}).get(iid)
+    if isinstance(seen, dict) and seen.get('fp') == fp:
+        return {'item_id': iid, 'action': 'deduped'}
+    from . import dispatch
+    res = dispatch.wake_upstream(
+        iid, source_seat='system', auto_open=False,
+        start_watcher=start_watcher, env=env, now=now, guard_key=f'{iid}:{fp[:12]}',
+    )
+    _record_daily_wakeup('inbox', iid, {
+        'fp': fp,
+        'kind': item.get('kind', ''),
+        'seat': res.get('seat', ''),
+        'action': res.get('action', ''),
+    }, now=now)
+    return res
+
+
+def brief_reader(item, pages, *, digest_id='', env=None, start_watcher=True, now=None):
+    """The journal seat does the review: notify and natively wake it once per change (no duplicate tell)."""
     reader = journal.reporter()
     if not reader:
-        return
-    text = t('journal.brief', id=item, pages=', '.join(str(p) for p in pages[-3:]) or '-')
-    govern.tell(reader, text)
+        return None
+    recent_pages = [str(p) for p in (pages or ())[-3:]]
+    text = t('journal.brief', id=item, pages=', '.join(recent_pages) or '-')
+    if digest_id and digest_id not in text:
+        text = f'{text} (digest: {digest_id})'
+    review_item = _inbox_item_by_id(item)
+    digest_item = _inbox_item_by_id(digest_id) if digest_id else None
+    fp = hashlib.sha256(json.dumps([
+        item or '',
+        _item_digest(review_item) if review_item else str(item or ''),
+        digest_id or '',
+        _item_digest(digest_item) if digest_item else str(digest_id or ''),
+        recent_pages,
+    ], ensure_ascii=False).encode('utf-8')).hexdigest()
+    review_fp = _item_digest(review_item) if review_item else str(item or '')
+    digest_fp = _item_digest(digest_item) if digest_item else str(digest_id or '')
+    seen = (_read_daily_wakeup().get('brief') or {}).get(reader)
+    if isinstance(seen, dict) and (
+        seen.get('fp') == fp
+        or (
+            seen.get('review_fp') == review_fp
+            and seen.get('pages') == recent_pages
+            and (not digest_id or seen.get('digest_fp') == digest_fp)
+        )
+    ):
+        return {'seat': reader, 'action': 'deduped'}
+    from . import dispatch
+    res = dispatch.dispatch(
+        reader, text, actor=None, source_seat='system', auto_open=False,
+        start_watcher=start_watcher, env=env, now=now,
+    )
     govern.push(reader, text)
+    _record_daily_wakeup('brief', reader, {
+        'fp': fp,
+        'review_fp': review_fp,
+        'digest_fp': digest_fp,
+        'pages': recent_pages,
+        'review_id': item or '',
+        'digest_id': digest_id or '',
+        'notice_id': res.get('notice_id', ''),
+        'action': res.get('action', ''),
+    }, now=now)
+    return res
 
 
 def run(weekly_day=0):
@@ -173,42 +344,66 @@ def run(weekly_day=0):
     r = review()
     rows += UNAPPROVED  # verify commands in memory wait for the same approval
     unapproved = [x for x in rows if x['state'] == 'unapproved']
+    unapproved_id = ''
     if unapproved:
         commands = sorted((x['title'], x.get('cmd') or x['output']) for x in unapproved)
         fingerprint = hashlib.sha256(json.dumps(commands).encode()).hexdigest()
         command_digests = sorted(hashlib.sha256(json.dumps(command).encode()).hexdigest() for command in commands)
-        govern.add('unapproved', t('daily.unapproved') + ''.join(f"\n- {x['title']}: {x['output']}" for x in unapproved),
-                   dedupe='unapproved', fingerprint=fingerprint, command_digests=command_digests)
+        unapproved_id = govern.add(
+            'unapproved', t('daily.unapproved') + ''.join(f"\n- {x['title']}: {x['output']}" for x in unapproved),
+            dedupe='unapproved', fingerprint=fingerprint, command_digests=command_digests,
+        )
     catalog = rules.all_rules(domains=rules.active_domains())
     fails = rules.self_test(catalog)
     rules.record_domain_health(catalog, fails, lambda domain: True)
+    confirm_ids = []
     if config.policy().get('confirm_new_rules'):
         for rule in catalog:
             if rule.domain and getattr(rule, 'unconfirmed', False):
-                govern.confirm_needed(rule.file)
+                if govern.confirm_needed(rule.file):
+                    cid = _open_inbox_by_dedupe(f'confirm:{rule.id}', kind='confirm', origin=rule.domain)
+                    if cid and cid not in confirm_ids:
+                        confirm_ids.append(cid)
     last = store.read_json(store.state('daily.json'), {})
     result = {'checked': store.now(), 'read_from_unix': LOOKBACK.get('until'), 'run': time.time(), 'todo': rows, 'selftest': fails, 'review': r, 'digest_unix': last.get('digest_unix', 0)}
     store.write_json(store.state('daily.json'), result)  # saved first: nothing below can lose today's results
     review_id = govern.add('daily-review', review_text(r), dedupe='daily-review')
+    selftest_id = ''
     if fails:
-        govern.add('selfcheck', t('daily.selfcheck') + ''.join(f'\n- {i} (want {e}): {ex}' for i, e, ex in fails[:20]),
-                   dedupe='selfcheck')
+        selftest_id = govern.add(
+            'selfcheck', t('daily.selfcheck') + ''.join(f'\n- {i} (want {e}): {ex}' for i, e, ex in fails[:20]),
+            dedupe='selfcheck',
+        )
     from . import adopt
     checked = adopt.checks()
     failed = [(c, code, tail) for c, code, tail in checked if code != 0]
     result['checks'] = [dict(cmd=c, code=code) for c, code, _ in checked]
     store.write_json(store.state('daily.json'), result)
+    checks_id = ''
     if failed:
         log = store.state('checks', f'{store.today()}.log')  # the whole output: the inbox gets the failing lines
         store.write_text(log, ''.join(f'$ {c}\n(exit {code})\n{out}\n\n' for c, code, out in checked))
-        govern.add('selfcheck', t('daily.checks', log=log) + ''.join(
-            f'\n- {c} (exit {code}):' + ''.join(f'\n    {x[:200]}' for x in adopt.failing_lines(out)) for c, code, out in failed),
-                   dedupe='checks')
+        checks_id = govern.add(
+            'selfcheck', t('daily.checks', log=log) + ''.join(
+                f'\n- {c} (exit {code}):' + ''.join(f'\n    {x[:200]}' for x in adopt.failing_lines(out)) for c, code, out in failed),
+            dedupe='checks',
+        )
     if time.localtime().tm_wday == weekly_day or time.time() - last.get('digest_unix', 0) > 8 * 86400:
         govern.digest()
         result['digest_unix'] = time.time()
         store.write_json(store.state('daily.json'), result)
-    brief_reader(review_id, journal.write_pages())
+    digest_id = _open_inbox_by_dedupe(f'digest:{store.today()}', kind='digest')
+    pages = journal.write_pages()
+    if journal.reporter():
+        store.audit(brief_reader, review_id, pages, digest_id=digest_id)
+    else:
+        store.audit(_wake_inbox_item, review_id)
+        if digest_id:
+            store.audit(_wake_inbox_item, digest_id)
+    store.audit(_wake_daily_todos, rows)
+    for iid in [unapproved_id, *confirm_ids, selftest_id, checks_id]:
+        if iid:
+            store.audit(_wake_inbox_item, iid)
     journal.prune()
     govern.rotate_blocks()
     govern.prune_inbox()

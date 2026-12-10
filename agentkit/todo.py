@@ -238,7 +238,7 @@ def check_all(seats=None):
         for it in parse(f):
             key = hashlib.sha1(f"{f}|{it['title']}".encode()).hexdigest()[:16]
             first = seen.setdefault(key, time.time())
-            base = dict(file=str(f), seat=seat, title=it['title'][:120])
+            base = dict(file=str(f), seat=seat, title=it['title'][:120], waiting=bool(it.get('waiting')))
             due = parse_due(it['due']) if 'due' in it else None
             if 'due' in it and due is None:
                 message = t('todo.bad-date', f=f'{f.parent.name}/todo.md', line=it['line'])
