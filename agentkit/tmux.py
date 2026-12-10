@@ -4,6 +4,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -206,11 +207,108 @@ def _process_table():
     return by_pid, by_ppid
 
 
-def extract_bg_tasks(pane_pid, proc_by_pid, proc_by_ppid):
+_ENV_CID_RE = re.compile(
+    r'(?:^|[\s\x00])ANTIGRAVITY_CONVERSATION_ID=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=$|[\s\x00])',
+    re.I,
+)
+_CID_UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.I)
+_PS_PID_LINE_RE = re.compile(r'^\s*(\d+)\s+(.*)$')
+
+
+def read_pid_conversation_ids(pids):
+    """Batch-extract ONLY `ANTIGRAVITY_CONVERSATION_ID` UUIDs for `pids` and discard raw env immediately.
+
+    Privacy contract: never stores, logs, caches, or returns `ANTIGRAVITY_CSRF_TOKEN` or any raw environment text.
+    Returns `{pid_str: uuid_lowercase}`.
+    """
+    pid_list = list(dict.fromkeys(str(p).strip() for p in (pids or ()) if str(p).strip().isdigit()))
+    if not pid_list:
+        return {}
+    out = {}
+    if sys.platform.startswith('linux'):
+        prefix = b'ANTIGRAVITY_CONVERSATION_ID='
+        for pid in pid_list:
+            try:
+                raw = Path(f'/proc/{pid}/environ').read_bytes()
+            except OSError:
+                continue
+            for entry in raw.split(b'\x00'):
+                if entry.startswith(prefix):
+                    val = entry[len(prefix):].decode('ascii', 'ignore').strip()
+                    if _CID_UUID_RE.fullmatch(val):
+                        out[pid] = val.lower()
+                    break
+            del raw
+        return out
+    try:
+        p = subprocess.run(
+            ['ps', 'eww', '-o', 'pid=', '-o', 'command=', '-p', ','.join(pid_list)],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return out
+    if p.returncode != 0 or not p.stdout:
+        return out
+    for line in p.stdout.splitlines():
+        m = _PS_PID_LINE_RE.match(line)
+        if not m:
+            continue
+        pid = m.group(1)
+        cm = _ENV_CID_RE.search(m.group(2))
+        if cm:
+            out[pid] = cm.group(1).lower()
+    return out
+
+
+def ls_listener_pids(port):
+    """Return set of PID strings listening on loopback TCP `port` (best effort, empty set on error)."""
+    try:
+        port_num = int(port or 0)
+    except (TypeError, ValueError):
+        return set()
+    if not (1 <= port_num <= 65535):
+        return set()
+    try:
+        p = subprocess.run(
+            ['lsof', '-nP', f'-iTCP:{port_num}', '-sTCP:LISTEN', '-Fp'],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    if p.returncode != 0 or not p.stdout:
+        return set()
+    return {line[1:].strip() for line in p.stdout.splitlines() if line.startswith('p') and line[1:].strip().isdigit()}
+
+
+def _pane_tree_pids(pane_pid, proc_by_ppid):
+    if not pane_pid:
+        return set()
+    visited = set()
+    queue = [str(pane_pid)]
+    while queue:
+        pid = queue.pop(0)
+        if pid in visited:
+            continue
+        visited.add(pid)
+        for cpid in proc_by_ppid.get(pid, ()):
+            if cpid not in visited:
+                queue.append(cpid)
+    return visited
+
+
+def extract_bg_tasks(pane_pid, proc_by_pid, proc_by_ppid, *, include_meta=False, read_cids=None):
     """Extract live non-infra background tasks running under a tmux pane's harness PID.
 
     Filters out zombies (stat containing Z), persistent MCP/sidecar servers (org_pane/mcp_server.mjs),
-    language_server, bare shells, and the harness binary itself.
+    language_server, bare shells, and the harness binary itself. When `include_meta=True`, batches
+    `ANTIGRAVITY_CONVERSATION_ID` extraction for candidate PIDs and their non-infra ancestor wrappers
+    (0 extra syscalls when no candidates exist) and returns `[{'pid', 'label', 'cid'}]`.
     """
     if not pane_pid or not proc_by_pid:
         return []
@@ -257,8 +355,7 @@ def extract_bg_tasks(pane_pid, proc_by_pid, proc_by_ppid):
                 queue.append(cpid)
 
     live_pids = {d['pid'] for d in descendants}
-    tasks = []
-    seen = set()
+    candidates = []
     for info in descendants:
         pid = info['pid']
         args = info.get('args', '')
@@ -273,10 +370,49 @@ def extract_bg_tasks(pane_pid, proc_by_pid, proc_by_ppid):
             if has_real_child:
                 continue
         label = _summarize_bg_task(args)
-        if label and label not in seen:
-            seen.add(label)
-            tasks.append(label)
-    return tasks
+        if label:
+            candidates.append((pid, label))
+    if not candidates:
+        return []
+    if not include_meta:
+        tasks = []
+        seen = set()
+        for _, label in candidates:
+            if label not in seen:
+                seen.add(label)
+                tasks.append(label)
+        return tasks
+
+    # Batch-query CIDs for all candidates + their non-infra ancestors strictly below root_pid.
+    query_pids = []
+    seen_q = set()
+    for pid, _ in candidates:
+        cur = pid
+        while cur and cur != root_pid and cur in live_pids:
+            if cur not in seen_q:
+                seen_q.add(cur)
+                query_pids.append(cur)
+            cur = proc_by_pid.get(cur, {}).get('ppid', '')
+    reader = read_pid_conversation_ids if read_cids is None else read_cids
+    raw_cids = reader(query_pids) or {}
+    cid_map = {}
+    for k, v in raw_cids.items():
+        val = str(v or '').strip()
+        if _CID_UUID_RE.fullmatch(val):
+            cid_map[str(k)] = val.lower()
+
+    records = []
+    for pid, label in candidates:
+        cid = cid_map.get(pid)
+        if not cid:
+            anc = proc_by_pid.get(pid, {}).get('ppid', '')
+            while anc and anc != root_pid and anc in live_pids:
+                if cid_map.get(anc):
+                    cid = cid_map[anc]
+                    break
+                anc = proc_by_pid.get(anc, {}).get('ppid', '')
+        records.append({'pid': pid, 'label': label, 'cid': cid or None})
+    return records
 
 
 _CONV_FLAG_RE = re.compile(
@@ -369,13 +505,14 @@ def _window_entry(win, pane, bg_tasks=None):
     }
 
 
-def map_seats_to_windows(reg, *, session_states=None, env=None):
+def map_seats_to_windows(reg, *, session_states=None, env=None, include_bg_meta=False,
+                         read_cids=None, ls_pids_fn=None):
     """Map registered seat IDs to open tmux windows in the current session."""
     if not in_tmux(env):
-        return {}
+        return ({}, {}) if include_bg_meta else {}
     windows = list_windows(env=env)
     if not windows:
-        return {}
+        return ({}, {}) if include_bg_meta else {}
     panes = [p for p in list_panes(env=env) if not p.get('is_sidebar')]
     pane_by_win = {}
     pane_by_id = {}
@@ -402,6 +539,8 @@ def map_seats_to_windows(reg, *, session_states=None, env=None):
         all_sids_by_seat[seat_id] = antigravity_api.seat_session_ids(seat_id, reg, session_states)
 
     mapped = {}
+    bg_meta = {}
+    pane_pids_by_seat = {}
     used_windows = set()
 
     def claim(seat_id, win):
@@ -409,8 +548,17 @@ def map_seats_to_windows(reg, *, session_states=None, env=None):
             return False
         used_windows.add(win['window_id'])
         pane = pane_by_win.get(win['window_id'])
-        bg = extract_bg_tasks(pane['pane_pid'], by_pid, by_ppid) if pane and pane.get('pane_pid') else []
-        mapped[seat_id] = _window_entry(win, pane, bg_tasks=bg)
+        pane_pid = pane.get('pane_pid', '') if pane else ''
+        if include_bg_meta:
+            recs = extract_bg_tasks(pane_pid, by_pid, by_ppid, include_meta=True, read_cids=read_cids) if pane_pid else []
+            labels = list(dict.fromkeys(r['label'] for r in recs if r.get('label')))
+            bg_meta[seat_id] = {'tasks': recs, 'holds_ls_port': False}
+            if pane_pid:
+                pane_pids_by_seat[seat_id] = pane_pid
+            mapped[seat_id] = _window_entry(win, pane, bg_tasks=labels)
+        else:
+            bg = extract_bg_tasks(pane_pid, by_pid, by_ppid) if pane_pid else []
+            mapped[seat_id] = _window_entry(win, pane, bg_tasks=bg)
         return True
 
     def match_by_sids(sid_map):
@@ -491,7 +639,39 @@ def map_seats_to_windows(reg, *, session_states=None, env=None):
     # Pass 5: fallback to historical session IDs (only if window name did not match).
     match_by_sids(all_sids_by_seat)
     match_by_hook_state(all_sids_by_seat)
-    return mapped
+
+    if not include_bg_meta:
+        return mapped
+
+    # Only probe LS listening port when at least one mapped pane has an unknown-CID task.
+    needs_ls_check = any(
+        t.get('cid') is None
+        for meta in bg_meta.values()
+        for t in (meta.get('tasks') or ())
+    )
+    if needs_ls_check:
+        addr, _ = antigravity_api.ls_endpoint(env=env)
+        _, ls_port = antigravity_api._split_loopback(addr)
+        ls_pids = (ls_listener_pids if ls_pids_fn is None else ls_pids_fn)(ls_port) if ls_port else set()
+        if ls_pids:
+            for seat_id, pane_pid in pane_pids_by_seat.items():
+                if _pane_tree_pids(pane_pid, by_ppid) & ls_pids:
+                    bg_meta[seat_id]['holds_ls_port'] = True
+
+    # Also harvest CID-tagged tasks from any unmapped non-sidebar panes (e.g. ad-hoc LS host window).
+    for win in windows:
+        if win['window_id'] in used_windows:
+            continue
+        pane = pane_by_win.get(win['window_id'])
+        pane_pid = pane.get('pane_pid', '') if pane else ''
+        if not pane_pid:
+            continue
+        recs = extract_bg_tasks(pane_pid, by_pid, by_ppid, include_meta=True, read_cids=read_cids)
+        cid_only = [r for r in recs if r.get('cid')]
+        if cid_only:
+            bg_meta[f'__unmapped__:{win["window_id"]}'] = {'tasks': cid_only, 'holds_ls_port': True}
+
+    return mapped, bg_meta
 
 
 def find_seat_window(seat_id, reg, *, session_states=None, env=None):

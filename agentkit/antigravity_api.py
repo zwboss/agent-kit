@@ -755,6 +755,57 @@ def cached_org_snapshot(*, max_age=2.0, force=False, env=None, include_tmux=True
     return snap, True
 
 
+def attribute_bg_tasks(bg_meta_by_seat, sid_to_seat, *, host_running_by_seat=None, seat_sids=None):
+    """Re-attribute pane background tasks across seats using ANTIGRAVITY_CONVERSATION_ID.
+
+    Rules:
+    - Task with known registered CID -> assigned to owner seat (even without an open tmux window),
+      removed from the shared-LS host window.
+    - Task with unregistered external CID -> dropped from the host window.
+    - Task with CID=None (e.g. macOS SIP binary without non-SIP ancestor CID):
+      * Normal non-shared-LS window -> kept on host seat.
+      * Shared-LS host window (holds LS listening port or has foreign CID in tree) -> kept ONLY
+        when host itself is RUN_STATE_RUNNING; otherwise dropped to avoid false-positive running state.
+    """
+    out = {}
+    host_running = host_running_by_seat or {}
+    seat_sids_map = seat_sids or {}
+    sid_lookup = {str(k).lower(): v for k, v in (sid_to_seat or {}).items() if k and v}
+
+    def add_task(seat_id, label):
+        if not seat_id or not label or seat_id.startswith('__unmapped__:'):
+            return
+        lst = out.setdefault(seat_id, [])
+        if label not in lst:
+            lst.append(label)
+
+    for host_seat, meta in (bg_meta_by_seat or {}).items():
+        tasks = (meta or {}).get('tasks') or ()
+        if not tasks:
+            continue
+        host_sids = {str(s).lower() for s in (seat_sids_map.get(host_seat) or ()) if s}
+        has_foreign_cid = any(
+            t.get('cid') and str(t['cid']).lower() not in host_sids
+            for t in tasks
+        )
+        is_shared_ls_host = bool((meta or {}).get('holds_ls_port') or has_foreign_cid)
+        host_is_running = bool(host_running.get(host_seat))
+        for task in tasks:
+            label = str(task.get('label') or '').strip()
+            if not label:
+                continue
+            cid = str(task.get('cid') or '').strip().lower()
+            if cid:
+                owner = sid_lookup.get(cid)
+                if owner:
+                    add_task(owner, label)
+                # Unregistered external CID: drop from host window.
+                continue
+            if not is_shared_ls_host or host_is_running:
+                add_task(host_seat, label)
+    return out
+
+
 def collect_org_snapshot(*, env=None, include_tmux=True):
     """Build the complete live org hierarchy, per-seat statuses, tmux mappings, and recent flows."""
     from . import tmux as tmux_mod
@@ -774,11 +825,34 @@ def collect_org_snapshot(*, env=None, include_tmux=True):
     journal_latest, _ = _recent_journal_by_seat(now=now)
 
     all_sids = []
-    for seat_id in reg['seats']:
-        all_sids.extend(seat_session_ids(seat_id, reg, session_states))
+    seat_sids_map = {}
+    sid_to_seat = {}
+    for seat_id in sorted(reg['seats']):
+        sids = seat_session_ids(seat_id, reg, session_states)
+        seat_sids_map[seat_id] = sids
+        all_sids.extend(sids)
+        for sid in sids:
+            sid_low = str(sid).lower()
+            if sid_low and sid_low not in sid_to_seat:
+                sid_to_seat[sid_low] = seat_id
     live_convs, ls_reachable = list_conversations(all_sids, env=env)
-    tmux_map = tmux_mod.map_seats_to_windows(reg, session_states=session_states, env=env) if include_tmux else {}
+    if include_tmux:
+        tmux_map, bg_meta = tmux_mod.map_seats_to_windows(
+            reg, session_states=session_states, env=env, include_bg_meta=True,
+        )
+    else:
+        tmux_map, bg_meta = {}, {}
     in_tmux = tmux_mod.in_tmux(env) if include_tmux else False
+
+    host_running_by_seat = {
+        seat_id: any((live_convs.get(sid) or {}).get('runState') == 'RUN_STATE_RUNNING' for sid in sids)
+        for seat_id, sids in seat_sids_map.items()
+    }
+    attributed_bg = attribute_bg_tasks(
+        bg_meta, sid_to_seat, host_running_by_seat=host_running_by_seat, seat_sids=seat_sids_map,
+    )
+    for seat_id, win in tmux_map.items():
+        win['bg_tasks'] = list(attributed_bg.get(seat_id, ()))
 
     seat_rows = {}
     for seat_id, entry in sorted(reg['seats'].items()):
@@ -795,11 +869,12 @@ def collect_org_snapshot(*, env=None, include_tmux=True):
             role = 'work'
             domain_id = entry['parent_domain']
         win = tmux_map.get(seat_id)
+        seat_bg = attributed_bg.get(seat_id) or None
         live = seat_live_state(
             seat_id, reg, live_convs=live_convs, session_states=session_states,
             paused=paused, brain_dirs=brain_dirs, open_inbox=open_inbox,
             queue_items=queue_items, recent_delivered=recent_delivered,
-            journal_latest=journal_latest, bg_tasks=(win.get('bg_tasks') if win else None), now=now,
+            journal_latest=journal_latest, bg_tasks=seat_bg, now=now,
         )
         display = entry.get('name') or (Path(seat_id[4:]).name if seat_id.startswith('dir:') else seat_id[5:])
         seat_rows[seat_id] = {

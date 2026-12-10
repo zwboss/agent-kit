@@ -2022,5 +2022,198 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertEqual(dispatch.queue_items('queued'), [])
 
 
+    def test_n0092_shared_ls_bg_task_reattribution_external_cid_and_unopened_owner(self):
+        """N-0092 (1a/1c): Shared-LS child tasks under CEO's pane are re-attributed by
+        ANTIGRAVITY_CONVERSATION_ID to their true owner seat (even when owner has no open tmux window),
+        removed from CEO, and unregistered external CIDs are dropped from CEO."""
+        from unittest import mock
+
+        gov_seat = f'dir:{self.project}'
+        lead = 'name:frontend-lead'
+        reg = seats.registry()
+        # Open ONLY CEO's tmux window (frontend-lead has NO open tmux window!).
+        opened_gov = tmux.open_seat_window(gov_seat, reg, session_id=self.gov_sid, focus=True, env=os.environ)
+        gov_pane = opened_gov['pane_id']
+        st = json.loads(self.tmux_state.read_text())
+        for w in st['windows']:
+            if w['pane_id'] == gov_pane:
+                w['pane_pid'] = '7000'
+        self.tmux_state.write_text(json.dumps(st, ensure_ascii=False))
+
+        # Both CEO and frontend-lead are RUN_STATE_IDLE on LS, with completed turns.
+        self.ls.set_conv(self.gov_sid, title='CEO', summary='CEO finished', run_state='RUN_STATE_IDLE')
+        self.ls.set_conv(self.lead_sid, title='Frontend Lead', summary='Lead finished', run_state='RUN_STATE_IDLE')
+
+        ext_sid = '99999999-9999-9999-9999-999999999999'
+        proc_table = (
+            {
+                '7000': {'pid': '7000', 'ppid': '1', 'stat': 'S', 'args': '-zsh'},
+                '7001': {'pid': '7001', 'ppid': '7000', 'stat': 'S+', 'args': f'agy --conversation {self.gov_sid}'},
+                '7002': {'pid': '7002', 'ppid': '7001', 'stat': 'S', 'args': 'gh run watch 12345 --exit-status'},
+                '7003': {'pid': '7003', 'ppid': '7001', 'stat': 'S', 'args': 'python3 external_job.py'},
+            },
+            {
+                '1': ['7000'],
+                '7000': ['7001'],
+                '7001': ['7002', '7003'],
+            },
+        )
+        cid_map = {
+            '7002': self.lead_sid,  # belongs to frontend-lead (who has NO open tmux window!)
+            '7003': ext_sid,        # unregistered external session UUID
+        }
+        with mock.patch.object(tmux, '_process_table', return_value=proc_table), \
+                mock.patch.object(tmux, 'read_pid_conversation_ids', return_value=cid_map) as mock_cids, \
+                mock.patch.object(tmux, 'ls_listener_pids', return_value={'7001'}) as mock_lsof:
+            snap = antigravity_api.collect_org_snapshot(env=os.environ, include_tmux=True)
+            mock_cids.assert_called_once()
+            # All candidates had CIDs -> lsof was NOT even needed!
+            mock_lsof.assert_not_called()
+
+        rows = {r['id']: r for r in snap['seats']}
+        # CEO has ZERO bg_tasks and stays 'done' (no false running!).
+        self.assertEqual(rows[gov_seat]['bg_tasks'], [])
+        self.assertEqual(rows[gov_seat]['status'], 'done')
+        # frontend-lead receives gh run watch even without an open tmux window and shows 'running'!
+        self.assertEqual(rows[lead]['status'], 'running')
+        self.assertTrue(any('gh run watch' in t for t in rows[lead]['bg_tasks']))
+        # Unregistered external CID task is dropped from CEO AND not leaked to any seat.
+        for r in snap['seats']:
+            self.assertFalse(any('external_job.py' in t for t in r['bg_tasks']))
+
+    def test_n0092_sip_fallback_normal_window_kept_vs_shared_ls_host_guarded(self):
+        """N-0092 (2b): macOS SIP binary (CID=None):
+        - Normal non-shared-LS window keeps its pane_pid ssh task (never falsely killed).
+        - Shared-LS host window (holding LS port or having foreign CID in tree) drops unknown-CID tasks
+          when host is NOT RUN_STATE_RUNNING, and keeps them when host IS RUN_STATE_RUNNING."""
+        from unittest import mock
+
+        gov_seat = f'dir:{self.project}'
+        lead = 'name:frontend-lead'
+        reg = seats.registry()
+        opened_gov = tmux.open_seat_window(gov_seat, reg, session_id=self.gov_sid, focus=True, env=os.environ)
+        opened_lead = tmux.open_seat_window(lead, reg, session_id=self.lead_sid, focus=False, env=os.environ)
+        st = json.loads(self.tmux_state.read_text())
+        for w in st['windows']:
+            if w['pane_id'] == opened_gov['pane_id']:
+                w['pane_pid'] = '8000'
+            elif w['pane_id'] == opened_lead['pane_id']:
+                w['pane_pid'] = '9000'
+        self.tmux_state.write_text(json.dumps(st, ensure_ascii=False))
+
+        self.ls.set_conv(self.gov_sid, title='CEO', summary='CEO idle', run_state='RUN_STATE_IDLE')
+        self.ls.set_conv(self.lead_sid, title='Frontend Lead', summary='Lead idle', run_state='RUN_STATE_IDLE')
+
+        proc_table = (
+            {
+                # Shared-LS host pane (CEO): agy pid 8001 holds LS port, has SIP ssh child 8002 (CID=None)
+                '8000': {'pid': '8000', 'ppid': '1', 'stat': 'S', 'args': '-zsh'},
+                '8001': {'pid': '8001', 'ppid': '8000', 'stat': 'S+', 'args': f'agy --conversation {self.gov_sid}'},
+                '8002': {'pid': '8002', 'ppid': '8001', 'stat': 'S', 'args': '/usr/bin/ssh build-host remote-task'},
+                # Normal non-shared-LS pane (lead): agy pid 9001 does NOT hold LS port, has SIP ssh child 9002 (CID=None)
+                '9000': {'pid': '9000', 'ppid': '1', 'stat': 'S', 'args': '-zsh'},
+                '9001': {'pid': '9001', 'ppid': '9000', 'stat': 'S+', 'args': f'agy --conversation {self.lead_sid}'},
+                '9002': {'pid': '9002', 'ppid': '9001', 'stat': 'S', 'args': '/usr/bin/ssh build-host build-job'},
+            },
+            {
+                '1': ['8000', '9000'],
+                '8000': ['8001'],
+                '8001': ['8002'],
+                '9000': ['9001'],
+                '9001': ['9002'],
+            },
+        )
+        # Neither SIP ssh exposes CID.
+        with mock.patch.object(tmux, '_process_table', return_value=proc_table), \
+                mock.patch.object(tmux, 'read_pid_conversation_ids', return_value={}), \
+                mock.patch.object(tmux, 'ls_listener_pids', return_value={'8001'}):
+            snap_idle = antigravity_api.collect_org_snapshot(env=os.environ, include_tmux=True)
+        rows_idle = {r['id']: r for r in snap_idle['seats']}
+        # Shared-LS host (CEO, IDLE): unknown-CID SIP task dropped -> stays 'done'!
+        self.assertEqual(rows_idle[gov_seat]['bg_tasks'], [])
+        self.assertEqual(rows_idle[gov_seat]['status'], 'done')
+        # Normal non-shared-LS window (lead): SIP ssh task KEPT -> 'running'!
+        self.assertEqual(rows_idle[lead]['status'], 'running')
+        self.assertTrue(any('ssh build-host build-job' in t for t in rows_idle[lead]['bg_tasks']))
+
+        # When shared-LS host (CEO) IS actively RUN_STATE_RUNNING, its unknown-CID task is kept.
+        self.ls.set_conv(self.gov_sid, title='CEO', summary='CEO working', run_state='RUN_STATE_RUNNING')
+        with mock.patch.object(tmux, '_process_table', return_value=proc_table), \
+                mock.patch.object(tmux, 'read_pid_conversation_ids', return_value={}), \
+                mock.patch.object(tmux, 'ls_listener_pids', return_value={'8001'}):
+            snap_busy = antigravity_api.collect_org_snapshot(env=os.environ, include_tmux=True)
+        rows_busy = {r['id']: r for r in snap_busy['seats']}
+        self.assertEqual(rows_busy[gov_seat]['status'], 'running')
+        self.assertTrue(any('ssh build-host remote-task' in t for t in rows_busy[gov_seat]['bg_tasks']))
+
+    def test_n0092_ancestor_wrapper_cid_inheritance_and_zero_syscall_fast_path(self):
+        """N-0092 (1a/2a):
+        - When pane has NO candidate bg tasks, extract_bg_tasks(..., include_meta=True) makes 0 CID calls.
+        - When a SIP binary (CID=None) is spawned by a non-infra ancestor wrapper (e.g. zsh -c) inside the
+          same pane subtree whose env carries ANTIGRAVITY_CONVERSATION_ID, the child inherits the wrapper's CID."""
+        from unittest import mock
+
+        # Zero-candidate fast path: only bare shell + agy + infra MCP -> 0 read_cids calls!
+        idle_by_pid = {
+            '100': {'pid': '100', 'ppid': '1', 'stat': 'S', 'args': '-zsh'},
+            '101': {'pid': '101', 'ppid': '100', 'stat': 'S+', 'args': 'agy'},
+            '102': {'pid': '102', 'ppid': '101', 'stat': 'S', 'args': 'node /app/sidecars/org_pane/mcp_server.mjs'},
+        }
+        idle_by_ppid = {'1': ['100'], '100': ['101'], '101': ['102']}
+        spy = mock.MagicMock(return_value={})
+        self.assertEqual(tmux.extract_bg_tasks('100', idle_by_pid, idle_by_ppid, include_meta=True, read_cids=spy), [])
+        spy.assert_not_called()
+
+        # Ancestor wrapper inheritance: agy(201) -> zsh -c(202, has lead_sid) -> /usr/bin/ssh(203, SIP CID=None)
+        by_pid = {
+            '200': {'pid': '200', 'ppid': '1', 'stat': 'S', 'args': '-zsh'},
+            '201': {'pid': '201', 'ppid': '200', 'stat': 'S+', 'args': f'agy --conversation {self.gov_sid}'},
+            '202': {'pid': '202', 'ppid': '201', 'stat': 'S', 'args': 'zsh -c ssh build-host run-tests'},
+            '203': {'pid': '203', 'ppid': '202', 'stat': 'S', 'args': '/usr/bin/ssh build-host run-tests'},
+        }
+        by_ppid = {'1': ['200'], '200': ['201'], '201': ['202'], '202': ['203']}
+        queried = []
+
+        def fake_reader(pids):
+            queried.append(list(pids))
+            return {'202': self.lead_sid}  # 203 is SIP (absent), wrapper 202 has lead_sid!
+
+        recs = tmux.extract_bg_tasks('200', by_pid, by_ppid, include_meta=True, read_cids=fake_reader)
+        self.assertEqual(len(queried), 1)
+        self.assertIn('203', queried[0])
+        self.assertIn('202', queried[0])
+        self.assertNotIn('201', queried[0])  # never crosses above root_pid into agy!
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]['pid'], '203')
+        self.assertEqual(recs[0]['cid'], self.lead_sid.lower())
+        self.assertIn('ssh build-host run-tests', recs[0]['label'])
+
+    def test_n0092_privacy_never_leaks_csrf_or_raw_env(self):
+        """N-0092 (1b): read_pid_conversation_ids extracts ONLY the UUID via narrow regex and discards raw env;
+        ANTIGRAVITY_CSRF_TOKEN and arbitrary env secrets never appear in return value or org snapshot."""
+        from unittest import mock
+
+        fake_ps_stdout = (
+            f"  4242 gh run watch 999 ANTIGRAVITY_CSRF_TOKEN=super-secret-csrf-token-999 "
+            f"AWS_SECRET_ACCESS_KEY=topsecret-aws-key "
+            f"ANTIGRAVITY_CONVERSATION_ID={self.lead_sid.upper()} PATH=/usr/bin\n"
+            f"  4243 /usr/bin/ssh build-host ANTIGRAVITY_CSRF_TOKEN=another-secret-token\n"
+        )
+        fake_cp = mock.Mock(returncode=0, stdout=fake_ps_stdout)
+        with mock.patch.object(tmux.sys, 'platform', 'darwin'), \
+                mock.patch.object(tmux.subprocess, 'run', return_value=fake_cp) as mock_run:
+            cids = tmux.read_pid_conversation_ids(['4242', '4243'])
+            mock_run.assert_called_once()
+            argv = mock_run.call_args[0][0]
+            self.assertEqual(argv[:5], ['ps', 'eww', '-o', 'pid=', '-o'])
+            self.assertEqual(argv[-2:], ['-p', '4242,4243'])
+
+        self.assertEqual(cids, {'4242': self.lead_sid.lower()})
+        dumped = json.dumps(cids)
+        self.assertNotIn('super-secret-csrf-token-999', dumped)
+        self.assertNotIn('topsecret-aws-key', dumped)
+        self.assertNotIn('ANTIGRAVITY_CSRF_TOKEN', dumped)
+
+
 if __name__ == '__main__':
     unittest.main()
