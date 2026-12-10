@@ -20,8 +20,10 @@ class Home(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix='agent-kit-test-'))
         self.old = {k: os.environ.get(k) for k in ('HOME', 'AGENT_KIT_HOME', 'LANG', 'CODEX_HOME', 'AGENT_KIT_SEAT',
                                                     'LC_ALL', 'PATH', 'TMUX', 'TMUX_PANE', 'AGENT_KIT_NO_TMUX',
-                                                    'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_APP_DATA_DIR', *AGENT_ENV)}
-        for k in (*AGENT_ENV, 'TMUX', 'TMUX_PANE', 'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_APP_DATA_DIR'):
+                                                    'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_APP_DATA_DIR',
+                                                    'ANTIGRAVITY_LS_VERSION', *AGENT_ENV)}
+        for k in (*AGENT_ENV, 'TMUX', 'TMUX_PANE', 'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_APP_DATA_DIR',
+                  'ANTIGRAVITY_LS_VERSION'):
             os.environ.pop(k, None)  # tests do not run inside a harness or tmux, whatever runs them
         os.environ['HOME'] = str(self.tmp / 'home')
         os.environ['AGENT_KIT_HOME'] = str(self.tmp / 'home' / '.agent-kit')

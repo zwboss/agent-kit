@@ -3,6 +3,7 @@ import fcntl
 import os
 import subprocess
 import time
+import uuid
 
 from . import activity, antigravity_api, config, govern, seats, store, tmux, todo
 
@@ -248,13 +249,17 @@ def _register_chain(item_id, *, reply_to='', chain_id=''):
         return resolved, _chain_hops(g, resolved), dict(g)
 
 
-def record_external_wakeup(session_id, trigger, *, ref='', kind='', now=None):
-    """Record a pending native `agentapi send-message` wakeup for `session_id` so hook.py
-    recognizes the incoming `PreInvocation` (invocationNum=0 with stale lastUserInput)."""
+def record_external_wakeup(session_id, trigger, *, ref='', kind='', now=None, nonce=''):
+    """Record a pending native `agentapi send-message` wakeup for `session_id` BEFORE sending so
+    hook.py recognizes the incoming `PreInvocation` (invocationNum=0 with stale lastUserInput).
+
+    Returns the unique `nonce` string written (used by `clear_external_wakeup` on send failure).
+    """
     sid = str(session_id or '').strip()
     if not sid:
-        return
+        return ''
     now = time.time() if now is None else float(now)
+    tok = str(nonce or '') or f'{now:.6f}:{os.getpid()}:{uuid.uuid4().hex[:8]}'
     path = store.state(EXTERNAL_WAKEUP_FILE)
     try:
         with store.update_json(path, within=store.state()) as d:
@@ -263,12 +268,36 @@ def record_external_wakeup(session_id, trigger, *, ref='', kind='', now=None):
             for k in list(items):
                 if float((items.get(k) or {}).get('at', 0)) < cutoff:
                     items.pop(k, None)
-            entry = {'at': now, 'trigger': str(trigger or '')[:240], 'ref': str(ref or '')}
+            entry = {'at': now, 'nonce': tok, 'trigger': str(trigger or '')[:240], 'ref': str(ref or '')}
             if kind:
                 entry['kind'] = str(kind)
             items[sid] = entry
+        return tok
     except OSError:
-        pass
+        return ''
+
+
+def clear_external_wakeup(session_id, nonce):
+    """Roll back a pending external wakeup marker ONLY if its nonce still matches (never clobbering newer wakeups)."""
+    sid = str(session_id or '').strip()
+    tok = str(nonce or '').strip()
+    if not (sid and tok):
+        return False
+    path = store.state(EXTERNAL_WAKEUP_FILE)
+    if not path.exists():
+        return False
+    removed = False
+    try:
+        with store.update_json(path, within=store.state()) as d:
+            items = d.get('items')
+            if isinstance(items, dict):
+                entry = items.get(sid)
+                if isinstance(entry, dict) and entry.get('nonce') == tok:
+                    items.pop(sid, None)
+                    removed = True
+    except OSError:
+        return False
+    return removed
 
 
 def consume_external_wakeup(session_id, *, max_age=180.0, now=None):
@@ -293,8 +322,24 @@ def consume_external_wakeup(session_id, *, max_age=180.0, now=None):
     return found
 
 
-def _can_use_agentapi(sid, session_states, *, env=None, prefer_cache=False):
-    """Return True if `sid` is an Antigravity UUID session with native `agentapi` + live LS available."""
+def _is_cli_target(sid, session_states, *, win=None, env=None):
+    """Return True if the target Antigravity session runs in CLI mode (where each window has its own LS)."""
+    st = (session_states or {}).get(sid) or {}
+    if antigravity_api.is_antigravity_cli(env=env, session_state=st, check_cache=True):
+        return True
+    if win:
+        cmd = str(win.get('command') or '').strip().lower()
+        if cmd in ('agy', 'agy.exe'):
+            return True
+        if win.get('pane_id') or win.get('pane_pid'):
+            live_agy = tmux.pane_agy_pids(win.get('pane_id', ''), pane_pid=win.get('pane_pid', ''), env=env)
+            if live_agy:
+                return True
+    return False
+
+
+def _can_use_agentapi(sid, session_states, *, env=None, prefer_cache=False, win=None, require_session_ls=False):
+    """Return True if `sid` is an Antigravity UUID session with native `agentapi` + appropriate LS available."""
     if not sid or not antigravity_api.UUID_SID.fullmatch(str(sid)):
         return False
     st = (session_states or {}).get(sid) or {}
@@ -302,6 +347,15 @@ def _can_use_agentapi(sid, session_states, *, env=None, prefer_cache=False):
     if harness and harness != 'antigravity':
         return False
     if not antigravity_api.resolve_agentapi_cmd(env=env):
+        return False
+    pane_id = win.get('pane_id', '') if isinstance(win, dict) else ''
+    pane_pid = win.get('pane_pid', '') if isinstance(win, dict) else ''
+    s_addr, s_tok, _ = antigravity_api.session_ls_endpoint(
+        sid, env=env, pane_id=pane_id, pane_pid=pane_pid, check_reachable=True,
+    )
+    if s_addr and s_tok:
+        return True
+    if require_session_ls:
         return False
     addr, tok = antigravity_api.ls_endpoint(env=env, prefer_cache=prefer_cache)
     return bool(addr and tok)
@@ -447,12 +501,14 @@ def _seat_run_state(seat, reg, *, session_states=None, env=None):
     return sid, rs, busy, waiting
 
 
-def _seat_run_state_detail(seat, reg, *, session_states=None, env=None):
+def _seat_run_state_detail(seat, reg, *, session_states=None, env=None, win=None):
     """Determine (session_id, run_state, busy_bool, waiting_user_bool, conv_dict)."""
     session_states = antigravity_api.load_session_states() if session_states is None else session_states
     sids = antigravity_api.seat_session_ids(seat, reg, session_states)
     sid = sids[0] if sids else ''
-    conv = antigravity_api.get_conversation(sid, env=env) if sid else None
+    pane_id = win.get('pane_id', '') if isinstance(win, dict) else ''
+    pane_pid = win.get('pane_pid', '') if isinstance(win, dict) else ''
+    conv = antigravity_api.get_conversation(sid, env=env, pane_id=pane_id, pane_pid=pane_pid) if sid else None
     if conv:
         rs = conv.get('runState') or ''
         upper = rs.upper()
@@ -602,12 +658,16 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
         return base
 
     session_states = antigravity_api.load_session_states()
-    sid, run_state, busy, waiting_user, conv = _seat_run_state_detail(target_seat, reg, session_states=session_states, env=env)
-    base['run_state'] = run_state
-    use_agentapi = _can_use_agentapi(sid, session_states, env=env, prefer_cache=False)
-
     in_tm = tmux.in_tmux(env)
     win = tmux.find_seat_window(target_seat, reg, session_states=session_states, env=env) if in_tm else None
+    sid, run_state, busy, waiting_user, conv = _seat_run_state_detail(
+        target_seat, reg, session_states=session_states, env=env, win=win,
+    )
+    base['run_state'] = run_state
+    require_session_ls = bool(win and _is_cli_target(sid, session_states, win=win, env=env))
+    use_agentapi = _can_use_agentapi(
+        sid, session_states, env=env, prefer_cache=False, win=win, require_session_ls=require_session_ls,
+    )
     if not win and not use_agentapi:
         if in_tm and auto_open and sid:
             rem, until = _cooldown_remaining(guard, source_seat, target_seat, now)
@@ -701,14 +761,19 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
     transport = ''
     agentapi_res = None
     if use_agentapi:
+        pane_id = win.get('pane_id', '') if isinstance(win, dict) else ''
+        pane_pid = win.get('pane_pid', '') if isinstance(win, dict) else ''
+        wakeup_nonce = record_external_wakeup(sid, trigger, ref=key, now=now)
         agentapi_res = antigravity_api.send_agentapi_message(
             sid, trigger, title=_wakeup_title(direction), env=env, prefer_cache=False,
+            require_session_ls=require_session_ls, pane_id=pane_id, pane_pid=pane_pid,
         )
         if agentapi_res.get('ok'):
-            record_external_wakeup(sid, trigger, ref=key, now=now)
             woken = True
             transport = 'agentapi'
-        elif win:
+        else:
+            clear_external_wakeup(sid, wakeup_nonce)
+        if not woken and win:
             pane_state = tmux.check_pane_input(win['pane_id'], env=env)
             if pane_state != 'ready':
                 qid = enqueue(
@@ -1077,9 +1142,14 @@ def drain_queue(*, seat=None, env=None, now=None):
         reason_changed = False
         in_tm = tmux.in_tmux(env)
         for target, group in by_seat.items():
-            sid, run_state, busy, waiting_user, conv = _seat_run_state_detail(target, reg, session_states=session_states, env=env)
-            use_agentapi = _can_use_agentapi(sid, session_states, env=env, prefer_cache=True)
             win = tmux.find_seat_window(target, reg, session_states=session_states, env=env) if in_tm else None
+            sid, run_state, busy, waiting_user, conv = _seat_run_state_detail(
+                target, reg, session_states=session_states, env=env, win=win,
+            )
+            require_session_ls = bool(win and _is_cli_target(sid, session_states, win=win, env=env))
+            use_agentapi = _can_use_agentapi(
+                sid, session_states, env=env, prefer_cache=True, win=win, require_session_ls=require_session_ls,
+            )
             if not use_agentapi and (not win or not win.get('pane_id')):
                 continue
             if busy or waiting_user:
@@ -1123,13 +1193,18 @@ def drain_queue(*, seat=None, env=None, now=None):
             ok = False
             sent = None
             if use_agentapi:
+                pane_id = win.get('pane_id', '') if isinstance(win, dict) else ''
+                pane_pid = win.get('pane_pid', '') if isinstance(win, dict) else ''
+                wakeup_nonce = record_external_wakeup(sid, trigger, ref=_item_key(group[0]), now=now)
                 sent = antigravity_api.send_agentapi_message(
                     sid, trigger, title=_wakeup_title(group=group), env=env, prefer_cache=True,
+                    require_session_ls=require_session_ls, pane_id=pane_id, pane_pid=pane_pid,
                 )
                 if sent.get('ok'):
-                    record_external_wakeup(sid, trigger, ref=_item_key(group[0]), now=now)
                     ok = True
-                elif win and win.get('pane_id'):
+                else:
+                    clear_external_wakeup(sid, wakeup_nonce)
+                if not ok and win and win.get('pane_id'):
                     pane_state = tmux.check_pane_input(win['pane_id'], env=env)
                     if pane_state != 'ready':
                         for x in group:
@@ -1199,9 +1274,12 @@ def drain_queue(*, seat=None, env=None, now=None):
         if self_by_seat:
             live_convs_cache = {}
             self_details = {}
+            self_wins = {}
             for target in self_by_seat:
+                win = tmux.find_seat_window(target, reg, session_states=session_states, env=env) if in_tm else None
+                self_wins[target] = win
                 sid, run_state, busy, waiting_user, conv = _seat_run_state_detail(
-                    target, reg, session_states=session_states, env=env,
+                    target, reg, session_states=session_states, env=env, win=win,
                 )
                 self_details[target] = (sid, run_state, busy, waiting_user, conv)
                 if sid and isinstance(conv, dict):
@@ -1211,18 +1289,26 @@ def drain_queue(*, seat=None, env=None, now=None):
             )
             for target, it in self_by_seat.items():
                 sid, run_state, busy, waiting_user, conv = self_details[target]
-                use_agentapi = _can_use_agentapi(sid, session_states, env=env, prefer_cache=True)
-                if not use_agentapi or not antigravity_api.ls_reachable(env=env, prefer_cache=True):
+                win = self_wins.get(target)
+                pane_id = win.get('pane_id', '') if isinstance(win, dict) else ''
+                pane_pid = win.get('pane_pid', '') if isinstance(win, dict) else ''
+                require_session_ls = bool(win and _is_cli_target(sid, session_states, win=win, env=env))
+                use_agentapi = _can_use_agentapi(
+                    sid, session_states, env=env, prefer_cache=True, win=win, require_session_ls=require_session_ls,
+                )
+                if not use_agentapi or not antigravity_api.ls_reachable(
+                    env=env, prefer_cache=True, session_id=sid, pane_id=pane_id, pane_pid=pane_pid,
+                    require_session_ls=require_session_ls,
+                ):
                     it['attempts'] = int(it.get('attempts') or 0) + 1
                     it['status'] = 'degraded'
-                    it['reason'] = 'ls_offline'
+                    it['reason'] = 'no_session_ls' if (require_session_ls and not use_agentapi) else 'ls_offline'
                     it['closed'] = store.now()
                     it['note'] = 'agentapi/ls unavailable for self_todo (no tmux fallback)'
                     events.append({'seat': target, 'direction': 'self_todo',
                                    'guard_key': it.get('guard_key', ''), 'action': 'degraded-ls-offline'})
                     continue
                 st = (session_states or {}).get(sid) or {}
-                win = tmux.find_seat_window(target, reg, session_states=session_states, env=env) if in_tm else None
                 if st.get('question_in_flight'):
                     wait_since = float(it['waiting_user_since']) if it.get('waiting_user_since') else now
                     last_probe = float(it.get('pane_probe_at') or 0.0)
@@ -1260,13 +1346,14 @@ def drain_queue(*, seat=None, env=None, now=None):
                         if quiet_until and float(it.get('not_before') or 0.0) != quiet_until:
                             it['not_before'] = quiet_until
                         continue
+                gkey = it.get('guard_key', '')
+                wakeup_nonce = record_external_wakeup(sid, it['trigger'], ref=gkey, kind='self_todo', now=now)
                 sent = antigravity_api.send_agentapi_message(
                     sid, it['trigger'], title=_wakeup_title('self_todo'), env=env, prefer_cache=True,
+                    require_session_ls=require_session_ls, pane_id=pane_id, pane_pid=pane_pid,
                 )
                 it['attempts'] = int(it.get('attempts') or 0) + 1
                 if sent.get('ok'):
-                    gkey = it.get('guard_key', '')
-                    record_external_wakeup(sid, it['trigger'], ref=gkey, kind='self_todo', now=now)
                     it['status'] = 'woken'
                     it['closed'] = store.now()
                     _record_self_todo_wakeup(target, gkey, it.get('todo_title', ''), now=now)
@@ -1280,6 +1367,7 @@ def drain_queue(*, seat=None, env=None, now=None):
                         'run_state': run_state,
                     })
                 else:
+                    clear_external_wakeup(sid, wakeup_nonce)
                     # Strict no-tmux-fallback for self_todo: mark degraded and stop.
                     it['status'] = 'degraded'
                     it['reason'] = sent.get('reason') or 'agentapi_failed'

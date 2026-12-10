@@ -1315,6 +1315,11 @@ def on_turn_stop(e, s, ctx):
             except OSError:
                 pass
         allow_self_todo = bool(has_reply and not was_question and not has_bg_wait and not has_err)
+        if e.get('harness') == 'antigravity' and e.get('transcript'):
+            from .adapters import antigravity as agy_ad
+            ext_step_id, _ = agy_ad.last_external_message(e.get('transcript', ''))
+            if ext_step_id:
+                s['last_external_step'] = ext_step_id
         s['question_in_flight'] = False
         s['last_turn_end'] = time.time()
         jot(journal.close, s, 'done', reply)
@@ -1352,18 +1357,19 @@ def on_pre_invocation(e, s, ctx):
             s['compacted_at'] = time.time()  # the history was compacted: give the base picture again
         s['checkpoint_seen'] = e['checkpoint']
     raw_prompt = e.get('prompt', '')
+    had_prev_prompt = ('last_user_input' in s) or bool(s.get('prompt'))
     prev_user_input = s['last_user_input'] if 'last_user_input' in s else s.get('prompt', '')
     prompt_changed = raw_prompt != prev_user_input
     inv0 = e.get('invocation', 0) == 0
     ext_marker = None
     ext_step_id, ext_tr_text = '', ''
-    if inv0 and not prompt_changed:
+    if inv0 and (not prompt_changed or not had_prev_prompt):
         from . import dispatch
         from .adapters import antigravity as agy_ad
         ext_marker = dispatch.consume_external_wakeup(s.get('sid', ''))
         ext_step_id, ext_tr_text = agy_ad.last_external_message(e.get('transcript', ''))
     is_new_ext_step = bool(ext_step_id and ext_step_id != s.get('last_external_step', ''))
-    is_ext_wakeup = bool(inv0 and not prompt_changed and (ext_marker or is_new_ext_step))
+    is_ext_wakeup = bool(inv0 and (not prompt_changed or not had_prev_prompt) and (ext_marker or is_new_ext_step))
     new = prompt_changed or (inv0 and (not continuing or is_ext_wakeup))
     if new:
         s['last_user_input'] = raw_prompt
@@ -1380,6 +1386,11 @@ def on_pre_invocation(e, s, ctx):
             e['prompt'] = ''
         e['event'] = 'user_turn'
         return on_user_turn(e, s, ctx)
+    if e.get('transcript') and (s.get('external_wakeup_cli') or not s.get('last_external_step')):
+        from .adapters import antigravity as agy_ad
+        step_ext_id, _ = agy_ad.last_external_message(e.get('transcript', ''))
+        if step_ext_id:
+            s['last_external_step'] = step_ext_id
     e['event'] = 'step'
     delivery = session.Delivery(session_budget())
     if s.get('base_at') and s.get('compacted_at', 0) > s['base_at']:  # compacted in the middle of a turn
@@ -1545,7 +1556,7 @@ def run_event(harness, ad, e, started):
         if harness == 'antigravity' and os.environ.get('ANTIGRAVITY_LS_ADDRESS'):
             def _cache_ls():
                 from . import antigravity_api
-                antigravity_api.record_ls_env()
+                antigravity_api.record_ls_env(session_id=sid)
             store.audit(_cache_ls)
         if not agent_id and os.environ.get('TMUX') and not os.environ.get('AGENT_KIT_NO_TMUX'):
             pane = os.environ.get('TMUX_PANE', '')

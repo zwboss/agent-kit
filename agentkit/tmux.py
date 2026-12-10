@@ -492,6 +492,72 @@ def verify_pane_session(pane_id, session_id, *, harness='', env=None, proc_table
     return bool(win_id), win_id, False
 
 
+_AGY_SUBCOMMANDS = {'remote-control', 'agentapi', 'auth', 'login', 'logout', 'version', 'help'}
+
+
+def is_agy_tui_command(args):
+    """Return True if `args` is an interactive `agy` TUI/LS host (excluding `remote-control serve` and subcommands)."""
+    text = str(args or '').strip()
+    if not text:
+        return False
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        tokens = text.split()
+    if not tokens:
+        return False
+    base = os.path.basename(tokens[0]).lstrip('-').lower()
+    if base not in ('agy', 'agy.exe'):
+        return False
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == '--':
+            i += 1
+            break
+        if tok.startswith('-'):
+            if tok in ('--conversation', '--csrf_token', '--csrf-token', '--model', '--cwd', '--dir', '-C'):
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok.lower() in _AGY_SUBCOMMANDS:
+            return False
+        i += 1
+    return True
+
+
+def pane_agy_pids(pane_id, *, pane_pid='', env=None, proc_table=None):
+    """Return set of live interactive `agy` PIDs (ints) inside `pane_id`, or None if pane cannot be queried."""
+    pid_str = str(pane_pid or '').strip()
+    if not pid_str:
+        if not pane_id or not in_tmux(env):
+            return None
+        p = run_tmux(
+            'display-message', '-p', '-t', pane_id,
+            '#{window_id}\t#{pane_pid}\t#{@agent_kit_session}',
+            env=env,
+        )
+        if not p or p.returncode != 0 or not p.stdout.strip():
+            return None
+        parts = p.stdout.strip().split('\t')
+        pid_str = parts[1].strip() if len(parts) >= 2 else ''
+        if not pid_str or not pid_str.isdigit():
+            return None
+    by_pid, by_ppid = _process_table() if proc_table is None else proc_table
+    if not by_pid:
+        return None
+    found = set()
+    for pid in _pane_tree_pids(pid_str, by_ppid):
+        info = by_pid.get(pid)
+        if info and is_agy_tui_command(info.get('args', '')):
+            try:
+                found.add(int(pid))
+            except ValueError:
+                pass
+    return found
+
+
 def _window_entry(win, pane, bg_tasks=None):
     return {
         'session': win['session'],
@@ -500,6 +566,7 @@ def _window_entry(win, pane, bg_tasks=None):
         'window_name': win['window_name'],
         'active': win['active'],
         'pane_id': pane['pane_id'] if pane else '',
+        'pane_pid': pane.get('pane_pid', '') if pane else '',
         'command': pane['command'] if pane else '',
         'bg_tasks': list(bg_tasks or ()),
     }

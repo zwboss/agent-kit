@@ -37,28 +37,185 @@ def _valid_loopback(address):
     return 1 <= port <= 65535
 
 
-def record_ls_env(env=None):
-    """Best-effort cache of the live Antigravity LS endpoint under gitignored state/ (mode 0600)."""
+_AGY_CONV_RE = re.compile(
+    r'(?:^|\s)--conversation(?:=|\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=$|\s)',
+    re.I,
+)
+MAX_CACHED_SESSIONS = 64
+SESSION_CACHE_TTL_SECS = 7 * 86400
+
+
+def _pid_alive(pid):
+    try:
+        p = int(pid or 0)
+    except (TypeError, ValueError):
+        return False
+    if p <= 0:
+        return False
+    try:
+        os.kill(p, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _find_host_agy_process(start_pid=None, proc_table=None):
+    """Walk parent PIDs upward to find the interactive host `agy` process (excluding `remote-control serve`).
+
+    Returns `(pid_int, host_conversation_id_lower, args_str)`, or `(0, '', '')` when none found.
+    """
+    from . import tmux as tmux_mod
+
+    if proc_table is None:
+        by_pid, _ = tmux_mod._process_table()
+    elif isinstance(proc_table, tuple):
+        by_pid = proc_table[0]
+    else:
+        by_pid = proc_table
+    if not isinstance(by_pid, dict) or not by_pid:
+        return 0, '', ''
+
+    cur = str(os.getppid() if start_pid is None else start_pid).strip()
+    visited = set()
+    for _ in range(20):
+        if not cur or cur in visited or cur == '0':
+            break
+        visited.add(cur)
+        info = by_pid.get(cur)
+        if not isinstance(info, dict):
+            break
+        args = str(info.get('args') or '')
+        if tmux_mod.is_agy_tui_command(args):
+            m = _AGY_CONV_RE.search(args)
+            host_sid = m.group(1).lower() if m else ''
+            try:
+                return int(cur), host_sid, args
+            except ValueError:
+                return 0, '', ''
+        ppid = str(info.get('ppid') or '').strip()
+        if not ppid or ppid == cur or ppid == '1':
+            break
+        cur = ppid
+    return 0, '', ''
+
+
+def _lookup_session_entry(saved, session_id):
+    if not isinstance(saved, dict):
+        return None
+    sessions = saved.get('sessions')
+    if not isinstance(sessions, dict):
+        return None
+    sid = str(session_id or '').strip()
+    if not sid:
+        return None
+    entry = sessions.get(sid)
+    if isinstance(entry, dict):
+        return entry
+    sid_low = sid.lower()
+    for k, v in sessions.items():
+        if isinstance(k, str) and k.lower() == sid_low and isinstance(v, dict):
+            return v
+    return None
+
+
+def record_ls_env(env=None, *, session_id='', proc_table=None, start_pid=None):
+    """Best-effort, file-locked cache of the live Antigravity LS endpoint under gitignored state/ (mode 0600).
+
+    Preserves top-level global fields for Desktop App compatibility while storing per-session
+    entries under `sessions[sid] = {address, token, pid, app_data_dir, updated}` with anti-poisoning
+    host-PID verification in CLI mode.
+    """
     env = os.environ if env is None else env
     address = (env.get('ANTIGRAVITY_LS_ADDRESS') or '').strip()
     token = (env.get('ANTIGRAVITY_CSRF_TOKEN') or '').strip()
     if not (_valid_loopback(address) and token):
         return False
-    payload = {
-        'address': address,
-        'token': token,
-        'app_data_dir': (env.get('ANTIGRAVITY_APP_DATA_DIR') or '').strip(),
-        'updated': time.time(),
-    }
+    app_data_dir = (env.get('ANTIGRAVITY_APP_DATA_DIR') or '').strip()
+    sid = str(session_id or '').strip()
+    now = time.time()
+
+    is_cli = is_antigravity_cli(env=env)
+    write_session = False
+    host_pid = 0
+    host_sid = ''
+    if sid and is_cli:
+        host_pid, host_sid, _ = _find_host_agy_process(start_pid=start_pid, proc_table=proc_table)
+        if host_sid and host_sid.lower() != sid.lower():
+            # Cross-window hook running inside another seat's agy host: refuse poisoning sessions[sid].
+            return False
+        if host_pid > 0:
+            write_session = True
+
     path = store.state(LS_CACHE)
     try:
+        # Fast-path skip if unlocked snapshot already matches identically and is fresh (<60s).
         existing = store.read_json(path, {})
-        if (isinstance(existing, dict) and existing.get('address') == payload['address']
-                and existing.get('token') == payload['token']
-                and existing.get('app_data_dir') == payload['app_data_dir']
-                and time.time() - float(existing.get('updated', 0)) < 60):
-            return True
-        store.write_json(path, payload, within=store.state())
+        if isinstance(existing, dict):
+            top_same = (
+                existing.get('address') == address
+                and existing.get('token') == token
+                and existing.get('app_data_dir') == app_data_dir
+                and now - float(existing.get('updated', 0) or 0) < 60
+            )
+            if top_same:
+                if not write_session:
+                    return True
+                cur_sess = _lookup_session_entry(existing, sid)
+                if (isinstance(cur_sess, dict)
+                        and cur_sess.get('address') == address
+                        and cur_sess.get('token') == token
+                        and int(cur_sess.get('pid') or 0) == host_pid
+                        and cur_sess.get('app_data_dir') == app_data_dir
+                        and now - float(cur_sess.get('updated', 0) or 0) < 60):
+                    return True
+
+        with store.update_json(path, default={}, within=store.state()) as data:
+            if not isinstance(data, dict):
+                return False
+            data['address'] = address
+            data['token'] = token
+            data['app_data_dir'] = app_data_dir
+            data['updated'] = now
+            sessions = data.get('sessions')
+            if not isinstance(sessions, dict):
+                sessions = {}
+                data['sessions'] = sessions
+            if write_session:
+                allow = True
+                if not host_sid:
+                    # Newly launched agy without --conversation: refuse if another session owns the same host_pid+address.
+                    for other_sid, other_entry in list(sessions.items()):
+                        if (isinstance(other_sid, str) and other_sid.lower() != sid.lower()
+                                and isinstance(other_entry, dict)
+                                and int(other_entry.get('pid') or 0) == host_pid):
+                            if other_entry.get('address') == address:
+                                allow = False
+                                break
+                            sessions.pop(other_sid, None)
+                if allow:
+                    sessions[sid] = {
+                        'address': address,
+                        'token': token,
+                        'pid': host_pid,
+                        'app_data_dir': app_data_dir,
+                        'updated': now,
+                    }
+            # Bound cache growth by dropping very old entries (>7d) and capping count.
+            cutoff = now - SESSION_CACHE_TTL_SECS
+            for k in list(sessions):
+                v = sessions.get(k)
+                if not isinstance(v, dict) or float(v.get('updated', 0) or 0) < cutoff:
+                    sessions.pop(k, None)
+            if len(sessions) > MAX_CACHED_SESSIONS:
+                keep = sorted(
+                    sessions.items(),
+                    key=lambda kv: float((kv[1] or {}).get('updated', 0) or 0),
+                )[-MAX_CACHED_SESSIONS:]
+                data['sessions'] = dict(keep)
         try:
             os.chmod(path, 0o600)
         except OSError:
@@ -78,6 +235,63 @@ def _cached_ls_info():
     if _valid_loopback(s_addr) and s_tok:
         return s_addr, s_tok, s_dir
     return '', '', s_dir
+
+
+def _address_reachable(address, *, timeout=0.5):
+    host, port = _split_loopback(address)
+    if not host or not port:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def session_ls_endpoint(session_id, *, env=None, pane_id='', pane_pid='', check_reachable=True,
+                        timeout=0.5, pid_alive_fn=None, reachable_fn=None, pane_pids_fn=None,
+                        proc_table=None, saved=None):
+    """Return `(address, token, entry)` for `session_id` ONLY when verified live & bound to its host agy PID.
+
+    Verifies:
+    1. `sessions[session_id]` exists with valid loopback address, token, and positive host `pid`.
+    2. `pid` is alive (`os.kill(pid, 0)`).
+    3. If `pane_id` or `pane_pid` is provided and tmux process table is queryable, `pid` matches
+       a live interactive `agy` PID in that pane (immediately detecting stale cache after restart).
+    4. If `check_reachable=True`, TCP loopback connect to `address` succeeds.
+    """
+    sid = str(session_id or '').strip()
+    if not sid:
+        return '', '', None
+    if saved is None:
+        saved = store.read_json(store.state(LS_CACHE), {})
+    entry = _lookup_session_entry(saved, sid)
+    if not isinstance(entry, dict):
+        return '', '', None
+    address = (entry.get('address') or '').strip()
+    token = (entry.get('token') or '').strip()
+    try:
+        pid = int(entry.get('pid') or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if not (_valid_loopback(address) and token and pid > 0):
+        return '', '', None
+    alive_check = _pid_alive if pid_alive_fn is None else pid_alive_fn
+    if not alive_check(pid):
+        return '', '', None
+    if pane_id or pane_pid:
+        from . import tmux as tmux_mod
+        if pane_pids_fn is not None:
+            live_pids = pane_pids_fn(pane_id, pane_pid=pane_pid, env=env)
+        else:
+            live_pids = tmux_mod.pane_agy_pids(pane_id, pane_pid=pane_pid, env=env, proc_table=proc_table)
+        if live_pids is not None and pid not in live_pids:
+            return '', '', None
+    if check_reachable:
+        reach_check = _address_reachable if reachable_fn is None else reachable_fn
+        if not reach_check(address, timeout=timeout):
+            return '', '', None
+    return address, token, entry
 
 
 def ls_endpoint(env=None, *, prefer_cache=False):
@@ -157,28 +371,41 @@ def _split_loopback(address):
         return '', 0
 
 
-def ls_reachable(env=None, *, prefer_cache=False, timeout=0.5):
-    """Fast loopback TCP probe checking whether any candidate LS endpoint is currently accepting connections."""
+def ls_reachable(env=None, *, prefer_cache=False, timeout=0.5, session_id='', pane_id='',
+                 pane_pid='', require_session_ls=False):
+    """Fast loopback TCP probe checking whether target/candidate LS endpoint is currently accepting connections."""
     env = os.environ if env is None else env
+    if session_id:
+        s_addr, s_tok, _ = session_ls_endpoint(
+            session_id, env=env, pane_id=pane_id, pane_pid=pane_pid,
+            check_reachable=True, timeout=timeout,
+        )
+        if s_addr and s_tok:
+            return True
+        if require_session_ls:
+            return False
+    elif require_session_ls:
+        return False
     seen = []
     for ep in (ls_endpoint(env=env, prefer_cache=prefer_cache), ls_endpoint(env=env, prefer_cache=not prefer_cache)):
         if ep[0] and ep[1] and ep[0] not in seen:
             seen.append(ep[0])
     for address in seen:
-        host, port = _split_loopback(address)
-        if not host or not port:
-            continue
-        try:
-            with socket.create_connection((host, port), timeout=timeout):
-                return True
-        except OSError:
-            continue
+        if _address_reachable(address, timeout=timeout):
+            return True
     return False
 
 
 def send_agentapi_message(conversation_id, content, *, title='agent-kit 派单/回报', env=None,
-                          prefer_cache=False, timeout=10.0):
-    """Deliver a native External Agent message via `agentapi send-message` with live LS env injected."""
+                          prefer_cache=False, timeout=10.0, require_session_ls=False,
+                          pane_id='', pane_pid=''):
+    """Deliver a native External Agent message via `agentapi send-message` with per-session LS routing.
+
+    Prefers the verified per-session LS entry in `state/antigravity-ls.json` (`sessions[cid]`).
+    In Antigravity CLI when the target has an open tmux window (`require_session_ls=True` or
+    `pane_id` under CLI mode) and no verified `sessions[cid]` exists, strictly refuses global/sender
+    LS fallback (`reason='no_session_ls'`) so callers degrade cleanly to 1 safe `tmux.send_wakeup`.
+    """
     env = os.environ if env is None else env
     cid = str(conversation_id or '').strip()
     body = ' '.join(str(content or '').splitlines()).strip()
@@ -188,16 +415,33 @@ def send_agentapi_message(conversation_id, content, *, title='agent-kit 派单/�
     if not cmd_prefix:
         return {'ok': False, 'reason': 'no_agentapi'}
 
-    primary = ls_endpoint(env=env, prefer_cache=prefer_cache)
-    alternate = ls_endpoint(env=env, prefer_cache=not prefer_cache)
+    s_addr, s_tok, s_entry = session_ls_endpoint(
+        cid, env=env, pane_id=pane_id, pane_pid=pane_pid, check_reachable=True,
+    )
     seen_ep = []
-    for ep in (primary, alternate):
-        if ep[0] and ep[1] and ep not in seen_ep:
-            seen_ep.append(ep)
+    used_session_ls = False
+    if s_addr and s_tok:
+        seen_ep.append((s_addr, s_tok))
+        used_session_ls = True
+    else:
+        forbid_global = bool(require_session_ls or (pane_id and is_antigravity_cli(env=env, check_cache=True)))
+        if forbid_global:
+            return {
+                'ok': False,
+                'reason': 'no_session_ls',
+                'error': 'target tmux window has no verified per-session LS cache',
+            }
+        primary = ls_endpoint(env=env, prefer_cache=prefer_cache)
+        alternate = ls_endpoint(env=env, prefer_cache=not prefer_cache)
+        for ep in (primary, alternate):
+            if ep[0] and ep[1] and ep not in seen_ep:
+                seen_ep.append(ep)
     if not seen_ep:
         return {'ok': False, 'reason': 'no_ls_endpoint'}
 
     _, _, cached_dir = _cached_ls_info()
+    session_dir = (s_entry.get('app_data_dir') or '').strip() if isinstance(s_entry, dict) else ''
+    app_dir = session_dir or cached_dir
     argv = [*cmd_prefix, 'send-message']
     if title:
         argv.append(f'--title={title}')
@@ -208,20 +452,30 @@ def send_agentapi_message(conversation_id, content, *, title='agent-kit 派单/�
         sub_env = dict(env)
         sub_env['ANTIGRAVITY_LS_ADDRESS'] = address
         sub_env['ANTIGRAVITY_CSRF_TOKEN'] = token
-        if cached_dir and not sub_env.get('ANTIGRAVITY_APP_DATA_DIR'):
-            sub_env['ANTIGRAVITY_APP_DATA_DIR'] = cached_dir
+        if app_dir and not sub_env.get('ANTIGRAVITY_APP_DATA_DIR'):
+            sub_env['ANTIGRAVITY_APP_DATA_DIR'] = app_dir
         try:
             p = subprocess.run(
                 argv, env=sub_env, capture_output=True, text=True,
                 timeout=timeout, stdin=subprocess.DEVNULL,
             )
             if p.returncode == 0:
-                return {'ok': True, 'returncode': 0, 'address': address, 'stdout': (p.stdout or '').strip()}
+                return {
+                    'ok': True,
+                    'returncode': 0,
+                    'address': address,
+                    'session_ls': used_session_ls,
+                    'stdout': (p.stdout or '').strip(),
+                }
             last_err = (p.stderr or p.stdout or f'exit {p.returncode}').strip()[:200]
         except (OSError, subprocess.TimeoutExpired) as exc:
             last_err = str(exc)[:200]
-    offline = (not ls_reachable(env=env, prefer_cache=prefer_cache)) or bool(_LS_OFFLINE_ERR_RE.search(last_err))
+    if used_session_ls:
+        offline = (not _address_reachable(s_addr)) or bool(_LS_OFFLINE_ERR_RE.search(last_err))
+    else:
+        offline = (not ls_reachable(env=env, prefer_cache=prefer_cache)) or bool(_LS_OFFLINE_ERR_RE.search(last_err))
     return {'ok': False, 'reason': 'ls_offline' if offline else 'agentapi_failed', 'error': last_err}
+
 
 def _project_conversation(conv):
     if not isinstance(conv, dict):
@@ -240,8 +494,11 @@ def _project_conversation(conv):
     }
 
 
-def _rpc(method, payload, *, env=None, timeout=1.5):
-    address, token = ls_endpoint(env)
+def _rpc(method, payload, *, env=None, timeout=1.5, endpoint=None):
+    if endpoint is not None:
+        address, token = endpoint
+    else:
+        address, token = ls_endpoint(env)
     if not address or not token:
         return None
     url = f'http://{address}{SERVICE}{method}'
@@ -265,16 +522,30 @@ def _rpc(method, payload, *, env=None, timeout=1.5):
         return None
 
 
-def get_conversation(conversation_id, *, env=None, timeout=1.5):
-    """Query ConversationService/GetConversation for a single conversation ID."""
+def get_conversation(conversation_id, *, env=None, timeout=1.5, pane_id='', pane_pid='',
+                     proc_table=None, saved=None):
+    """Query ConversationService/GetConversation, preferring the session's own verified LS endpoint."""
     if not conversation_id:
         return None
+    s_addr, s_tok, _ = session_ls_endpoint(
+        conversation_id, env=env, pane_id=pane_id, pane_pid=pane_pid,
+        check_reachable=False, proc_table=proc_table, saved=saved,
+    )
+    if s_addr and s_tok:
+        data = _rpc(
+            'GetConversation', {'conversationId': conversation_id},
+            env=env, timeout=timeout, endpoint=(s_addr, s_tok),
+        )
+        proj = _project_conversation(data)
+        if proj:
+            return proj
     data = _rpc('GetConversation', {'conversationId': conversation_id}, env=env, timeout=timeout)
     return _project_conversation(data)
 
 
-def list_conversations(bound_ids=(), *, env=None, timeout=1.5, page_size=100):
-    """Query ConversationService/ListConversations and fill any missing bound IDs via GetConversation."""
+def list_conversations(bound_ids=(), *, env=None, timeout=1.5, page_size=100, pane_by_sid=None):
+    """Query ConversationService/ListConversations and unconditionally override any seat with its own live LS."""
+    global_addr, _ = ls_endpoint(env)
     data = _rpc('ListConversations', {'pageSize': page_size, 'includeArchived': False}, env=env, timeout=timeout)
     out = {}
     reachable = isinstance(data, dict)
@@ -283,21 +554,48 @@ def list_conversations(bound_ids=(), *, env=None, timeout=1.5, page_size=100):
             proj = _project_conversation(conv)
             if proj:
                 out[proj['id']] = proj
+
+    saved = store.read_json(store.state(LS_CACHE), {})
+    sessions_map = saved.get('sessions') if isinstance(saved, dict) and isinstance(saved.get('sessions'), dict) else {}
+    proc_table = None
+    if sessions_map and pane_by_sid:
+        from . import tmux as tmux_mod
+        proc_table = tmux_mod._process_table()
+
     for sid in list(dict.fromkeys(bound_ids)):
-        if sid and sid not in out and UUID_SID.fullmatch(sid):
-            proj = get_conversation(sid, env=env, timeout=timeout)
+        if not (sid and UUID_SID.fullmatch(sid)):
+            continue
+        p_id, p_pid = (pane_by_sid or {}).get(sid, ('', ''))
+        s_addr, s_tok, _ = session_ls_endpoint(
+            sid, env=env, pane_id=p_id, pane_pid=p_pid,
+            check_reachable=False, proc_table=proc_table, saved=saved,
+        )
+        if s_addr and s_tok:
+            if s_addr != global_addr or sid not in out:
+                s_data = _rpc(
+                    'GetConversation', {'conversationId': sid},
+                    env=env, timeout=timeout, endpoint=(s_addr, s_tok),
+                )
+                proj = _project_conversation(s_data)
+                if proj:
+                    out[proj['id']] = proj
+                    reachable = True
+        elif sid not in out:
+            proj = get_conversation(sid, env=env, timeout=timeout, saved=saved)
             if proj:
                 out[proj['id']] = proj
                 reachable = True
     return out, reachable
 
 
-def is_antigravity_cli(e=None, env=None, *, session_state=None):
+def is_antigravity_cli(e=None, env=None, *, session_state=None, check_cache=False):
     """Distinguish Antigravity CLI from Desktop App using LS version, app data dir, or transcript path."""
     env = os.environ if env is None else env
     ver = str(env.get('ANTIGRAVITY_LS_VERSION') or '').strip().lower()
     if ver.startswith('cli-'):
         return True
+    if ver:
+        return False
     app_dir = str(env.get('ANTIGRAVITY_APP_DATA_DIR') or '').strip().lower()
     if 'antigravity-cli' in app_dir:
         return True
@@ -306,7 +604,13 @@ def is_antigravity_cli(e=None, env=None, *, session_state=None):
         tr = str(e.get('transcript') or '')
     if not tr and isinstance(session_state, dict):
         tr = str(session_state.get('transcript') or '')
-    return 'antigravity-cli' in tr.lower()
+    if 'antigravity-cli' in tr.lower():
+        return True
+    if check_cache and not app_dir:
+        _, _, cached_dir = _cached_ls_info()
+        if 'antigravity-cli' in str(cached_dir or '').lower():
+            return True
+    return False
 
 
 def clear_stale_question_in_flight(sid, session_states=None):
@@ -892,7 +1196,6 @@ def collect_org_snapshot(*, env=None, include_tmux=True):
             sid_low = str(sid).lower()
             if sid_low and sid_low not in sid_to_seat:
                 sid_to_seat[sid_low] = seat_id
-    live_convs, ls_reachable = list_conversations(all_sids, env=env)
     if include_tmux:
         tmux_map, bg_meta = tmux_mod.map_seats_to_windows(
             reg, session_states=session_states, env=env, include_bg_meta=True,
@@ -900,6 +1203,12 @@ def collect_org_snapshot(*, env=None, include_tmux=True):
     else:
         tmux_map, bg_meta = {}, {}
     in_tmux = tmux_mod.in_tmux(env) if include_tmux else False
+    pane_by_sid = {}
+    for seat_id, win in tmux_map.items():
+        if win and win.get('pane_id'):
+            for sid in seat_sids_map.get(seat_id) or ():
+                pane_by_sid[sid] = (win.get('pane_id', ''), win.get('pane_pid', ''))
+    live_convs, ls_reachable = list_conversations(all_sids, env=env, pane_by_sid=pane_by_sid)
 
     host_running_by_seat = {
         seat_id: any((live_convs.get(sid) or {}).get('runState') == 'RUN_STATE_RUNNING' for sid in sids)
