@@ -520,12 +520,15 @@ class PolicyPacks(Home):
         for args, expect in [('', 'block'), ('--model gpt-6.2-astra', 'pass'), ('--model gpt-6.2-sol', 'block'),
                              ('--role review', 'block'), ('--role review --model gpt-6.2-sol', 'pass'),
                              ('--role review --model gpt-6.2-astra', 'block'), ('--role review --readonly', 'block'),
-                             ('--readonly', 'pass'), ('--help', 'pass'), ('--engine gemini-app', 'pass'),
+                             ('--readonly', 'pass'), ('--readonly --model gpt-6.2-astra', 'pass'),
+                             ('--readonly --model gpt-6.2-sol', 'block'), ('--help', 'pass'), ('--engine gemini-app', 'pass'),
                              ('--engine claude', 'pass'), ('--model gemini-example', 'pass')]:
             with self.subTest(args=args):
                 self.shell(rid, 'codex-task start ' + args, expect)
         self.shell(rid, 'CODEX_ALLOW_MODEL_OVERRIDE=1 codex-task start --role review', 'pass')
+        self.shell(rid, 'CODEX_ALLOW_MODEL_OVERRIDE=1 codex-task start --readonly --model gpt-6.2-sol', 'pass')
         self.shell(rid, 'CODEX_ALLOW_SOL=1 codex-task start', 'pass')
+        self.shell(rid, 'CODEX_ALLOW_SOL=1 codex-task start --readonly --model gpt-6.2-sol', 'pass')
         self.shell(rid, 'CODEX_ALLOW_ASTRA_REVIEW=1 codex-task start --role review', 'pass')
         self.shell(rid, 'CODEX_ALLOW_SOL=1 codex-task start --role review', 'block')
         self.shell(rid, 'codex-task start --prompt-file "CODEX_ALLOW_MODEL_OVERRIDE=1"', 'block')
@@ -533,6 +536,9 @@ class PolicyPacks(Home):
             self.shell(rid, 'codex-task start --model other', 'pass')
         self.policy(codex_collab={'work_model': 'work-custom', 'review_model': 'review-custom'})
         self.shell(rid, 'codex-task start --model work-custom', 'pass')
+        self.shell(rid, 'codex-task start --readonly', 'pass')
+        self.shell(rid, 'codex-task start --readonly --model work-custom', 'pass')
+        self.assertIn('work-custom', self.shell(rid, 'codex-task start --readonly --model wrong-model', 'block'))
         self.shell(rid, 'codex-task start --role review --model review-custom', 'pass')
         self.assertIn('review-custom', self.shell(rid, 'codex-task start --role review', 'block'))
 
@@ -551,6 +557,8 @@ class PolicyPacks(Home):
             ('--rol=review --mod=gpt-6.2-astra', 'block'),
             ('--eng=gemini --mod=wrong', 'pass'),
             ('--read', 'pass'),
+            ('--read --mod=gpt-6.2-astra', 'pass'),
+            ('--read --mod=gpt-6.2-sol', 'block'),
             ('--read --rol review', 'block'),
         ]
         for args, expected in cases:

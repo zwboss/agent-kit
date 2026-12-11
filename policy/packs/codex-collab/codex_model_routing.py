@@ -78,7 +78,10 @@ def check(e, ctx):
         if role == 'review':
             if model != review_model and not enabled('CODEX_ALLOW_ASTRA_REVIEW', part, environment):
                 return f'Review tasks require --model {review_model}, or CODEX_ALLOW_MODEL_OVERRIDE=1.'
-        elif not parsed.get('--readonly') and model != work_model and not enabled('CODEX_ALLOW_SOL', part, environment):
+        elif parsed.get('--readonly'):
+            if model and model != work_model and not enabled('CODEX_ALLOW_SOL', part, environment):
+                return f'Read-only tasks require --model {work_model} (or omitting --model), or CODEX_ALLOW_MODEL_OVERRIDE=1.'
+        elif model != work_model and not enabled('CODEX_ALLOW_SOL', part, environment):
             return f'Implementation tasks require --model {work_model}, or CODEX_ALLOW_MODEL_OVERRIDE=1.'
     return None
 
@@ -114,6 +117,9 @@ RULES = [dict(
         (command(f'codex-task start --model {work_model} --prompt-file implement'), 'pass'),
         (command(f'codex-task start --role review --model {review_model} --prompt-file review'), 'pass'),
         (command('codex-task start --readonly --prompt-file inspect'), 'pass'),
+        (command(f'codex-task start --readonly --model {work_model} --prompt-file inspect'), 'pass'),
+        (command('codex-task start --readonly --model wrong-model --prompt-file inspect'), 'block'),
+        (command('CODEX_ALLOW_MODEL_OVERRIDE=1 codex-task start --readonly --model wrong-model --prompt-file inspect'), 'pass'),
         (command('codex-task start --engine gemini --prompt-file inspect'), 'pass'),
         (command('codex-task start --model claude-example --prompt-file inspect'), 'pass'),
         (command('CODEX_ALLOW_MODEL_OVERRIDE=1 codex-task start --prompt-file implement'), 'pass'),
