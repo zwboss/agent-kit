@@ -86,14 +86,16 @@ class NormLanding(Home):
         seats.admit('name:worker-b', session_id='direct-worker')
         self.assertIn('agent-kit norms check', prompt('control'))
         self.assertIn('domain’s `norms.md`', prompt('lead'))
-        self.assertIn('agent-kit propose --kind norm --target global', prompt('lead'))
-        self.assertIn('agent-kit propose --kind rule --target global', prompt('lead'))
-        self.assertIn('agent-kit propose --kind norm --target domain', prompt('worker'))
-        self.assertIn('agent-kit propose --kind rule --target global', prompt('worker'))
-        self.assertIn('agent-kit propose --kind norm "<content>"', prompt('direct-worker'))
+        self.assertIn('agent-kit propose --kind norm --target global --wakeup', prompt('lead'))
+        self.assertIn('agent-kit propose --kind rule --target global --wakeup', prompt('lead'))
+        self.assertIn('include their quote so governance can land it without asking again', prompt('lead'))
+        self.assertIn('agent-kit propose --kind norm --target domain --wakeup', prompt('worker'))
+        self.assertIn('agent-kit propose --kind rule --target global --wakeup', prompt('worker'))
+        self.assertIn('agent-kit propose --kind norm --wakeup "<content>"', prompt('direct-worker'))
         config.set_config(language='zh')
         self.assertIn('窗口记忆', prompt('worker'))
-        self.assertIn('--kind rule --target global', prompt('lead'))
+        self.assertIn('--kind rule --target global --wakeup', prompt('lead'))
+        self.assertIn('若用户已在本窗口拍板确认，可附上用户原话以便总控免二次确认直接落地', prompt('lead'))
 
     def test_stop_requires_work_proposal_even_after_a_durable_write(self):
         result = {'prompt': PROMPT, 'reply': 'OK'}
@@ -381,6 +383,45 @@ class NormLanding(Home):
              tool_response={'stdout': out, 'stderr': '', 'exit_code': 1})
         self.assertTrue(session.load('worker')['proposed'])
         self.assertTrue(session.load('worker')['touched_rule'])
+
+    def test_proposal_args_recognizes_wakeup_and_extra_options_without_false_block(self):
+        from agentkit import shell
+        seats.set_governance(CONTROL)
+        seats.admit(WORK, session_id='worker')
+
+        def hook(event, **kwargs):
+            return self.run_hook('claude', self.claude(event, 'worker', **kwargs))
+
+        parsed_cases = (
+            ('agent-kit propose --kind rule --target global --wakeup "add guard"', ('rule', 'add guard')),
+            ('agent-kit propose --kind=rule --no-wakeup --json "passive guard"', ('rule', 'passive guard')),
+            ('agent-kit propose --kind rule --wakeup --open --reply-to N-0304 --trigger "check" "full opts"', ('rule', 'full opts')),
+            ('agent-kit propose --kind=rule --reply-to=N-0304 --trigger=check --wakeup "eq opts"', ('rule', 'eq opts')),
+            ('agent-kit propose --wakeup "default kind"', ('', 'default kind')),
+        )
+        for command, expected in parsed_cases:
+            with self.subTest(parse=command):
+                parsed = hook_core.proposal_args(shell.commands(command)[0])
+                self.assertEqual(parsed, expected)
+
+        for bad in (
+            'agent-kit propose --kind rule --unknown-flag "x"',
+            'agent-kit propose --kind rule --reply-to',
+            'agent-kit propose --kind rule --trigger',
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(hook_core.proposal_args(shell.commands(bad)[0]))
+
+        # End-to-end: rule proposal with --wakeup / --reply-to / --trigger sets touched_rule and passes AK-rule-landed.
+        hook('UserPromptSubmit', prompt=PROMPT)
+        command = 'agent-kit propose --kind rule --target global --wakeup --reply-to N-0304 --trigger="请核验" "add hook guard"'
+        hook('PostToolUse', tool_name='Bash', tool_input={'command': command},
+             tool_response={'stdout': 'I-0001 proposed', 'stderr': '', 'exit_code': 0})
+        st = session.load('worker')
+        self.assertTrue(st['proposed'])
+        self.assertTrue(st['touched_rule'])
+        _, err, code = hook('Stop', last_assistant_message='已提交规则提案。')
+        self.assertEqual((err, code), ('', 0))
 
     def test_rule_catalog_examples(self):
         guide = next(rule for rule in rules.builtin() if rule.id == GUIDE)

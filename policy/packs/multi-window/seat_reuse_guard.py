@@ -146,8 +146,13 @@ _AGENT_WINDOW = re.compile(r'工作窗口|协作窗口|主管窗口|agent.{0,12}
                            r'(?:worker|assistant|lead)\s+(?:window|session|conversation)', re.I)
 _WAKEUP = re.compile(
     r'agentapi\s+send-message|\bsend_message\b|\bRUN_STATE_RUNNING\b'
-    r'|agent-kit\s+dispatch\b|agent-kit\s+propose\b[^。！？!?，,；;\n]*--wakeup\b'
+    r'|agent-kit\s+dispatch\b|agent-kit\s+propose\b(?![^。！？!?，,；;\n]*--no-wakeup\b)'
     r'|agent-kit\s+tell\b[^。！？!?，,；;\n]*--now\b|\bdispatch-queue\b',
+    re.I,
+)
+_PASSIVE_PROPOSE = re.compile(
+    r'(?:--no-wakeup\b[^。！？!?，,；;\n]*agent-kit\s+propose\b'
+    r'|agent-kit\s+propose\b[^。！？!?，,；;\n]*--no-wakeup\b)',
     re.I,
 )
 _WAKEUP_DONE = re.compile(r'已|成功|完成|唤醒了|入队|排队|\b(?:sent|woke|woken|delivered|running|executed|queued)\b', re.I)
@@ -174,7 +179,8 @@ def _woken(reply, targets, registry):
     prior_refs = set()
     for sentence in re.split(r'[。！？!?，,；;\n]|\.(?=\s|$)', reply):
         refs = _seat_refs(sentence, registry)
-        if _WAKEUP.search(sentence) and not _WAKEUP_NEGATED.search(sentence):
+        effective = _PASSIVE_PROPOSE.sub('', sentence)
+        if _WAKEUP.search(effective) and not _WAKEUP_NEGATED.search(effective):
             if 'RUN_STATE_RUNNING' in sentence.upper() or _WAKEUP_DONE.search(sentence):
                 woken = refs or prior_refs
                 if not targets or not woken or targets & woken:
@@ -272,7 +278,9 @@ RULES = [
             (_reply('name:worker-a RUN_STATE_RUNNING. Click into name:worker-b to continue.'), 'block'),
             (_reply('已通过 agentapi send-message 唤醒 name:worker-a，请点进该窗口继续处理。'), 'pass'),
             (_reply('已通过 agent-kit dispatch 唤醒 name:worker-a，请点进该窗口继续处理。'), 'pass'),
+            (_reply('已通过 agent-kit propose 唤醒 CEO，请点进总控窗口继续处理。'), 'pass'),
             (_reply('已通过 agent-kit propose --wakeup 唤醒 CEO，请点进总控窗口继续处理。'), 'pass'),
+            (_reply('已通过 agent-kit propose --no-wakeup 提交给 CEO，请点进总控窗口继续处理。'), 'block'),
             (_reply('已通过 dispatch-queue 入队等待 name:worker-a，请点进该窗口继续处理。'), 'pass'),
             (_reply('agent-kit dispatch 失败，请点进工作窗口继续处理。'), 'block'),
             (_reply('Sent with send_message. Click into the worker window to continue.'), 'pass'),

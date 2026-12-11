@@ -888,6 +888,39 @@ def resolve_upstream_seat(item, reg=None):
     return seats.lead_of(route, reg) or gov
 
 
+def has_multi_window_upstream(item_id, *, source_seat='', env=None):
+    """Return True if a live multi-window wakeup path exists for the upstream handler of `item_id`.
+
+    Used by default auto-wakeup in `cmd_propose` so headless / non-tmux unit tests never probe host processes:
+    - True inside an active tmux session (`tmux.in_tmux(env)`), or
+    - True outside tmux only when `AGENT_KIT_NO_TMUX` is unset, `agentapi` is available, and the target
+      upstream seat has a registered, live, loopback-reachable per-session LS entry in this home's cache.
+    """
+    env = os.environ if env is None else env
+    if tmux.in_tmux(env):
+        return True
+    if env.get('AGENT_KIT_NO_TMUX'):
+        return False
+    item = _inbox_item(item_id)
+    if not item or item.get('status') != 'open':
+        return False
+    reg = seats.registry(cache_import=False)
+    target = resolve_upstream_seat(item, reg)
+    sender = source_seat or item.get('seat', '')
+    if not target or target == sender:
+        return False
+    if not antigravity_api.resolve_agentapi_cmd(env=env):
+        return False
+    session_states = antigravity_api.load_session_states()
+    for sid in antigravity_api.seat_session_ids(target, reg, session_states):
+        if not antigravity_api.UUID_SID.fullmatch(str(sid)):
+            continue
+        addr, tok, _ = antigravity_api.session_ls_endpoint(sid, env=env, check_reachable=True)
+        if addr and tok:
+            return True
+    return False
+
+
 def wake_upstream(item_id, *, source_seat='', reply_to='', chain_id='', trigger='',
                   auto_open=False, cwd='', harness='', env=None, start_watcher=True, now=None,
                   guard_key=''):

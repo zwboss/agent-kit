@@ -65,7 +65,7 @@
    "^codex-task\\s+start\\b.*\\s--watch(?:\\s|$)",
    "^gh\\s+run\\s+watch(?:\\s|$)",
    "^agent-kit\\s+dispatch\\b(?!.*\\s--status(?:\\s|$))(?:\\s|$)",
-   "^agent-kit\\s+propose\\b.*\\s--wakeup(?:\\s|$)",
+   "^agent-kit\\s+propose\\b(?!.*\\s--no-wakeup(?:\\s|$))(?:\\s|$)",
    "^agent-kit\\s+tell\\b.*\\s--now(?:\\s|$)"
   ],
   "ci_wait_commands": [

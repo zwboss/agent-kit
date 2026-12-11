@@ -558,16 +558,19 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.tmux_log.write_text('')
 
         lead_env = {'ANTIGRAVITY_CONVERSATION_ID': self.lead_sid, 'ANTIGRAVITY_AGENT': '1'}
-        # 1. Default propose is strictly passive (no send-keys, no queue entry)
-        code, out, err = self.cli('propose', '--kind', 'policy', '--target', 'global', '被动提案测试', cwd=str(self.project), env=lead_env)
+        # 1. Explicit --no-wakeup is strictly passive (no send-keys, no queue entry)
+        code, out, err = self.cli(
+            'propose', '--kind', 'policy', '--target', 'global', '--no-wakeup', '被动提案测试',
+            cwd=str(self.project), env=lead_env,
+        )
         self.assertEqual(code, 0, err)
         self.assertIn('I-0001', out)
         self.assertFalse(any(c[:1] == ['send-keys'] for c in self.tmux_calls()))
         self.assertEqual(dispatch.queue_items('queued'), [])
 
-        # 2. Active propose --wakeup while upstream CEO is IDLE -> sends short trigger immediately
+        # 2. Default propose (without --wakeup / --no-wakeup, even omitting --kind) in tmux wakes IDLE upstream CEO
         code, out, err = self.cli(
-            'propose', '--kind', 'policy', '--target', 'global', '--wakeup', '--json', '主动唤醒提案一',
+            'propose', '--target', 'global', '--json', '默认唤醒提案一',
             cwd=str(self.project), env=lead_env,
         )
         self.assertEqual(code, 0, err)
@@ -615,6 +618,94 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertEqual(len(events_closed), 1)
         self.assertEqual(events_closed[0]['action'], 'already-closed')
         self.assertFalse(any(c[:1] == ['send-keys'] for c in self.tmux_calls()))
+
+    def test_propose_default_wakeup_explicit_flag_and_headless_fallback(self):
+        reg = seats.registry()
+        gov_seat = f'dir:{self.project}'
+        lead_env = {'ANTIGRAVITY_CONVERSATION_ID': self.lead_sid, 'ANTIGRAVITY_AGENT': '1'}
+
+        # 1. In tmux, when upstream window is NOT open:
+        #    - default propose silently falls back to cli.proposed with exit 0 (never force-opens window)
+        code, out, err = self.cli('propose', '--target', 'global', '未开窗默认提案', cwd=str(self.project), env=lead_env)
+        self.assertEqual(code, 0, err)
+        self.assertIn('I-0001', out)
+        self.assertNotIn('no tmux window', out)
+        self.assertEqual(len(self.tmux_windows()), 0)
+
+        #    - explicit --wakeup preserves full original no-window output
+        code, out, err = self.cli(
+            'propose', '--target', 'global', '--wakeup', '--json', '未开窗显式唤醒提案',
+            cwd=str(self.project), env=lead_env,
+        )
+        self.assertEqual(code, 0, err)
+        res_explicit = json.loads(out)
+        self.assertEqual(res_explicit['action'], 'no-window')
+
+        # 2. Outside tmux (headless / non-tmux unit test environment) with no per-session LS:
+        #    - default propose silently falls back to cli.proposed with exit 0 and zero tmux calls
+        self.tmux_log.write_text('')
+        no_tmux_env = dict(lead_env, TMUX='', AGENT_KIT_NO_TMUX='1')
+        code, out, err = self.cli('propose', '--target', 'global', '无tmux默认提案', cwd=str(self.project), env=no_tmux_env)
+        self.assertEqual(code, 0, err)
+        self.assertIn('I-0003', out)
+        self.assertFalse(self.tmux_calls())
+
+        # 3. Outside tmux, if upstream target seat has a live reachable per-session LS + agentapi -> auto-wakes natively
+        app_dir = self.tmp / 'app-propose-ls'
+        (app_dir / 'bin').mkdir(parents=True)
+        api_log = self.tmp / 'propose-agentapi.jsonl'
+        fake_api = app_dir / 'bin' / 'agentapi'
+        fake_api.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, sys\n'
+            'from pathlib import Path\n'
+            f'Path({str(api_log)!r}).write_text(json.dumps(sys.argv[1:], ensure_ascii=False), encoding="utf-8")\n',
+            encoding='utf-8',
+        )
+        fake_api.chmod(0o755)
+        store.write_json(store.state(antigravity_api.LS_CACHE), {
+            'sessions': {
+                self.gov_sid: {
+                    'address': self.ls.address,
+                    'token': self.ls.token,
+                    'pid': os.getpid(),
+                    'app_data_dir': str(app_dir),
+                    'updated': time.time(),
+                }
+            }
+        })
+        ls_only_env = dict(
+            lead_env,
+            TMUX='',
+            AGENT_KIT_DISABLE_AGENTAPI='',
+            AGENT_KIT_AGENTAPI_CMD=str(fake_api),
+            ANTIGRAVITY_APP_DATA_DIR=str(app_dir),
+        )
+        ls_only_env.pop('AGENT_KIT_NO_TMUX', None)
+        code, out, err = self.cli(
+            'propose', '--target', 'global', '--json', '非tmux直连LS默认唤醒',
+            cwd=str(self.project), env=ls_only_env,
+        )
+        self.assertEqual(code, 0, err)
+        res_ls = json.loads(out)
+        self.assertEqual(res_ls['action'], 'woken')
+        self.assertEqual(res_ls['seat'], gov_seat)
+        self.assertTrue(api_log.exists())
+        self.assertIn(res_ls['item_id'], api_log.read_text(encoding='utf-8'))
+
+        # 4. Explicit --wakeup remains backward compatible when upstream window IS open
+        store.write_json(store.state(dispatch.GUARD_FILE), {})
+        opened = tmux.open_seat_window(gov_seat, reg, session_id=self.gov_sid)
+        self.assertTrue(opened['ok'])
+        self.tmux_log.write_text('')
+        code, out, err = self.cli(
+            'propose', '--kind', 'rule', '--target', 'global', '--wakeup', '--json', '显式唤醒向后兼容',
+            cwd=str(self.project), env=lead_env,
+        )
+        self.assertEqual(code, 0, err)
+        res_compat = json.loads(out)
+        self.assertEqual(res_compat['action'], 'woken')
+        self.assertEqual(res_compat['seat'], gov_seat)
 
     def test_upstream_wakeup_routes_domain_and_unopened_safe_default(self):
         reg = seats.registry()
@@ -1400,12 +1491,14 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertTrue(hook.background_wait({'name': 'run_command', 'kind': 'shell',
                                               'command': 'agent-kit propose --target global --wakeup "汇报完成"', 'exit_code': 0}))
         self.assertTrue(hook.background_wait({'name': 'run_command', 'kind': 'shell',
+                                              'command': 'agent-kit propose --target global "默认唤醒提案"', 'exit_code': 0}))
+        self.assertTrue(hook.background_wait({'name': 'run_command', 'kind': 'shell',
                                               'command': 'agent-kit tell --now frontend-lead "立即处理"', 'exit_code': 0}))
-        # Read-only status or passive propose/tell must NOT set background_wait.
+        # Read-only status or passive propose (--no-wakeup) / tell must NOT set background_wait.
         self.assertFalse(hook.background_wait({'name': 'run_command', 'kind': 'shell',
                                                'command': 'agent-kit dispatch --status', 'exit_code': 0}))
         self.assertFalse(hook.background_wait({'name': 'run_command', 'kind': 'shell',
-                                               'command': 'agent-kit propose --target global "被动提案"', 'exit_code': 0}))
+                                               'command': 'agent-kit propose --target global --no-wakeup "被动提案"', 'exit_code': 0}))
         self.assertFalse(hook.background_wait({'name': 'run_command', 'kind': 'shell',
                                                'command': 'agent-kit tell frontend-lead "被动通知"', 'exit_code': 0}))
 
@@ -1477,7 +1570,19 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
             {'registry': reg},
         ))
         self.assertIsNone(mod.tell_must_wakeup(
+            {'event': 'turn_stop', 'reply': '已通过 agent-kit propose 唤醒 CEO，请点进总控窗口继续处理。'},
+            {'registry': reg},
+        ))
+        self.assertIsNone(mod.tell_must_wakeup(
             {'event': 'turn_stop', 'reply': '已通过 agent-kit propose --wakeup 唤醒 CEO，请点进总控窗口继续处理。'},
+            {'registry': reg},
+        ))
+        self.assertIsNotNone(mod.tell_must_wakeup(
+            {'event': 'turn_stop', 'reply': '已通过 agent-kit propose --no-wakeup 提交给 CEO，请点进总控窗口继续处理。'},
+            {'registry': reg},
+        ))
+        self.assertIsNotNone(mod.tell_must_wakeup(
+            {'event': 'turn_stop', 'reply': '已通过 agent-kit propose --target global --no-wakeup 提交给 CEO，请点进总控窗口继续处理。'},
             {'registry': reg},
         ))
         self.assertIsNone(mod.tell_must_wakeup(

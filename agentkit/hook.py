@@ -1175,7 +1175,7 @@ def proposal_args(command):
         if arg == '--':
             text.extend(args)
             break
-        if arg in ('--kind', '--target', '--seat'):
+        if arg in ('--kind', '--target', '--seat', '--reply-to', '--trigger'):
             value = next(args, None)
             if value is None:
                 return None
@@ -1183,7 +1183,9 @@ def proposal_args(command):
                 kind = value
         elif arg.startswith('--kind='):
             kind = arg.split('=', 1)[1]
-        elif arg.startswith(('--target=', '--seat=')):
+        elif arg.startswith(('--target=', '--seat=', '--reply-to=', '--trigger=')):
+            continue
+        elif arg in ('--wakeup', '--no-wakeup', '--open', '--json'):
             continue
         elif arg.startswith('-'):
             return None

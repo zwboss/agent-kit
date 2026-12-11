@@ -242,36 +242,54 @@ def cmd_propose(a):
     reply_to = getattr(a, 'reply_to', '') or ''
     iid = govern.add(kind, f'[{kind_name}] {a.text}', me, seats.project_root(os.getcwd()), session=sid,
                      target=target, ref=peer if kind == 'crossseat' else '', reply_to=reply_to)
-    if getattr(a, 'wakeup', False):
+    wake_flag = getattr(a, 'wakeup', None)
+    explicit_wakeup = wake_flag is True
+    auto_wakeup = wake_flag is None
+    if explicit_wakeup or auto_wakeup:
         from . import dispatch
-        res = dispatch.wake_upstream(
-            iid,
-            source_seat=me,
-            reply_to=reply_to,
-            trigger=getattr(a, 'trigger', '') or '',
-            auto_open=bool(getattr(a, 'auto_open', False)),
-        )
-        if getattr(a, 'json', False):
-            print(json.dumps(res, ensure_ascii=False, indent=1))
-            return 0
-        seat_label = seats.label(res['seat']) if res.get('seat') else '-'
-        act = res.get('action')
-        if act == 'woken':
-            print(t('propose.woken', id=iid, seat=seat_label, window=res['window'], state=res.get('run_state', '')))
-        elif act == 'launched':
-            print(t('propose.launched', id=iid, seat=seat_label, window=res['window']))
-        elif act == 'queued':
-            print(t('propose.queued', id=iid, seat=seat_label, state=res.get('run_state', '')))
-        elif act == 'cooldown':
-            print(t('propose.cooldown', id=iid, seat=seat_label, sec=res.get('cooldown_remaining', 0)))
-        elif act == 'degraded-max-hops':
-            print(t('propose.degraded-max-hops', id=iid, seat=seat_label, chain=res.get('chain_id', iid),
-                    hops=res.get('hops', 0), max_hops=res.get('max_hops', dispatch.DEFAULT_MAX_HOPS)))
-        elif act == 'already-woken':
-            print(t('propose.already-woken', id=iid))
+        res = None
+        if explicit_wakeup:
+            res = dispatch.wake_upstream(
+                iid,
+                source_seat=me,
+                reply_to=reply_to,
+                trigger=getattr(a, 'trigger', '') or '',
+                auto_open=bool(getattr(a, 'auto_open', False)),
+            )
         else:
-            print(t('propose.no-window', id=iid, seat=seat_label))
-        return 0
+            try:
+                if dispatch.has_multi_window_upstream(iid, source_seat=me):
+                    res = dispatch.wake_upstream(
+                        iid,
+                        source_seat=me,
+                        reply_to=reply_to,
+                        trigger=getattr(a, 'trigger', '') or '',
+                        auto_open=False,
+                    )
+            except Exception:
+                res = None
+        if res is not None and (explicit_wakeup or res.get('action') != 'no-window'):
+            if getattr(a, 'json', False):
+                print(json.dumps(res, ensure_ascii=False, indent=1))
+                return 0
+            seat_label = seats.label(res['seat']) if res.get('seat') else '-'
+            act = res.get('action')
+            if act == 'woken':
+                print(t('propose.woken', id=iid, seat=seat_label, window=res['window'], state=res.get('run_state', '')))
+            elif act == 'launched':
+                print(t('propose.launched', id=iid, seat=seat_label, window=res['window']))
+            elif act == 'queued':
+                print(t('propose.queued', id=iid, seat=seat_label, state=res.get('run_state', '')))
+            elif act == 'cooldown':
+                print(t('propose.cooldown', id=iid, seat=seat_label, sec=res.get('cooldown_remaining', 0)))
+            elif act == 'degraded-max-hops':
+                print(t('propose.degraded-max-hops', id=iid, seat=seat_label, chain=res.get('chain_id', iid),
+                        hops=res.get('hops', 0), max_hops=res.get('max_hops', dispatch.DEFAULT_MAX_HOPS)))
+            elif act == 'already-woken':
+                print(t('propose.already-woken', id=iid))
+            else:
+                print(t('propose.no-window', id=iid, seat=seat_label))
+            return 0
     if getattr(a, 'json', False):
         print(json.dumps({'id': iid, 'reply_to': reply_to, 'action': 'passive'}, ensure_ascii=False, indent=1))
         return 0
@@ -1123,7 +1141,11 @@ def run(argv=None):
     p.add_argument('--kind', choices=['rule', 'norm', 'policy', 'skill', 'memory', 'crossseat'])
     p.add_argument('--target', choices=['global', 'domain'])
     p.add_argument('--seat', help='recipient of a crossseat proposal')
-    p.add_argument('--wakeup', action='store_true', help='state-aware wakeup of the upstream handler in tmux (queues if busy)')
+    wake_grp = p.add_mutually_exclusive_group()
+    wake_grp.add_argument('--wakeup', dest='wakeup', action='store_true', default=None,
+                          help='state-aware wakeup of the upstream handler in tmux (default in multi-window environments; queues if busy)')
+    wake_grp.add_argument('--no-wakeup', dest='wakeup', action='store_false',
+                          help='passive proposal only; do not wake the upstream handler')
     p.add_argument('--reply-to', dest='reply_to', default='', help='link proposal to an upstream dispatch notice ID (e.g. N-0005)')
     p.add_argument('--trigger', default='', help='with --wakeup: custom short trigger line')
     p.add_argument('--open', dest='auto_open', action='store_true', help='with --wakeup: allow opening upstream tmux window if unopened')
