@@ -223,8 +223,19 @@ def cmd_propose(a):
         raise ValueError('this session has no domain')
     if kind == 'crossseat':
         peer = resolve_seat(a.seat) if a.seat else ''
-        if (peer and (not origin or seats.registry()['seats'].get(peer, {}).get('parent_domain') != origin)
-                or not peer and target != 'domain'):
+        same_domain = False
+        if peer and origin:
+            reg = seats.registry()
+            peer_entry = reg['seats'].get(peer, {})
+            same_domain = (
+                peer_entry.get('parent_domain') == origin
+                or peer_entry.get('leads_domain') == origin
+                or peer == seats.lead_of(origin, reg)
+            )
+        if same_domain:
+            if target == 'global':
+                raise ValueError(t('propose.same-domain-global', seat=seats.label(peer, reg['seats'])))
+        elif peer or target != 'domain':
             target = 'global'
     elif a.kind in ('rule', 'policy') or (a.kind == 'norm' and a.target != 'domain'):
         target = 'global'

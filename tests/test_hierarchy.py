@@ -1416,6 +1416,59 @@ class Hierarchy(Home):
                 notice = t('seatbox.closed', id=iid, kind='crossseat', left='reason', note=note)
                 self.assertIn(notice, self.prompt('agent-child'))
 
+    def test_same_domain_crossseat_routing_guardrail_and_lead_close(self):
+        from agentkit import dispatch
+
+        def propose(sid, text, *options):
+            self.ok(sid, 'propose', text, *options)
+            return govern.open_items()[-1]
+
+        # 1. L3 crossseat targeting its own domain lead (omitted --target and --target domain) routes to domain lead.
+        to_lead = propose('rank-child', 'report status to lead', '--kind', 'crossseat', '--seat', 'ranklist-lead')
+        to_lead_dom = propose('rank-child', 'follow up with lead', '--kind', 'crossseat', '--seat', 'ranklist-lead', '--target', 'domain')
+        for item in (to_lead, to_lead_dom):
+            self.assertEqual(item['handler'], self.rank_domain)
+            self.assertEqual(item['ref'], 'name:ranklist-lead')
+            self.assertEqual(dispatch.resolve_upstream_seat(item, seats.registry()), 'name:ranklist-lead')
+
+        # 2. Same-domain crossseat (targeting own lead or sibling) with explicit --target global is blocked!
+        before_ids = [x['id'] for x in govern.open_items()]
+        for same_target in ('ranklist-lead', 'rank-child'):
+            err = self.denied('rank-child', 'propose', 'wrong global bypass', '--kind', 'crossseat',
+                              '--seat', same_target, '--target', 'global')
+            self.assertIn('--target domain', err)
+        self.assertEqual([x['id'] for x in govern.open_items()], before_ids)
+
+        # 3. Cross-domain crossseat (to another domain's child or lead) still routes to global governance.
+        cross_child = propose('rank-child', 'ask other child', '--kind', 'crossseat', '--seat', 'agent-child')
+        cross_lead = propose('rank-child', 'ask other lead', '--kind', 'crossseat', '--seat', 'agent-lead', '--target', 'global')
+        self.assertEqual(cross_child['handler'], 'governance')
+        self.assertEqual(cross_lead['handler'], 'governance')
+
+        # 4. Normal proposal --target global still routes to global governance.
+        global_prop = propose('rank-child', 'global policy update', '--target', 'global')
+        self.assertEqual(global_prop['handler'], 'governance')
+
+        # 5. Domain lead closing a crossseat item whose ref is itself works with BOTH --left reason and --left todo (own todo.md),
+        #    while foreign todo.md remains rejected.
+        self.ok('rl', 'inbox', 'close', to_lead['id'], '--left', 'reason', '--note', 'Handled directly by domain lead')
+        closed_reason = json.loads(self.ok('rl', 'inbox', 'show', to_lead['id']))
+        self.assertEqual((closed_reason['status'], closed_reason['left']), ('closed', 'reason'))
+
+        lead_todo = todo.file_of('name:ranklist-lead')
+        lead_todo.write_text('- [ ] lead self follow-up\n')
+        foreign_todo = todo.file_of('name:agent-lead')
+        foreign_todo.write_text('- [ ] foreign lead task\n')
+        self.assertIn('outside', self.denied('rl', 'inbox', 'close', to_lead_dom['id'],
+                                             '--left', f'todo:{foreign_todo}#foreign lead task'))
+        self.ok('rl', 'inbox', 'close', to_lead_dom['id'], '--left', f'todo:{lead_todo}#lead self follow-up')
+        closed_todo = json.loads(self.ok('rl', 'inbox', 'show', to_lead_dom['id']))
+        self.assertEqual(closed_todo['status'], 'closed')
+        self.assertTrue(closed_todo['left'].startswith('todo:'))
+        child_msg = self.prompt('rank-child')
+        self.assertIn(to_lead['id'], child_msg)
+        self.assertIn(to_lead_dom['id'], child_msg)
+
     def test_history_filters_and_seat_move(self):
         old = self.transcript('rank-live', 'rank-child', 'RANK PRIVATE HISTORY')
         remote = self.transcript('agent-live', 'agent-child', 'AGENT PRIVATE HISTORY')

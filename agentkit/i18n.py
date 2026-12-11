@@ -493,6 +493,8 @@ M = {
                               '{id} already woke upstream once; skipping duplicate wakeup.'),
     'propose.no-window': ('{id} 已提交给上游 {seat}（未找到可唤醒的 tmux 窗口，保留在收件箱等待处理）。',
                           '{id} proposed to upstream {seat} (no tmux window to wake; kept in inbox).'),
+    'propose.same-domain-global': ('目标席位 {seat} 属于本域，请使用 --target domain 或省略 --target 直达本域主管，勿经 --target global 绕行治理总控。',
+                                   'Target seat {seat} is in your own domain; use --target domain or omit --target to route directly to your domain lead instead of global governance.'),
     'org.not-in-tmux': ('当前不在 tmux 会话中；可使用 `agent-kit org --once` 或 `agent-kit org --json` 查看静态视图。',
                         'Not inside a tmux session; use `agent-kit org --once` or `agent-kit org --json` for a static view.'),
     'org.tmux-installed': ('已为当前 tmux 会话配置席位状态徽章与协作图快捷键（prefix + g 弹窗，点击状态栏右侧 [协作图] 也可打开）。',

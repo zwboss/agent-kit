@@ -256,8 +256,9 @@ def evidence_scope(actor, item, left):
                 return ''
             if kind == 'todo':
                 reg = seats.registry()
+                lead_seat = seats.lead_of(domain, reg)
                 for seat in reg['seats']:
-                    if seats.authorize(*actor, 'assign', seat, reg=reg):
+                    if seat == lead_seat or seats.authorize(*actor, 'assign', seat, reg=reg):
                         target = todo.file_of(seat, create=False)
                         if p == target.resolve():
                             store.managed_path(target, target.parent)
