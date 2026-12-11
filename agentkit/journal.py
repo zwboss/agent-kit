@@ -104,18 +104,22 @@ def under_path(path, root):
     return same_path(prefix, root)
 
 
-def temporary(p, project=''):
-    """Scratch space (scope_temp), unless it is the window's own project (a project may live under /tmp)."""
+def temporary(p, project='', ctx=None):
+    """Scratch space (scope_temp + session's Antigravity scratch/), unless it is the window's own project (a project may live under /tmp)."""
     path = Path(p)
     if project and under_path(path, project):
         return False
-    return any(under_path(path, root) for root in config.policy_paths('scope_temp'))
+    roots = list(config.policy_paths('scope_temp'))
+    if ctx:
+        from . import builtin
+        roots.extend(builtin.antigravity_scratch_dirs(ctx))
+    return any(under_path(path, root) for root in roots)
 
 
 def wrote(s, ctx, p):
     from . import memory, todo
     j = current(s, ctx)
-    if temporary(p, j['project']) or str(p).startswith('/dev/'):
+    if temporary(p, j['project'], ctx) or str(p).startswith('/dev/'):
         return
     if memory.store_of(p) is not None:
         name = Path(p).name

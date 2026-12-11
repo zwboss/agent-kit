@@ -1155,7 +1155,7 @@ def after_write(p, s, ctx, me, tl, *, work_observed):
         if (ctx['seat'] and not tracks_todo and d is None
                 and Path(normalized).name.lower() not in ('todo.md', 'memory.md')
                 and not (store.rel(normalized) or '').replace('\\', '/').lower().startswith(('state/', 'journal/', 'governance/'))
-                and not journal.temporary(normalized, ctx.get('project', ''))
+                and not journal.temporary(normalized, ctx.get('project', ''), ctx)
                 and not config.extra_match(p, 'ephemeral_paths')):
             count = sum(n for path, n in edits.items() if journal.same_path(path, p))
             if count == 4:

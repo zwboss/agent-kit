@@ -4181,6 +4181,246 @@ class Core(Home):
         d = {'description': 'line one\nline two', 'x': 'a #b'}
         self.assertEqual(front.parse('---\n' + front.dump(d) + '\n---\n')[0], d)
 
+    def test_daily_friction_sensor_and_review_text_layout(self):
+        from agentkit import daily, govern, seats, store
+
+        seats.set_governance('name:control')
+        seats.admit('name:lead-a', lead=True)
+        seats.admit('name:worker-a', parent='name:lead-a')
+        seats.admit('name:worker-b', parent='name:lead-a')
+        dom = seats.domain('name:lead-a')
+
+        now = time.time()
+        old_iso = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now - 5 * 86400))
+        recent_iso = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now - 3600))
+
+        # 1. Errors: repeated open key across seats + stale >3d open error; closed error excluded.
+        store.write_json(store.path(*govern.ERRORS), {'next': 5, 'items': [
+            {'id': 'E-0001', 'source': 'repeated-block', 'seat': 'name:worker-a', 'project': '', 'key': 'AK-seat-scope',
+             'said': '', 'context': 'a', 'at': old_iso, 'status': 'open', 'count': 2, 'domain': dom},
+            {'id': 'E-0002', 'source': 'repeated-block', 'seat': 'name:worker-b', 'project': '', 'key': 'AK-seat-scope',
+             'said': '', 'context': 'b', 'at': recent_iso, 'status': 'open', 'count': 1, 'domain': dom},
+            {'id': 'E-0003', 'source': 'rework', 'seat': 'name:worker-a', 'project': '', 'key': 'rework:old',
+             'said': '', 'context': 'c', 'at': old_iso, 'status': 'closed', 'count': 3, 'domain': dom},
+            {'id': 'E-0004', 'source': 'rework', 'seat': 'name:worker-a', 'project': '', 'key': 'single-key',
+             'said': '', 'context': 'd', 'at': old_iso, 'status': 'open', 'count': 1, 'domain': dom},
+        ]})
+
+        # 2. Blocks (7d): only action=='block' and non-off rules counted.
+        self.policy(rule_overrides={'AK-run-it-yourself': {'action': 'off'}})
+        bl = store.path('governance', 'blocks.jsonl')
+        bl.parent.mkdir(parents=True, exist_ok=True)
+        bl.write_text('\n'.join(json.dumps(x) for x in [
+            {'t': recent_iso, 'rule': 'AK-seat-scope', 'action': 'block', 'seat': 'name:worker-a'},
+            {'t': recent_iso, 'rule': 'AK-seat-scope', 'action': 'block', 'seat': 'name:worker-b'},
+            {'t': recent_iso, 'rule': 'AK-norm-landing-guide', 'action': 'remind', 'seat': 'name:worker-a'},
+            {'t': recent_iso, 'rule': 'AK-run-it-yourself', 'action': 'block', 'seat': 'name:worker-a'},
+        ]) + '\n')
+
+        # 3. Inbox (24h): burst excludes distinct non-empty reply_to; captures domain->governance reason-closed.
+        store.write_json(store.path(*govern.INBOX), {'next': 10, 'items': [
+            # 3 proposals with DIFFERENT reply_to in 5m -> NOT a burst
+            {'id': 'I-0001', 'kind': 'proposal', 'seat': 'name:worker-a', 'reply_to': 'N-0001',
+             'created_unix': now - 600, 'status': 'open', 'handler': dom, 'origin_domain': dom, 'text': 'r1'},
+            {'id': 'I-0002', 'kind': 'proposal', 'seat': 'name:worker-a', 'reply_to': 'N-0002',
+             'created_unix': now - 580, 'status': 'open', 'handler': dom, 'origin_domain': dom, 'text': 'r2'},
+            {'id': 'I-0003', 'kind': 'proposal', 'seat': 'name:worker-a', 'reply_to': 'N-0003',
+             'created_unix': now - 560, 'status': 'open', 'handler': dom, 'origin_domain': dom, 'text': 'r3'},
+            # 2 proposals without reply_to in 5m -> IS a burst
+            {'id': 'I-0004', 'kind': 'proposal', 'seat': 'name:worker-b', 'reply_to': '',
+             'created_unix': now - 300, 'status': 'open', 'handler': dom, 'origin_domain': dom, 'text': 'b1'},
+            {'id': 'I-0005', 'kind': 'crossseat', 'seat': 'name:worker-b', 'reply_to': '',
+             'created_unix': now - 240, 'status': 'open', 'handler': dom, 'origin_domain': dom, 'text': 'b2'},
+            # domain item routed to governance and closed with reason -> abnormal signal
+            {'id': 'I-0006', 'kind': 'crossseat', 'seat': 'name:worker-a', 'reply_to': '',
+             'created_unix': now - 200, 'closed': recent_iso, 'status': 'closed', 'left': 'reason:misrouted',
+             'handler': 'governance', 'origin_domain': dom, 'text': 'misrouted'},
+        ]})
+
+        fdata = daily.collect_friction(now=now)
+        self.assertEqual([x['key'] for x in fdata['repeated_errors']], ['AK-seat-scope'])
+        self.assertEqual(fdata['repeated_errors'][0]['count'], 3)
+        self.assertEqual(fdata['stale_open_errors']['count'], 2)
+        self.assertEqual(sorted(fdata['stale_open_errors']['ids']), ['E-0001', 'E-0004'])
+        self.assertEqual([x['rule'] for x in fdata['top_blocks_7d']], ['AK-seat-scope'])
+        self.assertEqual(fdata['top_blocks_7d'][0]['count'], 2)
+        self.assertEqual(len(fdata['inbox_anomalies_24h']['bursts']), 1)
+        self.assertEqual(fdata['inbox_anomalies_24h']['bursts'][0]['seat'], 'name:worker-b')
+        self.assertEqual([x['id'] for x in fdata['inbox_anomalies_24h']['domain_global_reason']], ['I-0006'])
+
+        rev = daily.review()
+        self.assertLessEqual(len(rev['friction']), 6)
+        self.assertTrue(rev['friction'])
+        txt = daily.review_text(rev)
+        self.assertLess(txt.index('AK-seat-scope'), txt.lower().index('look-back'))
+
+        daily.run()
+        saved_daily = store.read_json(store.state('daily.json'), {})
+        self.assertEqual(saved_daily['friction']['top_blocks_7d'][0]['rule'], 'AK-seat-scope')
+
+    def test_error_close_cli_permissions_and_ledger_updates(self):
+        from agentkit import govern, memory, seats, store
+
+        seats.set_governance('name:control', session_id='gov-s')
+        seats.admit('name:lead-a', lead=True)
+        seats.admit('name:worker-a', parent='name:lead-a', session_id='worker-s')
+        self.start('gov-s', seat_env='control')
+        self.start('worker-s', seat_env='worker-a')
+
+        e1 = govern.record_error('repeated-block', 'name:worker-a', str(self.project), context='blocked twice', key='AK-seat-scope')
+        e2 = govern.record_error('rework', 'name:worker-a', str(self.project), context='4 edits', key='rework:tmp.py')
+
+        # Non-governance work seat cannot close unlinked error ledger items.
+        code, out, _ = self.cli('error', 'close', e1, '--left', 'reason', '--note', 'worker trying to close',
+                                env={'CLAUDE_CODE_SESSION_ID': 'worker-s'})
+        self.assertEqual(code, 1)
+
+        # Short note rejected for --left reason.
+        code, out, _ = self.cli('error', 'close', e1, '--left', 'reason', '--note', 'short',
+                                env={'CLAUDE_CODE_SESSION_ID': 'gov-s'})
+        self.assertEqual(code, 1)
+
+        # Governance closes e1 with reason + note -> status=closed, closed timestamp & note recorded.
+        code, out, _ = self.cli('error', 'close', e1, '--left', 'reason', '--note', 'Fixed root cause in dynamic scratch allowlist',
+                                env={'CLAUDE_CODE_SESSION_ID': 'gov-s'})
+        self.assertEqual(code, 0, out)
+        # Re-closing returns already-closed error.
+        code2, _, _ = self.cli('error', 'close', e1, '--left', 'reason', '--note', 'Trying to close twice here',
+                               env={'CLAUDE_CODE_SESSION_ID': 'gov-s'})
+        self.assertEqual(code2, 1)
+
+        # Governance closes e2 with memory:<path> -> status=landed, closed timestamp set.
+        note = memory.global_dir() / 'scratch-fix.md'
+        note.parent.mkdir(parents=True, exist_ok=True)
+        note.write_text('---\nname: scratch-fix\ndescription: scratch fix\n---\nbody\n')
+        code3, out3, _ = self.cli('error', 'close', e2, '--left', f'memory:{note}', '--note', 'Landed as memory note',
+                                  env={'CLAUDE_CODE_SESSION_ID': 'gov-s'})
+        self.assertEqual(code3, 0, out3)
+
+        ledger = {x['id']: x for x in store.read_json(store.path(*govern.ERRORS), {}).get('items', [])}
+        self.assertEqual(ledger[e1]['status'], 'closed')
+        self.assertTrue(ledger[e1].get('closed'))
+        self.assertIn('dynamic scratch', ledger[e1].get('note', ''))
+        self.assertEqual(ledger[e2]['status'], 'landed')
+        self.assertTrue(ledger[e2].get('closed'))
+        self.assertEqual(ledger[e2]['landed_as'], f'memory:{note}')
+
+    def test_digest_splits_block_vs_remind_excludes_off_and_reports_zero_hit_rules(self):
+        from agentkit import govern, store
+
+        # Enable a pack + a custom user rule script, and disable one pack rule via rule_overrides.
+        rules_dir = self.home() / 'rules'
+        rules_dir.mkdir(parents=True, exist_ok=True)
+        (rules_dir / 'custom_zero.py').write_text(
+            "RULES = [dict(id='USR-zero-hit', on=['before_tool'], action='block', check=lambda e, c: None)]\n"
+        )
+        self.policy(packs=['coding'], rule_overrides={'PK-pipe-to-shell': {'action': 'off'}})
+
+        recent_iso = store.now()
+        bl = store.path('governance', 'blocks.jsonl')
+        bl.parent.mkdir(parents=True, exist_ok=True)
+        bl.write_text('\n'.join(json.dumps(x) for x in [
+            {'t': recent_iso, 'rule': 'PK-commit-secrets', 'action': 'block', 'seat': 'name:a'},
+            {'t': recent_iso, 'rule': 'AK-norm-landing-guide', 'action': 'remind', 'seat': 'name:a'},
+            {'t': recent_iso, 'rule': 'PK-pipe-to-shell', 'action': 'block', 'seat': 'name:a'},
+        ]) + '\n')
+
+        text = govern.digest()
+        blocks_pos = text.index('Blocks by rule:')
+        reminds_pos = text.index('Reminders by rule:')
+        zero_pos = text.index('Rules with 0 hits in 90 days')
+        blocks_sec = text[blocks_pos:reminds_pos]
+        reminds_sec = text[reminds_pos:zero_pos]
+        zero_sec = text[zero_pos:]
+
+        self.assertIn('PK-commit-secrets: 1', blocks_sec)
+        self.assertNotIn('AK-norm-landing-guide', blocks_sec)
+        self.assertNotIn('PK-pipe-to-shell', blocks_sec)
+
+        self.assertIn('AK-norm-landing-guide: 1', reminds_sec)
+        self.assertNotIn('PK-commit-secrets', reminds_sec)
+        self.assertNotIn('PK-pipe-to-shell', reminds_sec)
+
+        # USR-zero-hit (script, enabled, 0 hits) appears in zero-hits; builtin, off, and hit rules do not!
+        self.assertIn('USR-zero-hit', zero_sec)
+        self.assertNotIn('PK-commit-secrets', zero_sec)
+        self.assertNotIn('PK-pipe-to-shell', zero_sec)
+        self.assertNotIn('AK-force-push', zero_sec)
+
+    def test_antigravity_dynamic_scratch_allowlist_and_journal_temp(self):
+        from unittest.mock import patch
+        from agentkit import builtin, config, hook, journal, seats
+
+        # Static default scope_temp must NOT contain Antigravity brain/scratch paths.
+        static_temp = config.default_policy()['scope_temp']
+        self.assertFalse(any('brain' in x or 'scratch' in x for x in static_temp))
+        # Clear scope_temp in test because unittest's temporary HOME lives under $TMPDIR.
+        self.policy(scope_temp=[])
+
+        seats.set_governance('name:control')
+        sid = 'sess-abc_123'
+        sub_id = 'sub-agent_9'
+        seats.admit('name:worker', scope_=[str(self.project)], session_id=sid)
+
+        custom_app = self.tmp / 'custom-agy-app'
+        cli_brain = Path.home() / '.gemini' / 'antigravity-cli' / 'brain'
+        desk_brain = Path.home() / '.gemini' / 'antigravity' / 'brain'
+        app_brain = custom_app / 'brain'
+
+        with patch.dict(os.environ, {'ANTIGRAVITY_APP_DATA_DIR': str(custom_app)}):
+            # Allowed: session's own scratch/ under all 3 brain roots even when scratch/ does not exist yet.
+            for root in (cli_brain, desk_brain, app_brain):
+                target = root / sid / 'scratch' / 'tmp_script.py'
+                blocks, _, _ = hook.judge('name:worker', str(self.project), write=str(target),
+                                          harness='antigravity', session_id=sid)
+                self.assertEqual(blocks, [], f'should allow {target}')
+
+            # Blocked: <sid>/ root files, logs, sibling prefix scratch-evil, and another session's scratch/.
+            for denied_path in (
+                cli_brain / sid / 'notes.md',
+                cli_brain / sid / '.system_generated' / 'logs' / 'transcript.jsonl',
+                cli_brain / sid / 'scratch-evil' / 'x.py',
+                cli_brain / 'other-session-999' / 'scratch' / 'x.py',
+            ):
+                blocks, _, _ = hook.judge('name:worker', str(self.project), write=str(denied_path),
+                                          harness='antigravity', session_id=sid)
+                self.assertTrue(any(r == 'AK-seat-scope' for r, _ in blocks), f'must block {denied_path}')
+
+            # Blocked: non-antigravity harness or invalid/traversal session IDs.
+            blocks_claude, _, _ = hook.judge('name:worker', str(self.project),
+                                             write=str(cli_brain / sid / 'scratch' / 'x.py'),
+                                             harness='claude', session_id=sid)
+            self.assertTrue(any(r == 'AK-seat-scope' for r, _ in blocks_claude))
+            for bad_sid in ('', '../escape', 'a/b', 'bad sid'):
+                self.assertEqual(builtin.antigravity_scratch_dirs({'harness': 'antigravity', 'session': bad_sid}), [])
+
+            # Subagent: allows <agent_id>/scratch/ when agent_id matches ^[A-Za-z0-9_-]+$; blocks root & bad agent_id.
+            sub_ctx = {'harness': 'antigravity', 'session': sid, 'is_subagent': True, 'agent_id': sub_id}
+            sub_dirs = builtin.antigravity_scratch_dirs(sub_ctx)
+            self.assertIn(str(cli_brain / sub_id / 'scratch') + '/', sub_dirs)
+            self.assertIn(str(cli_brain / sid / 'scratch') + '/', sub_dirs)
+            bad_sub_dirs = builtin.antigravity_scratch_dirs({
+                'harness': 'antigravity', 'session': sid, 'is_subagent': True, 'agent_id': '../escape',
+            })
+            self.assertFalse(any('escape' in d for d in bad_sub_dirs))
+
+            # Symlinked scratch/ directory pointing outside is rejected!
+            outside_dir = self.tmp / 'outside-secret'
+            outside_dir.mkdir()
+            (cli_brain / sid).mkdir(parents=True, exist_ok=True)
+            (cli_brain / sid / 'scratch').symlink_to(outside_dir)
+            blocks_sym, _, _ = hook.judge('name:worker', str(self.project),
+                                          write=str(cli_brain / sid / 'scratch' / 'leak.py'),
+                                          harness='antigravity', session_id=sid)
+            self.assertTrue(any(r == 'AK-seat-scope' for r, _ in blocks_sym))
+            (cli_brain / sid / 'scratch').unlink()
+
+            # journal.temporary recognizes session's Antigravity scratch/ (and not root or other session).
+            agy_ctx = {'harness': 'antigravity', 'session': sid}
+            self.assertTrue(journal.temporary(cli_brain / sid / 'scratch' / 'tmp.py', str(self.project), agy_ctx))
+            self.assertFalse(journal.temporary(cli_brain / sid / 'notes.md', str(self.project), agy_ctx))
+            self.assertFalse(journal.temporary(cli_brain / 'other' / 'scratch' / 'tmp.py', str(self.project), agy_ctx))
+
     def test_messages_exist(self):
         import re
         from agentkit.i18n import M

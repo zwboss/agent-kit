@@ -322,6 +322,10 @@ def cmd_error(a):
         n = govern.classify(a.id, a.key, actor=actor)
         print(t('cli.classified', id=a.id, key=a.key, n=n) if n >= 0 else t('inbox.no-item', id=a.id))
         return 0 if n >= 0 else 1
+    if a.action == 'close':
+        err = govern.close_error(a.id, a.left or '', a.note or '', who=actor[0], actor=actor)
+        print(err or t('cli.closed', id=a.id))
+        return 1 if err else 0
     for it in store.read_json(store.path(*govern.ERRORS), {}).get('items', [])[-40:]:
         if not govern.error_visible(actor, it['id']):
             continue
@@ -1131,10 +1135,12 @@ def run(argv=None):
     p.add_argument('--note')
     p.add_argument('--all', action='store_true')
     p = sub.add_parser('error')
-    p.add_argument('action', nargs='?', choices=['list', 'report', 'classify'])
+    p.add_argument('action', nargs='?', choices=['list', 'report', 'classify', 'close'])
     p.add_argument('id', nargs='?')
     p.add_argument('key', nargs='?')
     p.add_argument('--text', default='')
+    p.add_argument('--left')
+    p.add_argument('--note', default='')
     p = sub.add_parser('seat')
     p.add_argument('action', nargs='?', choices=['list', 'admit', 'approve', 'drop', 'duty', 'governance', 'new', 'propose-duty',
                                                  'rename', 'move', 'demote', 'flatten'])

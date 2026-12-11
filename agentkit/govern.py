@@ -568,19 +568,53 @@ def record_error(source, seat, project, said='', context='', key='', *, session=
     return eid
 
 
-def land_error(eid, left):
+def land_error(eid, left, note='', who=''):
     with store.update_json(store.path(*ERRORS)) as d:
         for it in d.get('items', []):
             if it['id'] == eid:
-                if left == AUTO_EXPIRED:
-                    if it['status'] != 'open':
-                        return
-                    it['closed'] = store.now()
+                if left == AUTO_EXPIRED and it['status'] != 'open':
+                    return
+                it['closed'] = store.now()
                 kind, _, ref = left.partition(':')
                 it['status'] = 'closed' if kind == 'reason' else 'landed'
                 it['landed_as'] = left
+                if note:
+                    it['note'] = note
+                if who:
+                    it['by'] = who
                 if kind == 'memory' and not it.get('key'):
                     it['key'] = Path(ref).stem
+
+
+def close_error(eid, left, note='', who='governance', *, actor=None):
+    """Formally close or land an open error ledger entry (errors.json) with permission and evidence checks."""
+    if not eid:
+        return t('inbox.no-item', id=eid or '')
+    items = store.read_json(store.path(*ERRORS), {}).get('items', [])
+    it = next((x for x in items if x.get('id') == eid), None)
+    if not it or not error_visible(actor, eid, 'inbox_handle'):
+        return t('inbox.no-item', id=eid)
+    if it.get('status') != 'open':
+        return t('inbox.closed-already', id=eid)
+    kind, _, ref = (left or '').partition(':')
+    allowed_kinds = LEAVES.get('error', ['memory', 'norm', 'reason'])
+    if kind not in allowed_kinds:
+        return t('inbox.bad-left', kind='error', allowed=', '.join(allowed_kinds))
+    err = evidence_scope(actor, {'kind': 'error', 'ref': eid, 'seat': it.get('seat', '')}, left)
+    if err:
+        return err
+    if kind in ('memory', 'norm'):
+        p = Path(ref).expanduser()
+        if not ref or not p.exists():
+            return t('inbox.no-file', ref=ref)
+        note_text = (note or '').strip()
+    else:
+        note_text = (note or '').strip() or ref.strip()
+        if len(note_text) < 10:
+            return t('inbox.need-note')
+    land_error(eid, left, note=note_text, who=who or 'governance')
+    store.commit(f'error: close {eid} ({left})', who or 'governance', [store.path(*ERRORS)])
+    return ''
 
 
 def repeated_error_is_global(key, origin, matching):
@@ -871,31 +905,98 @@ def policy_problems(pol):
     return [t('policy.rules-moved')] if pol.get('rules') else []
 
 
-# ------------------------------------------------------------ weekly digest
+# ------------------------------------------------------------ rule hit stats & weekly digest
 
-def digest():
-    since = time.time() - 7 * 86400
-    since_s = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(since))
-    errs = [x for x in store.read_json(store.path(*ERRORS), {}).get('items', []) if x['at'] >= since_s]
-    items = [x for x in inbox()['items'] if x.get('created_unix', 0) >= since]
-    blocks = {}
+def rule_hits(days=90):
+    from collections import Counter
+    since = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() - days * 86400))
+    hits = Counter()
     bl = store.path('governance', 'blocks.jsonl')
     if bl.exists():
-        for line in bl.read_text().splitlines():
+        for line in bl.read_text(errors='replace').splitlines():
             try:
                 b = json.loads(line)
             except ValueError:
                 continue
-            if b.get('t', '') >= since_s:
-                blocks[b['rule']] = blocks.get(b['rule'], 0) + 1
+            if b.get('t', '') >= since and b.get('rule'):
+                hits[b['rule']] += 1
+    for month, counts in store.read_json(store.path('governance', 'blocks-summary.json'), {}).items():
+        if month >= since[:7] and isinstance(counts, dict):
+            hits.update(counts)
+    return hits
+
+
+def _off_rule_ids(catalog=None):
+    from . import rules
+    if catalog is None:
+        catalog = rules.all_rules(domains=rules.active_domains())
+    off = {r.id for r in catalog if r.action == 'off'}
+    overrides = config.policy().get('rule_overrides') or {}
+    if isinstance(overrides, dict):
+        for rid, ov in overrides.items():
+            if isinstance(ov, dict) and ov.get('action') == 'off':
+                off.add(rid)
+    return off
+
+
+def zero_hit_rules(days=90, *, catalog=None, hits=None):
+    """Enabled non-builtin rules (global/local/pack/script/domain) with zero hits in the last `days` days."""
+    from . import rules
+    if catalog is None:
+        catalog = rules.all_rules(domains=rules.active_domains())
+    if hits is None:
+        hits = rule_hits(days=days)
+    out = []
+    seen = set()
+    for r in catalog:
+        if r.source == 'builtin' or r.action == 'off':
+            continue
+        if getattr(r, 'unconfirmed', False) or hasattr(r, 'broken'):
+            continue
+        if r.id in seen:
+            continue
+        seen.add(r.id)
+        if hits.get(r.id, 0) == 0:
+            out.append({'id': r.id, 'source': r.source, 'action': r.action})
+    return out
+
+
+def digest():
+    from . import journal, rules, seats, todo
+    since = time.time() - 7 * 86400
+    since_s = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(since))
+    errs = [x for x in store.read_json(store.path(*ERRORS), {}).get('items', []) if x['at'] >= since_s]
+    items = [x for x in inbox()['items'] if x.get('created_unix', 0) >= since]
+    catalog = rules.all_rules(domains=rules.active_domains())
+    off_rules = _off_rule_ids(catalog)
+    blocks = {}
+    reminds = {}
+    bl = store.path('governance', 'blocks.jsonl')
+    if bl.exists():
+        for line in bl.read_text(errors='replace').splitlines():
+            try:
+                b = json.loads(line)
+            except ValueError:
+                continue
+            rule = b.get('rule', '')
+            if not rule or b.get('t', '') < since_s or rule in off_rules:
+                continue
+            action = b.get('action') or 'block'
+            if action == 'block':
+                blocks[rule] = blocks.get(rule, 0) + 1
+            elif action == 'remind':
+                reminds[rule] = reminds.get(rule, 0) + 1
+    unused = zero_hit_rules(days=90, catalog=catalog)
     landed = [x for x in items if x['status'] == 'closed' and x.get('left', '').split(':')[0] in ('rule', 'norm', 'memory')]
-    from . import journal, seats, todo
     waiting = [(todo.seat_of_file(f), it) for f in todo.all_files() for it in todo.parse(f) if it.get('waiting')]
     lines = [t('digest.title', date=store.today()),
              t('digest.errors', n=len(errs), landed=sum(1 for x in errs if x['status'] == 'landed')),
              t('digest.landed', n=len(landed)) + ''.join(f"\n  - {x['id']} {x['kind']} → {x['left']}" for x in landed[:15]),
              t('digest.escalations', n=sum(1 for x in items if x['kind'] == 'escalate')),
-             t('digest.blocks') + ''.join(f'\n  - {k}: {v}' for k, v in sorted(blocks.items(), key=lambda kv: -kv[1])[:15]),
+             t('digest.blocks') + ''.join(f'\n  - {k}: {v}' for k, v in sorted(blocks.items(), key=lambda kv: (-kv[1], kv[0]))[:15]),
+             t('digest.reminds') + ''.join(f'\n  - {k}: {v}' for k, v in sorted(reminds.items(), key=lambda kv: (-kv[1], kv[0]))[:15]),
+             t('digest.zero-hits', n=len(unused)) + ''.join(
+                 f"\n  - {x['id']} ({x['source']}, {x['action']})" for x in unused[:15]),
              t('digest.open', n=len(open_items())),
              t('digest.waiting', n=len(waiting)) + ''.join(f"\n  - {seats.label(seat) if seat else '-'}: {it['title'][:100]}"
                                                           for seat, it in waiting[:15]),

@@ -596,6 +596,63 @@ def scoped_reads(e, ctx):
 
 # ------------------------------------------------------------ a seat stays inside the scope it was registered with
 
+SAFE_SESSION_ID = re.compile(r'^[A-Za-z0-9_-]+$')
+
+
+def _antigravity_brain_roots(env=None):
+    """Candidate Antigravity brain directories without requiring scratch/ to exist beforehand."""
+    env = os.environ if env is None else env
+    roots = []
+    seen = set()
+
+    def add(p):
+        try:
+            resolved = Path(p).expanduser()
+        except OSError:
+            return
+        key = str(resolved)
+        if key not in seen:
+            seen.add(key)
+            roots.append(resolved)
+
+    app_dir = (env.get('ANTIGRAVITY_APP_DATA_DIR') or '').strip()
+    if app_dir:
+        add(Path(app_dir) / 'brain')
+    home = Path.home()
+    add(home / '.gemini' / 'antigravity-cli' / 'brain')
+    add(home / '.gemini' / 'antigravity' / 'brain')
+    return roots
+
+
+def antigravity_scratch_dirs(ctx, *, env=None):
+    """Dynamic per-session Antigravity scratch/ allowlist (never added to static scope_temp).
+
+    Enforces 3 hard constraints:
+    1. Only harness == 'antigravity' with session ID strictly matching ^[A-Za-z0-9_-]+$.
+    2. Only <brain_root>/<sid>/scratch/ (never <brain_root>/<sid>/ root, protecting logs).
+    3. When is_subagent and agent_id matches ^[A-Za-z0-9_-]+$, also allows <brain_root>/<agent_id>/scratch/.
+    """
+    if not isinstance(ctx, dict) or ctx.get('harness') != 'antigravity':
+        return []
+    sid = str(ctx.get('session') or '')
+    if not SAFE_SESSION_ID.fullmatch(sid):
+        return []
+    ids = [sid]
+    if ctx.get('is_subagent'):
+        aid = str(ctx.get('agent_id') or '')
+        if aid and aid != sid and SAFE_SESSION_ID.fullmatch(aid):
+            ids.append(aid)
+    out = []
+    for root in _antigravity_brain_roots(env=env):
+        for ident in ids:
+            base = root / ident
+            scratch = base / 'scratch'
+            if base.is_symlink() or scratch.is_symlink():
+                continue
+            out.append(str(scratch) + '/')
+    return out
+
+
 def scope_allowed(ctx):
     """Always writable besides the scope: the seat's own agent-kit folder, temporary directories, devices."""
     from . import memory
@@ -609,6 +666,7 @@ def scope_allowed(ctx):
             out.extend([str(memory.domain_home(domain)), str(memory.domain_dir(domain)) + '/',
                         str(memory.domain_norms_file(domain))])
     out.extend(x.rstrip('/') + '/' for x in config.policy_paths('scope_temp', 'scope_extra'))
+    out.extend(antigravity_scratch_dirs(ctx))
     return out
 
 

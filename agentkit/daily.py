@@ -48,25 +48,178 @@ UNAPPROVED = []
 
 
 def rule_hits(days=90):
-    since = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() - days * 86400))
-    hits = Counter()
+    return govern.rule_hits(days=days)
+
+
+def _parse_local_iso(stamp):
+    text = str(stamp or '').strip()
+    if len(text) < 19:
+        return 0.0
+    try:
+        return time.mktime(time.strptime(text[:19], '%Y-%m-%dT%H:%M:%S'))
+    except (ValueError, OverflowError):
+        return 0.0
+
+
+def collect_friction(now=None, *, top_n=10):
+    """Aggregate 3 language-independent high-SNR friction signals for daily review and state/daily.json."""
+    now = time.time() if now is None else float(now)
+
+    # 1. Open errors: repeated key (>=2 occurrences or >=2 seats) + stale (>3 days) open count.
+    err_items = store.read_json(store.path(*govern.ERRORS), {}).get('items', [])
+    open_errs = [it for it in err_items if isinstance(it, dict) and it.get('status') == 'open']
+    by_key = {}
+    stale_open_ids = []
+    for it in open_errs:
+        key = str(it.get('key') or '').strip()
+        if key:
+            by_key.setdefault(key, []).append(it)
+        ts = _parse_local_iso(it.get('at', ''))
+        if ts and now - ts > 3 * 86400:
+            stale_open_ids.append(it.get('id', ''))
+    repeated_errors = []
+    for key, group in by_key.items():
+        occurrences = sum(max(1, int(it.get('count') or 1)) for it in group)
+        seat_set = sorted({it.get('seat', '') for it in group if it.get('seat')})
+        if len(seat_set) >= 2 or occurrences >= 2 or len(group) >= 2:
+            repeated_errors.append({
+                'key': key,
+                'count': occurrences,
+                'entries': len(group),
+                'seats': seat_set,
+                'ids': [it.get('id', '') for it in group],
+            })
+    repeated_errors.sort(key=lambda x: (-x['count'], x['key']))
+
+    # 2. High-frequency real blocks in the last 7 days (action == 'block' only, excluding off rules).
+    since_7d = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now - 7 * 86400))
+    off_rules = govern._off_rule_ids()
+    block_counts = Counter()
+    block_seats = {}
     bl = store.path('governance', 'blocks.jsonl')
     if bl.exists():
-        for line in bl.read_text().splitlines():
+        for line in bl.read_text(errors='replace').splitlines():
             try:
                 b = json.loads(line)
             except ValueError:
                 continue
-            if b.get('t', '') >= since:
-                hits[b['rule']] += 1
-    for month, counts in store.read_json(store.path('governance', 'blocks-summary.json'), {}).items():
-        if month >= since[:7]:
-            hits.update(counts)
-    return hits
+            rule = b.get('rule', '')
+            if not rule or b.get('t', '') < since_7d or rule in off_rules:
+                continue
+            if b.get('action') != 'block':
+                continue
+            block_counts[rule] += 1
+            if b.get('seat'):
+                block_seats.setdefault(rule, set()).add(b['seat'])
+    top_blocks_7d = [
+        {'rule': rule, 'count': cnt, 'seats': sorted(block_seats.get(rule, ()))}
+        for rule, cnt in sorted(block_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:top_n]
+    ]
+
+    # 3. Structured abnormal collaboration signals in last 24h (language-independent).
+    since_24h = now - 86400
+    inbox_items = govern.inbox().get('items', [])
+    by_seat_reply = {}
+    domain_global_reason = []
+    for it in inbox_items:
+        if not isinstance(it, dict):
+            continue
+        created = float(it.get('created_unix') or 0.0)
+        closed_ts = _parse_local_iso(it.get('closed', ''))
+        recent_24h = (created >= since_24h) or (closed_ts >= since_24h)
+        if created >= since_24h and it.get('kind') in ('proposal', 'crossseat') and it.get('seat'):
+            reply_to = str(it.get('reply_to') or '').strip()
+            by_seat_reply.setdefault((it['seat'], reply_to), []).append(it)
+        if (recent_24h and it.get('origin_domain') and it.get('handler') == 'governance'
+                and it.get('status') == 'closed'
+                and str(it.get('left') or '').startswith('reason')
+                and it.get('left') != govern.AUTO_EXPIRED):
+            domain_global_reason.append({
+                'id': it.get('id', ''),
+                'seat': it.get('seat', ''),
+                'origin_domain': it.get('origin_domain', ''),
+                'item_kind': it.get('kind', ''),
+                'left': it.get('left', ''),
+            })
+    bursts = []
+    for (seat, reply_to), group in sorted(by_seat_reply.items()):
+        ordered = sorted(group, key=lambda x: float(x.get('created_unix') or 0.0))
+        cluster = []
+        for it in ordered:
+            ts = float(it.get('created_unix') or 0.0)
+            if not cluster:
+                cluster = [it]
+            elif ts - float(cluster[0].get('created_unix') or 0.0) <= 300.0:
+                cluster.append(it)
+            else:
+                if len(cluster) >= 2:
+                    bursts.append({
+                        'seat': seat,
+                        'reply_to': reply_to,
+                        'count': len(cluster),
+                        'ids': [x.get('id', '') for x in cluster],
+                    })
+                cluster = [it]
+        if len(cluster) >= 2:
+            bursts.append({
+                'seat': seat,
+                'reply_to': reply_to,
+                'count': len(cluster),
+                'ids': [x.get('id', '') for x in cluster],
+            })
+    bursts.sort(key=lambda x: (-x['count'], x['seat'], x['reply_to']))
+
+    return {
+        'repeated_errors': repeated_errors,
+        'stale_open_errors': {'count': len(stale_open_ids), 'ids': stale_open_ids},
+        'top_blocks_7d': top_blocks_7d,
+        'inbox_anomalies_24h': {
+            'bursts': bursts,
+            'domain_global_reason': domain_global_reason,
+        },
+    }
+
+
+def friction_summary(data, *, max_lines=6):
+    """Render compact <=max_lines friction summary lines for review_text() (before lookback)."""
+    if not isinstance(data, dict):
+        return []
+    lines = []
+    rep = data.get('repeated_errors') or []
+    if rep:
+        items = ', '.join(
+            f"{x['key']}×{x['count']}" + (f"({len(x['seats'])}s)" if len(x.get('seats') or ()) >= 2 else '')
+            for x in rep[:4]
+        )
+        lines.append(f'open repeated errors: {items}')
+    stale = data.get('stale_open_errors') or {}
+    if int(stale.get('count') or 0) > 0:
+        ids = ', '.join((stale.get('ids') or [])[:5])
+        lines.append(f"stale open errors (>3d): {stale['count']} ({ids})")
+    top_b = data.get('top_blocks_7d') or []
+    if top_b:
+        items = ', '.join(f"{x['rule']}×{x['count']}" for x in top_b[:5])
+        lines.append(f'7d top blocks: {items}')
+    anom = data.get('inbox_anomalies_24h') or {}
+    bursts = anom.get('bursts') or []
+    if bursts:
+        items = ', '.join(
+            f"{seats.label(x['seat'])}×{x['count']}" + (f"({x['reply_to']})" if x.get('reply_to') else '')
+            for x in bursts[:3]
+        )
+        lines.append(f'24h bursts (<=5m): {items}')
+    dgr = anom.get('domain_global_reason') or []
+    if dgr:
+        ids = ', '.join(x['id'] for x in dgr[:5] if x.get('id'))
+        lines.append(f'24h domain->governance reason-closed: {len(dgr)} ({ids})')
+    return lines[:max_lines]
+
+
+FRICTION = {}
 
 
 def review():
-    out = {'norms': [], 'global': [], 'seats': [], 'promote': [], 'lookback': [], 'inbox': []}
+    out = {'norms': [], 'global': [], 'seats': [], 'promote': [], 'friction': [], 'lookback': [], 'inbox': []}
     if config.feature('norms'):
         out['norms'] += norms.problems(norms.global_file(), 'global')
         cov = norms.coverage()
@@ -85,8 +238,8 @@ def review():
         for r in rules.global_rule_list():
             if getattr(r, 'unconfirmed', False):
                 out['global'].append(t('review.pending', name=r.id, n=hits.get(r.id, 0)))
-            elif hits.get(r.id, 0) == 0 and r.action == 'block':
-                out['global'].append(t('review.no-hits', name=r.id))
+        for item in govern.zero_hit_rules(days=90, hits=hits):
+            out['global'].append(t('review.no-hits', name=item['id']))
         names = Counter()
         for d in memory.all_stores()[1:]:
             seat = memory.seat_of_home(d.parent)
@@ -94,6 +247,9 @@ def review():
             for row in memory.summary(d):
                 names[row['name']] += 1
         out['promote'] = [n for n, c in names.items() if c > 1]
+    friction_data = collect_friction()
+    FRICTION['data'] = friction_data
+    out['friction'] = friction_summary(friction_data, max_lines=6)
     out['lookback'] = lookback()
     out['inbox'] = [t('review.overdue', id=x['id'], kind=x['kind'], days=int((time.time() - x.get('created_unix', 0)) / 86400),
                       text=x['text'][:80]) for x in govern.open_items() if time.time() - x.get('created_unix', 0) > 7 * 86400]
@@ -125,10 +281,11 @@ def knowledge_dirs():
 
 def review_text(r):
     parts = [t('daily.review')]
-    for key in ('norms', 'global', 'seats', 'inbox', 'lookback'):
-        rows = r[key]
-        parts.append(t(f'review.{key}', n=len(rows)) + (''.join(f'\n  - {x}' for x in rows[:15]) if rows else ' ' + t('review.clean')))
-    if r['promote']:
+    for key in ('norms', 'global', 'seats', 'inbox', 'friction', 'lookback'):
+        rows = r.get(key) or []
+        limit = 6 if key == 'friction' else 15
+        parts.append(t(f'review.{key}', n=len(rows)) + (''.join(f'\n  - {x}' for x in rows[:limit]) if rows else ' ' + t('review.clean')))
+    if r.get('promote'):
         parts.append(t('review.promote', names=', '.join(r['promote'][:10])))
     return '\n'.join(parts)
 
@@ -365,7 +522,9 @@ def run(weekly_day=0):
                     if cid and cid not in confirm_ids:
                         confirm_ids.append(cid)
     last = store.read_json(store.state('daily.json'), {})
-    result = {'checked': store.now(), 'read_from_unix': LOOKBACK.get('until'), 'run': time.time(), 'todo': rows, 'selftest': fails, 'review': r, 'digest_unix': last.get('digest_unix', 0)}
+    result = {'checked': store.now(), 'read_from_unix': LOOKBACK.get('until'), 'run': time.time(),
+              'todo': rows, 'selftest': fails, 'review': r, 'friction': FRICTION.get('data', {}),
+              'digest_unix': last.get('digest_unix', 0)}
     store.write_json(store.state('daily.json'), result)  # saved first: nothing below can lose today's results
     review_id = govern.add('daily-review', review_text(r), dedupe='daily-review')
     selftest_id = ''
