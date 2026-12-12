@@ -10,7 +10,10 @@ from agentkit import config, shell, store
 from agentkit.adapters import patch_paths, tool
 
 
-CODE_EXTENSIONS = {'.py', '.swift', '.go', '.java', '.rs', '.sh', '.mjs', '.sql'}
+CODE_EXTENSIONS = {
+    '.py', '.swift', '.go', '.java', '.rs', '.sh', '.mjs', '.sql',
+    '.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx',
+}
 BACKEND_DIRS = {'server', 'backend', 'cli', 'scripts', 'bin', 'api', 'worker', 'daemon', 'services'}
 TEMP_ROOTS = {Path(p).resolve() for p in ('/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp')}
 TOOL_COMMANDS = {
@@ -55,7 +58,8 @@ def code_path(path, cwd):
         return False
     if scratch_path(target):
         return False
-    if any(parts[i].lower().lstrip('.') == 'antigravity' and parts[i + 1].lower() in ('brain', 'scratch')
+    if any(parts[i].lower().lstrip('.') in ('antigravity', 'antigravity-cli')
+           and parts[i + 1].lower() in ('brain', 'scratch')
            for i in range(len(parts) - 1)):
         return False
     suffix = target.suffix.lower()
@@ -279,9 +283,13 @@ RULES = [dict(
             'detect': 'Antigravity write destinations and shell write targets'},
     examples=[
         (write('/workspace/server/app.py'), 'block'),
+        (write('/workspace/src/main.c'), 'block'),
+        (write('/workspace/include/api.hpp'), 'block'),
+        (write('/workspace/antigravity-cli/src/app.py'), 'block'),
         (write('/workspace/api/routes.ts'), 'block'),
         (write('/workspace/bin/tool'), 'block'),
         (command('echo content > /workspace/server/app.py'), 'block'),
+        (command('echo "int main() {}" > src/main.cpp'), 'block'),
         (command("apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: server/app.py\n*** End Patch\nPATCH"), 'block'),
         (command("git apply <<'PATCH'\ndiff --git a/server/app.py b/server/app.py\nPATCH"), 'block'),
         (command('node -e "require(\'fs\').writeFileSync(\'server/app.py\', \'content\')"'), 'block'),
@@ -291,6 +299,8 @@ RULES = [dict(
         (write('/workspace/server/app.py', 'codex'), 'pass'),
         (write('/workspace/frontend/app.tsx'), 'pass'),
         (write('/workspace/frontend/app.ts'), 'pass'),
+        (write('/workspace/.antigravity-cli/brain/plan.py'), 'pass'),
+        (write('/workspace/antigravity-cli/scratch/tool.cpp'), 'pass'),
         (write('/tmp/scratch.py'), 'pass'),
         (command('pytest /workspace/server/test_app.py'), 'pass'),
         (command('git diff -- /workspace/server/app.py'), 'pass'),

@@ -387,7 +387,10 @@ class PolicyPacks(Home):
     def test_backend_write_paths(self):
         rid = 'PK-backend-code-via-codex'
         for path in ('main.py', 'tool.swift', 'main.go', 'Main.java', 'src/lib.rs', 'check.sh', 'cli.mjs',
-                     'query.sql', 'bin/check', 'api/route.ts', 'services/worker.js'):
+                     'query.sql', 'bin/check', 'api/route.ts', 'services/worker.js',
+                     'src/main.c', 'src/main.cc', 'src/main.cpp', 'src/main.cxx', 'src/main.CPP',
+                     'include/api.h', 'include/api.hh', 'include/api.hpp', 'include/api.hxx', 'include/api.Hpp',
+                     '/workspace/antigravity-cli/src/main.cpp', '/workspace/antigravity-cli/src/app.py'):
             event = {'event': 'before_tool', 'cwd': '/workspace/project', 'harness': 'antigravity',
                      'tool': {'kind': 'write', 'paths': [path]}}
             with self.subTest(path=path):
@@ -395,6 +398,8 @@ class PolicyPacks(Home):
                 self.check(rid, dict(event, harness='codex'), 'pass')
         for path in ['ui/view.tsx', 'ui/app.js', 'style.css', 'README.md', 'page.html', 'settings.json',
                      '/workspace/.antigravity/brain/plan.py', '/workspace/antigravity/scratch/main.swift',
+                     '/workspace/antigravity-cli/brain/session-1/scratch/helper.py',
+                     '/workspace/.antigravity-cli/brain/plan.py', '/workspace/antigravity-cli/scratch/tool.cpp',
                      '/tmp/job/main.py', '/private/tmp/job/main.py', '/var/tmp/build/main.go',
                      '/private/var/tmp/build/main.go', str(self.home() / 'rules' / 'example.py')]:
             self.check(rid, {'event': 'before_tool', 'cwd': '/workspace/project', 'harness': 'antigravity',
@@ -403,6 +408,7 @@ class PolicyPacks(Home):
     def test_backend_shell_write_targets(self):
         rid = 'PK-backend-code-via-codex'
         for cmd, expect in [('echo ready > server/ready.ts', 'block'), ('cp ui/app.js server/app.js', 'block'),
+                            ('echo "int main() {}" > src/main.cpp', 'block'),
                             ('cat server/ready.ts', 'pass'), ('pytest main.py', 'pass'), ('node cli/task.js', 'pass'),
                             ('python -m pytest main.py', 'pass'), ('python cli/check.py', 'pass'),
                             ('tee main.py', 'block'), ('sed -i.bak s/old/new/ main.py', 'block'),
