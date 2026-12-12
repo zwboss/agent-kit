@@ -4462,7 +4462,7 @@ class Core(Home):
         self.assertEqual(code, 2, err)
         self.assertIn('AK-push-ci', err)
 
-        # 5. Antigravity background run_command response also sets ci_watch_bg and passes while pending.
+        # 5. Antigravity background run_command dict response ({"output": ...}) also sets ci_watch_bg and passes.
         transcript = self.tmp / 'ag-ci-watch.jsonl'
         transcript.write_text(json.dumps({'type': 'PLANNER_RESPONSE', 'content': '后台监听 CI 中。'}) + '\n')
         ag_sid = 'ag-ci-watch-1'
@@ -4473,10 +4473,10 @@ class Core(Home):
                                           toolCall={'name': 'run_command', 'args': {'CommandLine': push}}))
         self.run_hook('antigravity', dict(base, hookEventName='PostToolUse',
                                           toolCall={'name': 'run_command', 'args': {'CommandLine': push}},
-                                          toolResponse='Command exited with code 0.\n'))
+                                          toolResponse={'output': 'Command exited with code 0.\n'}))
         watch_call = {'name': 'run_command', 'args': {'CommandLine': 'gh run watch 206 --exit-status -R o/r'}}
         self.run_hook('antigravity', dict(base, hookEventName='PostToolUse', toolCall=watch_call,
-                                          toolResponse='Tool is running as a background task with task id: ag/task-1\n'))
+                                          toolResponse={'output': 'Tool is running as a background task with task id: ag/task-1\n'}))
         self.assertTrue(session.load(ag_sid)['ci_watch_bg'])
         with mock.patch.object(ci, '_run', return_value=json.dumps([self.ci_run(sha2, databaseId=206, status='in_progress', conclusion='')])):
             out, _, code = self.run_hook('antigravity', dict(base, hookEventName='Stop'))
