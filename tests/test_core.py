@@ -4452,7 +4452,7 @@ class Core(Home):
         # Make a second commit and push again without starting a new watch.
         (self.project / 'second.txt').write_text('v2\n')
         git('add', 'second.txt')
-        git('commit', '-q', '-m', 'second')
+        git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'second')
         sha2 = git('rev-parse', 'HEAD')
         self.bash(push)
         self.post_ci_command(push, '')
