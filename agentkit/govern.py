@@ -939,13 +939,31 @@ def _off_rule_ids(catalog=None):
     return off
 
 
-def zero_hit_rules(days=90, *, catalog=None, hits=None):
-    """Enabled non-builtin rules (global/local/pack/script/domain) with zero hits in the last `days` days."""
+def _rule_timestamp(r):
+    """Best-effort creation/mtime timestamp of a rule's backing file, or None if unavailable."""
+    fpath = getattr(r, 'file', '')
+    if not fpath:
+        return None
+    try:
+        st = Path(fpath).stat()
+    except OSError:
+        return None
+    ts = st.st_mtime
+    birth = getattr(st, 'st_birthtime', 0) or 0
+    if birth > 0 and birth < ts:
+        ts = birth
+    return ts
+
+
+def zero_hit_rules(days=90, *, catalog=None, hits=None, now=None):
+    """Enabled non-builtin rules (global/local/pack/script/domain) older than `days` with zero hits."""
     from . import rules
     if catalog is None:
         catalog = rules.all_rules(domains=rules.active_domains())
     if hits is None:
         hits = rule_hits(days=days)
+    now = time.time() if now is None else float(now)
+    min_age = max(0.0, float(days)) * 86400
     out = []
     seen = set()
     for r in catalog:
@@ -956,6 +974,9 @@ def zero_hit_rules(days=90, *, catalog=None, hits=None):
         if r.id in seen:
             continue
         seen.add(r.id)
+        created_ts = _rule_timestamp(r)
+        if created_ts is not None and (now - created_ts) < min_age:
+            continue
         if hits.get(r.id, 0) == 0:
             out.append({'id': r.id, 'source': r.source, 'action': r.action})
     return out

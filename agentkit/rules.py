@@ -353,7 +353,9 @@ def load_script(f, source):
     out = []
     for r in entries:
         try:
-            out.append(script_rule(r, source))
+            rule = script_rule(r, source)
+            rule.file = str(f)
+            out.append(rule)
         except RULE_ERRORS as exc:
             rid = dict.get(r, 'id') if isinstance(r, dict) else None
             rid = rid if isinstance(rid, str) else '?'

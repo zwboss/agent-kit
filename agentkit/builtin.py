@@ -403,9 +403,20 @@ def delegated_cmd(c, ctx):
     return False
 
 
+def _is_help_only(c):
+    if c.opaque or shell.redirect_targets(c):
+        return False
+    for arg in c.argv[1:]:
+        if arg == '--':
+            return False
+        if arg in ('-h', '--help'):
+            return True
+    return False
+
+
 def governance_cmd(c):
     sub = agent_kit_sub(c)
-    if not sub:
+    if not sub or _is_help_only(c):
         return ''
     if tuple(sub[:1]) in GOVERNANCE_CMDS or tuple(sub[:2]) in GOVERNANCE_CMDS:
         return 'agent-kit ' + ' '.join(sub)
@@ -1427,12 +1438,14 @@ def push_ci(e, ctx):
 
     st = ctx.get('state') or {}
     if st.get('pushed') and not st.get('ci_checked'):
+        status = st.get('ci_status')
+        if st.get('ci_watch_bg') and status != 'failed':
+            return None
         pushes = list((st.get('ci_pushes') or {}).values())
         tag_refs = [push['ref'] for push in pushes if push['ref'].startswith('refs/tags/')]
         tags = t('rule.push-ci-tags', tags=', '.join(sorted(set(tag_refs)))) if tag_refs else ''
         if tags and len(tag_refs) == len(pushes):
             return tags
-        status = st.get('ci_status')
         run = st.get('ci_run') or {}
         if status == 'failed':
             message = t('rule.push-ci-failed')
@@ -1591,7 +1604,9 @@ RULES = [
     Rule('AK-push-ci', ['turn_stop'], push_ci, action='off', fields=F(
         reversible='yes', evidence='pushes reported as done while CI was red', detect='an observed push without confirmed successful CI'),
         examples=[({'event': 'turn_stop', 'reply': 'pushed', 'state': {'pushed': True}}, 'block'),
-                  ({'event': 'turn_stop', 'reply': 'pushed', 'state': {'pushed': True, 'ci_checked': True}}, 'pass')]),
+                  ({'event': 'turn_stop', 'reply': 'pushed', 'state': {'pushed': True, 'ci_checked': True}}, 'pass'),
+                  ({'event': 'turn_stop', 'reply': 'watching ci', 'state': {'pushed': True, 'ci_watch_bg': True, 'ci_status': 'pending'}}, 'pass'),
+                  ({'event': 'turn_stop', 'reply': 'watching ci', 'state': {'pushed': True, 'ci_watch_bg': True, 'ci_status': 'failed'}}, 'block')]),
 ]
 
 
@@ -1613,6 +1628,10 @@ def dynamic_examples():
                                 (sh(f'agent-kit status > {gov}', governance=False, tier=1), 'block'),
                                 (write(str(h / 'seats' / 'not-created-yet' / 'todo.md'), governance=False, tier=1, seat='dir:/x'), 'block'),
                                 (sh('agent-kit uninstall', governance=False, tier=1), 'block'),
+                                (sh('agent-kit tell --help', governance=False, tier=1), 'pass'),
+                                (sh('agent-kit inbox close --help', governance=False, tier=1), 'pass'),
+                                (sh(f'agent-kit tell --help > {gov}', governance=False, tier=1), 'block'),
+                                (sh('agent-kit inbox close -- --help', governance=False, tier=1), 'block'),
                                 (write('/tmp/notes.txt', governance=False, tier=1), 'pass')],
         'AK-reply-language': [] if config.language() != 'zh' else [
             ({'event': 'turn_stop', 'reply': 'Changes now reach a window the way you chose: each window compares for itself.'}, 'block'),

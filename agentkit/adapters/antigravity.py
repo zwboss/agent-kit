@@ -234,6 +234,17 @@ def parse(data):
                 if tl['exit_code'] is None and isinstance(error, str):
                     if status := re.match(r'exit status (-?\d{1,5})[ \t]*(?:\r?\n|$)', error.strip()):
                         tl['exit_code'] = int(status[1])
+                resp = tl.get('response')
+                if tl['exit_code'] is None and not error and resp is not None:
+                    if isinstance(resp, dict) and (
+                        any(resp.get(k) for k in ('backgroundTaskId', 'background_task_id', 'taskId', 'task_id'))
+                        or resp.get('background') is True
+                        or resp.get('runInBackground') is True
+                        or str(resp.get('status') or '').lower() in ('running', 'background')
+                    ):
+                        tl['run_in_background'] = True
+                    elif re.search(r'\brunning as a background task\b|\bbackground task\b.*\btask id\b', text_of(resp), re.I):
+                        tl['run_in_background'] = True
             if error and tl.get('exit_code') is None:
                 tl['execution_unconfirmed'] = True
     elif name == 'Stop':

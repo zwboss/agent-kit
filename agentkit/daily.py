@@ -132,6 +132,7 @@ def collect_friction(now=None, *, top_n=10):
             by_seat_reply.setdefault((it['seat'], reply_to), []).append(it)
         if (recent_24h and it.get('origin_domain') and it.get('handler') == 'governance'
                 and it.get('status') == 'closed'
+                and not str(it.get('reply_to') or '').strip()
                 and str(it.get('left') or '').startswith('reason')
                 and it.get('left') != govern.AUTO_EXPIRED):
             domain_global_reason.append({
@@ -238,8 +239,13 @@ def review():
         for r in rules.global_rule_list():
             if getattr(r, 'unconfirmed', False):
                 out['global'].append(t('review.pending', name=r.id, n=hits.get(r.id, 0)))
-        for item in govern.zero_hit_rules(days=90, hits=hits):
-            out['global'].append(t('review.no-hits', name=item['id']))
+        zero_hits = govern.zero_hit_rules(days=90, hits=hits)
+        FRICTION['zero_hit_rules'] = zero_hits
+        if zero_hits:
+            sample = ', '.join(x['id'] for x in zero_hits[:5])
+            if len(zero_hits) > 5:
+                sample += ', ...'
+            out['global'].append(t('review.no-hits-summary', n=len(zero_hits), names=sample))
         names = Counter()
         for d in memory.all_stores()[1:]:
             seat = memory.seat_of_home(d.parent)
@@ -524,6 +530,7 @@ def run(weekly_day=0):
     last = store.read_json(store.state('daily.json'), {})
     result = {'checked': store.now(), 'read_from_unix': LOOKBACK.get('until'), 'run': time.time(),
               'todo': rows, 'selftest': fails, 'review': r, 'friction': FRICTION.get('data', {}),
+              'zero_hit_rules': FRICTION.get('zero_hit_rules', []),
               'digest_unix': last.get('digest_unix', 0)}
     store.write_json(store.state('daily.json'), result)  # saved first: nothing below can lose today's results
     review_id = govern.add('daily-review', review_text(r), dedupe='daily-review')

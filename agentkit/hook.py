@@ -973,9 +973,16 @@ def record_ci_tool(e, s, ctx):
     key = shell_tool_key(e)
     before = s['push_started'].pop(key, {})
     pushed_now = ci.record_pushes(s, pushes, updated, unchanged, before, exact=exact)
-    if pushed_now and s.get('j'):
-        s['j']['ci'] = ''
-    allow_missing_output = e['event'] == 'after_tool' and 'response' not in tl and not tl.get('execution_unconfirmed')
+    if pushed_now:
+        s['ci_watch_bg'] = False
+        if s.get('j'):
+            s['j']['ci'] = ''
+    bg = bool(tl.get('run_in_background'))
+    if (not pushed_now and s.get('pushed') and bg and not tl.get('execution_unconfirmed')
+            and exit_code in (None, 0) and ci.is_wait_command(command)):
+        s['ci_watch_bg'] = True
+    allow_missing_output = (e['event'] == 'after_tool' and 'response' not in tl
+                            and not tl.get('execution_unconfirmed') and not bg)
     verdict = ci.record_check(s, command, ctx['shell_cwd'], ctx['response'], exit_code=exit_code,
                               started=s['ci_check_started'].pop(key, None), pushed_now=pushed_now,
                               allow_missing_output=allow_missing_output)
@@ -1040,6 +1047,9 @@ def on_after_tool(e, s, ctx):
             tracked = [c for c in (s.get('spawned_subagents') or ()) if c != child_cid]
             tracked.append(child_cid)
             s['spawned_subagents'] = tracked[-20:]
+    if (execution_confirmed and s.get('pushed') and tl.get('name') == 'Monitor' and tl.get('command')
+            and tl.get('exit_code') in (None, 0) and ci.is_wait_command(tl['command'])):
+        s['ci_watch_bg'] = True
     if execution_confirmed and (not s['background_wait'] or e.get('agent_id')) and background_wait(tl):
         record_turn_progress(s, ctx, 'background_wait')
     if tl.get('kind') == 'shell' and work_observed and not rejected_paths:

@@ -4235,7 +4235,27 @@ class Core(Home):
             {'id': 'I-0006', 'kind': 'crossseat', 'seat': 'name:worker-a', 'reply_to': '',
              'created_unix': now - 200, 'closed': recent_iso, 'status': 'closed', 'left': 'reason:misrouted',
              'handler': 'governance', 'origin_domain': dom, 'text': 'misrouted'},
+            # domain item replying to a CEO dispatch (non-empty reply_to) and closed with reason -> normal receipt, NOT anomaly
+            {'id': 'I-0007', 'kind': 'proposal', 'seat': 'name:lead-a', 'reply_to': 'N-0100',
+             'created_unix': now - 180, 'closed': recent_iso, 'status': 'closed', 'left': 'reason:accepted',
+             'handler': 'governance', 'origin_domain': dom, 'text': 'dispatch receipt'},
         ]})
+
+        # Add 18 aged (>90d) zero-hit rules + 1 brand-new rule to verify compact 1-line summary & age filtering.
+        rules_dir = self.home() / 'rules'
+        rules_dir.mkdir(parents=True, exist_ok=True)
+        old_script = rules_dir / 'aged_zero.py'
+        old_script.write_text(
+            'RULES = [' + ', '.join(
+                f"dict(id='USR-old-{i:02d}', on=['before_tool'], action='block', check=lambda e, c: None)"
+                for i in range(18)
+            ) + ']\n'
+        )
+        old_ts = now - 95 * 86400
+        os.utime(old_script, (old_ts, old_ts))
+        (rules_dir / 'fresh_zero.py').write_text(
+            "RULES = [dict(id='USR-fresh-01', on=['before_tool'], action='block', check=lambda e, c: None)]\n"
+        )
 
         fdata = daily.collect_friction(now=now)
         self.assertEqual([x['key'] for x in fdata['repeated_errors']], ['AK-seat-scope'])
@@ -4251,12 +4271,25 @@ class Core(Home):
         rev = daily.review()
         self.assertLessEqual(len(rev['friction']), 6)
         self.assertTrue(rev['friction'])
+        # 18 aged zero-hit rules collapse into 1 compact summary line in global (fresh rule excluded).
+        zero_lines = [line for line in rev['global'] if '0 hits in 90 days' in line]
+        self.assertEqual(len(zero_lines), 1, rev['global'])
+        self.assertIn('18 rules with 0 hits in 90 days', zero_lines[0])
+        self.assertNotIn('USR-fresh-01', zero_lines[0])
         txt = daily.review_text(rev)
         self.assertLess(txt.index('AK-seat-scope'), txt.lower().index('look-back'))
 
         daily.run()
         saved_daily = store.read_json(store.state('daily.json'), {})
         self.assertEqual(saved_daily['friction']['top_blocks_7d'][0]['rule'], 'AK-seat-scope')
+        saved_zero_ids = [x['id'] for x in saved_daily.get('zero_hit_rules', [])]
+        self.assertEqual(len(saved_zero_ids), 18)
+        self.assertIn('USR-old-00', saved_zero_ids)
+        self.assertNotIn('USR-fresh-01', saved_zero_ids)
+        # Stored daily-review inbox item (<=1500 chars) retains the friction section intact despite 18 zero-hit rules.
+        review_items = [it for it in govern.open_items() if it.get('kind') == 'daily-review']
+        self.assertEqual(len(review_items), 1)
+        self.assertIn('AK-seat-scope', review_items[0]['text'])
 
     def test_error_close_cli_permissions_and_ledger_updates(self):
         from agentkit import govern, memory, seats, store
@@ -4308,11 +4341,17 @@ class Core(Home):
     def test_digest_splits_block_vs_remind_excludes_off_and_reports_zero_hit_rules(self):
         from agentkit import govern, store
 
-        # Enable a pack + a custom user rule script, and disable one pack rule via rule_overrides.
+        # Enable a pack + an aged (>90d) custom rule script + a fresh custom rule script, and disable one pack rule.
         rules_dir = self.home() / 'rules'
         rules_dir.mkdir(parents=True, exist_ok=True)
-        (rules_dir / 'custom_zero.py').write_text(
+        old_script = rules_dir / 'custom_zero.py'
+        old_script.write_text(
             "RULES = [dict(id='USR-zero-hit', on=['before_tool'], action='block', check=lambda e, c: None)]\n"
+        )
+        old_ts = time.time() - 95 * 86400
+        os.utime(old_script, (old_ts, old_ts))
+        (rules_dir / 'custom_fresh.py').write_text(
+            "RULES = [dict(id='USR-fresh-rule', on=['before_tool'], action='block', check=lambda e, c: None)]\n"
         )
         self.policy(packs=['coding'], rule_overrides={'PK-pipe-to-shell': {'action': 'off'}})
 
@@ -4341,11 +4380,142 @@ class Core(Home):
         self.assertNotIn('PK-commit-secrets', reminds_sec)
         self.assertNotIn('PK-pipe-to-shell', reminds_sec)
 
-        # USR-zero-hit (script, enabled, 0 hits) appears in zero-hits; builtin, off, and hit rules do not!
+        # USR-zero-hit (aged script, enabled, 0 hits) appears; fresh rule, builtin, off, and hit rules do not!
         self.assertIn('USR-zero-hit', zero_sec)
+        self.assertNotIn('USR-fresh-rule', zero_sec)
         self.assertNotIn('PK-commit-secrets', zero_sec)
         self.assertNotIn('PK-pipe-to-shell', zero_sec)
         self.assertNotIn('AK-force-push', zero_sec)
+
+    def test_push_ci_allows_background_gh_run_watch_and_resets_on_new_push(self):
+        from unittest import mock
+        from agentkit import ci, session
+
+        _, sha, _ = self.ci_repo()
+        push = 'git push origin HEAD:main'
+        pending_1 = json.dumps([self.ci_run(sha, databaseId=201, status='in_progress', conclusion='')])
+        pending_2 = json.dumps([self.ci_run(sha, databaseId=202, status='in_progress', conclusion='')])
+        failed_3 = json.dumps([self.ci_run(sha, databaseId=203, status='completed', conclusion='failure')])
+
+        # 1. Push without CI watch (even with unrelated background sleep) -> still blocked.
+        self.prompt('Push and wait')
+        self.bash(push)
+        self.post_ci_command(push, '')
+        self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash',
+                                            tool_input={'command': 'sleep 60', 'run_in_background': True},
+                                            tool_response={'backgroundTaskId': 'bg-1'}))
+        self.assertFalse(session.load('s1')['ci_watch_bg'])
+        with mock.patch.object(ci, '_run', return_value=pending_1):
+            _, err, code = self.stop('Waiting on CI.')
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-push-ci', err)
+
+        # 2. Push + background gh run watch --exit-status (Claude Code) while pending -> allowed.
+        self.prompt('Push and watch CI')
+        self.bash(push)
+        self.post_ci_command(push, '')
+        self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash',
+                                            tool_input={'command': 'gh run watch 202 --exit-status -R o/r',
+                                                        'run_in_background': True},
+                                            tool_response={'backgroundTaskId': 'bg-2'}))
+        self.assertTrue(session.load('s1')['ci_watch_bg'])
+        with mock.patch.object(ci, '_run', return_value=pending_2) as q2:
+            _, err, code = self.stop('Watching CI in background.')
+        self.assertTrue(q2.called)
+        self.assertEqual(code, 0, err)
+
+        # 3. Same background watch, but CI already FAILED -> still strictly blocked!
+        self.prompt('Push and watch failing CI')
+        self.bash(push)
+        self.post_ci_command(push, '')
+        self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash',
+                                            tool_input={'command': 'gh run watch 203 --exit-status -R o/r',
+                                                        'run_in_background': True},
+                                            tool_response={'backgroundTaskId': 'bg-3'}))
+        self.assertTrue(session.load('s1')['ci_watch_bg'])
+        with mock.patch.object(ci, '_run', return_value=failed_3) as q3:
+            _, err, code = self.stop('Watching CI in background.')
+        self.assertTrue(q3.called)
+        self.assertEqual(session.load('s1')['ci_status'], 'failed')
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-push-ci', err)
+
+        # 4. A subsequent push in the same turn resets old ci_watch_bg=False -> still blocked!
+        self.prompt('Push twice')
+        self.bash(push)
+        self.post_ci_command(push, '')
+        self.run_hook('claude', self.claude('PostToolUse', tool_name='Bash',
+                                            tool_input={'command': 'gh run watch 204 --exit-status -R o/r',
+                                                        'run_in_background': True},
+                                            tool_response={'backgroundTaskId': 'bg-4'}))
+        self.assertTrue(session.load('s1')['ci_watch_bg'])
+        # Make a second commit and push again without starting a new watch.
+        (self.project / 'second.txt').write_text('v2\n')
+        subprocess.run(['git', 'add', 'second.txt'], cwd=self.project, check=True)
+        subprocess.run(['git', 'commit', '-q', '-m', 'second'], cwd=self.project, check=True)
+        sha2 = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.project, text=True).strip()
+        self.bash(push)
+        self.post_ci_command(push, '')
+        self.assertFalse(session.load('s1')['ci_watch_bg'])
+        with mock.patch.object(ci, '_run', return_value=json.dumps([self.ci_run(sha2, databaseId=205, status='in_progress', conclusion='')])):
+            _, err, code = self.stop('Second push done.')
+        self.assertEqual(code, 2, err)
+        self.assertIn('AK-push-ci', err)
+
+        # 5. Antigravity background run_command response also sets ci_watch_bg and passes while pending.
+        transcript = self.tmp / 'ag-ci-watch.jsonl'
+        transcript.write_text(json.dumps({'type': 'PLANNER_RESPONSE', 'content': '后台监听 CI 中。'}) + '\n')
+        ag_sid = 'ag-ci-watch-1'
+        base = dict(conversationId=ag_sid, cwd=str(self.project), transcriptPath=str(transcript),
+                    lastUserInput='Push and watch CI')
+        self.run_hook('antigravity', dict(base, hookEventName='PreInvocation', invocationNum=0))
+        self.run_hook('antigravity', dict(base, hookEventName='PreToolUse',
+                                          toolCall={'name': 'run_command', 'args': {'CommandLine': push}}))
+        self.run_hook('antigravity', dict(base, hookEventName='PostToolUse',
+                                          toolCall={'name': 'run_command', 'args': {'CommandLine': push}},
+                                          toolResponse='Command exited with code 0.\n'))
+        watch_call = {'name': 'run_command', 'args': {'CommandLine': 'gh run watch 206 --exit-status -R o/r'}}
+        self.run_hook('antigravity', dict(base, hookEventName='PostToolUse', toolCall=watch_call,
+                                          toolResponse='Tool is running as a background task with task id: ag/task-1\n'))
+        self.assertTrue(session.load(ag_sid)['ci_watch_bg'])
+        with mock.patch.object(ci, '_run', return_value=json.dumps([self.ci_run(sha2, databaseId=206, status='in_progress', conclusion='')])):
+            out, _, code = self.run_hook('antigravity', dict(base, hookEventName='Stop'))
+        self.assertEqual(code, 0)
+        self.assertNotIn('AK-push-ci', out)
+
+    def test_governance_files_allows_readonly_help_and_blocks_bypass(self):
+        from agentkit import seats
+
+        seats.set_governance('name:control', session_id='gov-h')
+        seats.admit('name:worker-h', session_id='work-h')
+        self.start('work-h', seat_env='worker-h')
+        gov_policy = self.home() / 'policy.json'
+
+        for cmd in (
+            'agent-kit tell --help',
+            'agent-kit tell -h',
+            'agent-kit inbox close --help',
+            'agent-kit dispatch --help',
+            'agent-kit off --all --help',
+            'agent-kit tell --help 2>&1',
+            'agent-kit tell --help > /dev/null',
+        ):
+            with self.subTest(allow=cmd):
+                _, err, code = self.bash(cmd, sid='work-h')
+                self.assertEqual(code, 0, f'{cmd}: {err}')
+
+        for cmd in (
+            'agent-kit tell name:control "hi"',
+            'agent-kit inbox close I-0001 --left reason --note "see --help"',
+            'agent-kit tell name:control -- --help',
+            f'agent-kit tell --help > {gov_policy}',
+            'agent-kit tell --help > /tmp/help.txt',
+            'agent-kit tell $(echo --help)',
+        ):
+            with self.subTest(block=cmd):
+                _, err, code = self.bash(cmd, sid='work-h')
+                self.assertEqual(code, 2, f'{cmd}: expected block')
+                self.assertIn('AK-governance-files', err)
 
     def test_antigravity_dynamic_scratch_allowlist_and_journal_temp(self):
         from unittest.mock import patch

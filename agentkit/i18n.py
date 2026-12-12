@@ -125,6 +125,8 @@ M = {
     'review.norm-text': ('只有文字、没有规则执行的规范有变化（现在共 {n} 条，新增 {added}、去掉 {gone}；全部见 agent-kit norms list）。机器能识别的，做成带力度的全局记忆，在规则里用 norm: 写上这条规范里的一句话；只能靠判断的留在文字里：', 'Norms that exist only as text changed ({n} now, {added} added, {gone} gone; agent-kit norms list shows them all). Where code can see a violation, make a global entry with a trigger and name the norm with norm:; what needs judgment stays text:'),
     'review.pending': ('规则 {name} 在等用户确认（试运行期间命中 {n} 次）', 'Rule {name} waits for the user (trial hits: {n})'),
     'review.no-hits': ('规则 {name} 90 天没有命中：还需要吗？', 'Rule {name} has not fired in 90 days: still needed?'),
+    'review.no-hits-summary': ('90 天零命中规则 {n} 条（{names}；完整清单见周一简报或 state/daily.json）',
+                               '{n} rules with 0 hits in 90 days ({names}; full list in weekly digest or state/daily.json)'),
     'session.precedence': ('优先级：全局规范 > 项目规范 > 领域规范 > 全局记忆 > 领域记忆 > 本窗口记忆 > 待办。', "Precedence: global norms > project norms > domain norms > global memory > domain memory > this seat's memory > to-dos."),
     'session.domain': ('当前领域：{domain}，负责人：{lead}。', 'Current domain: {domain}, led by {lead}.'),
     'seat.role-lead': ('领域负责人', 'domain lead'),

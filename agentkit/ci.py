@@ -254,7 +254,7 @@ def record_pushes(state, pushes, reported, unchanged, before, *, exact):
             state['ci_pushes'][key] = push
         changed = True
     if changed:
-        state.update(pushed=True, ci_checked=False, ci_status='', ci_run={})
+        state.update(pushed=True, ci_checked=False, ci_status='', ci_run={}, ci_watch_bg=False)
     return changed
 
 
@@ -397,6 +397,15 @@ def _ci_check_kind(cmd, wait_patterns):
 def checks(command):
     wait_patterns = config.policy().get('patterns', {}).get('ci_wait_commands', [])
     return any(_ci_check_kind(cmd, wait_patterns) for cmd in shell.commands(command))
+
+
+def is_wait_command(command):
+    """Return True if `command` invokes a configured blocking CI wait command (e.g. `gh run watch --exit-status`)."""
+    wait_patterns = config.policy().get('patterns', {}).get('ci_wait_commands', [])
+    cmds = shell.commands(command)
+    if any(cmd.sep == '||' for cmd in cmds):
+        return False
+    return any(_ci_check_kind(cmd, wait_patterns) == 'wait' for cmd in cmds)
 
 
 def _check_after_push(command, wait_patterns):
