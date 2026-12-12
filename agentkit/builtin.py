@@ -1439,7 +1439,7 @@ def push_ci(e, ctx):
     st = ctx.get('state') or {}
     if st.get('pushed') and not st.get('ci_checked'):
         status = st.get('ci_status')
-        if st.get('ci_watch_bg') and status != 'failed':
+        if (st.get('ci_watch_bg') or st.get('ci_wait_started')) and status != 'failed':
             return None
         pushes = list((st.get('ci_pushes') or {}).values())
         tag_refs = [push['ref'] for push in pushes if push['ref'].startswith('refs/tags/')]

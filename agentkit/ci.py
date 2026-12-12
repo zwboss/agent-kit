@@ -254,7 +254,7 @@ def record_pushes(state, pushes, reported, unchanged, before, *, exact):
             state['ci_pushes'][key] = push
         changed = True
     if changed:
-        state.update(pushed=True, ci_checked=False, ci_status='', ci_run={}, ci_watch_bg=False)
+        state.update(pushed=True, ci_checked=False, ci_status='', ci_run={}, ci_watch_bg=False, ci_wait_started={})
     return changed
 
 

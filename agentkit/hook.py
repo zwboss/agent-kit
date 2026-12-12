@@ -808,6 +808,8 @@ def on_before_tool(e, s, ctx):
             s['push_started'][shell_tool_key(e)] = {'at': s['tool_started'], 'runs': s.get('ci_seen_runs', [])}
         elif ci.checks(tl.get('command', '')):
             s['ci_check_started'][shell_tool_key(e)] = s['tool_started']
+            if e.get('harness') == 'antigravity' and s.get('pushed') and ci.is_wait_command(tl.get('command', '')):
+                s['ci_wait_started'][shell_tool_key(e)] = s['tool_started']
     for rule, msg in blocks:
         rules.log_block(e, ctx, rule, 'block', msg)
     for rule, msg in reminders:
@@ -973,8 +975,10 @@ def record_ci_tool(e, s, ctx):
     key = shell_tool_key(e)
     before = s['push_started'].pop(key, {})
     pushed_now = ci.record_pushes(s, pushes, updated, unchanged, before, exact=exact)
+    s['ci_wait_started'].pop(key, None)
     if pushed_now:
         s['ci_watch_bg'] = False
+        s['ci_wait_started'] = {}
         if s.get('j'):
             s['j']['ci'] = ''
     bg = bool(tl.get('run_in_background'))

@@ -210,17 +210,26 @@ def _response_text(resp):
     if isinstance(resp, str):
         return resp
     if isinstance(resp, dict):
-        parts = []
-        for k in ('output', 'text', 'content', 'message', 'stdout', 'result', 'data'):
-            v = resp.get(k)
-            if v is not None:
-                t = _response_text(v)
-                if t:
-                    parts.append(t)
-        return '\n'.join(parts)
+        return '\n'.join(t for v in resp.values() if (t := _response_text(v)))
     if isinstance(resp, list):
         return '\n'.join(t for x in resp if (t := _response_text(x)))
     return ''
+
+
+def _transcript_last_step_background(transcript):
+    if not transcript:
+        return False
+    last_generic = ''
+    for line in tail_lines(transcript, 16_384):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and str(d.get('type') or '').upper() == 'GENERIC':
+            last_generic = str(d.get('content') or '')
+    return (bool(last_generic)
+            and not re.search(r'\bCommand exited with code\b', last_generic)
+            and bool(re.search(r'\brunning as a background task\b|\bbackground task\b.*\btask id\b', last_generic, re.I)))
 
 
 def parse(data):
@@ -252,8 +261,8 @@ def parse(data):
                     if status := re.match(r'exit status (-?\d{1,5})[ \t]*(?:\r?\n|$)', error.strip()):
                         tl['exit_code'] = int(status[1])
                 resp = tl.get('response')
-                if tl['exit_code'] is None and not error and resp is not None:
-                    resp_text = _response_text(resp)
+                if tl['exit_code'] is None and not error:
+                    resp_text = _response_text(resp) if resp is not None else ''
                     if isinstance(resp, dict) and (
                         any(resp.get(k) for k in ('backgroundTaskId', 'background_task_id', 'taskId', 'task_id'))
                         or resp.get('background') is True
@@ -261,8 +270,11 @@ def parse(data):
                         or str(resp.get('status') or '').lower() in ('running', 'background')
                     ):
                         tl['run_in_background'] = True
-                    elif (not re.match(r'\s*(?:Duration:[^\n]*\n)?Command exited with code\b', resp_text)
+                    elif (resp_text
+                          and not re.match(r'\s*(?:Duration:[^\n]*\n)?Command exited with code\b', resp_text)
                           and re.search(r'\brunning as a background task\b|\bbackground task\b.*\btask id\b', resp_text, re.I)):
+                        tl['run_in_background'] = True
+                    elif not resp_text and _transcript_last_step_background(e['transcript']):
                         tl['run_in_background'] = True
             if error and tl.get('exit_code') is None:
                 tl['execution_unconfirmed'] = True
