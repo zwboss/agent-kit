@@ -4391,7 +4391,7 @@ class Core(Home):
         from unittest import mock
         from agentkit import ci, session
 
-        _, sha, _ = self.ci_repo()
+        git, sha, _ = self.ci_repo()
         push = 'git push origin HEAD:main'
         pending_1 = json.dumps([self.ci_run(sha, databaseId=201, status='in_progress', conclusion='')])
         pending_2 = json.dumps([self.ci_run(sha, databaseId=202, status='in_progress', conclusion='')])
@@ -4451,9 +4451,9 @@ class Core(Home):
         self.assertTrue(session.load('s1')['ci_watch_bg'])
         # Make a second commit and push again without starting a new watch.
         (self.project / 'second.txt').write_text('v2\n')
-        subprocess.run(['git', 'add', 'second.txt'], cwd=self.project, check=True)
-        subprocess.run(['git', 'commit', '-q', '-m', 'second'], cwd=self.project, check=True)
-        sha2 = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.project, text=True).strip()
+        git('add', 'second.txt')
+        git('commit', '-q', '-m', 'second')
+        sha2 = git('rev-parse', 'HEAD')
         self.bash(push)
         self.post_ci_command(push, '')
         self.assertFalse(session.load('s1')['ci_watch_bg'])
