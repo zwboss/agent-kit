@@ -114,6 +114,47 @@ class PolicyPacks(Home):
         self.shell(rid, 'git branch TRUNK', 'block')
         self.shell(rid, 'git branch main', 'block')
 
+    def test_prefer_main_branch_remote_and_missing_directories(self):
+        rid = 'PK-prefer-main-branch'
+        missing = shlex.quote(str(self.tmp / 'not-created-yet-dir'))
+        regular = self.tmp / 'file'
+        regular.touch()
+        for command in (
+                "ssh build-host 'git clone https://example.com/repo.git /tmp/new-clone && "
+                "git -C /tmp/new-clone checkout deadbeef'",
+                "ssh build-host 'git -C /nonexistent checkout deadbeef'",
+                f'git clone https://example.com/repo.git {missing} && git -C {missing} checkout deadbeef',
+                f'git -C {missing} checkout deadbeef',
+                f'git -C {shlex.quote(str(regular))} checkout deadbeef',
+                "ssh build-host 'git worktree add --orphan ../main'",
+                "ssh build-host 'git worktree add --orphan -b main ../topic'",
+                "ssh build-host 'AGENT_KIT_ALLOW_BRANCH=1 git worktree add --orphan ../topic'",
+                "ssh build-host 'git checkout -b main'"):
+            with self.subTest(command=command):
+                self.shell(rid, command, 'pass')
+        for command in (
+                f'git -C {missing} checkout -b topic',
+                "ssh build-host 'git -C /tmp/new-clone checkout -b topic'",
+                "ssh build-host 'git worktree add --orphan ../topic'",
+                "ssh build-host 'git worktree add --orphan -b custom ../main'",
+                "ssh build-host 'git switch -c topic'",
+                "ssh build-host 'git branch topic'"):
+            with self.subTest(command=command):
+                self.assertIn('configured main branch', self.shell(rid, command, 'block'))
+
+    def test_prefer_main_branch_after_clone_and_cd(self):
+        cwd = self.tmp / 'outside'
+        cwd.mkdir()
+        prefix = 'git clone https://example.com/repo.git new-clone && cd new-clone && git '
+        for command, expect in (('checkout deadbeef', 'pass'), ('checkout -b topic', 'block'),
+                                ('worktree add --orphan ../topic', 'block')):
+            with self.subTest(command=command):
+                message = self.check('PK-prefer-main-branch', {
+                    'event': 'before_tool', 'cwd': str(cwd),
+                    'tool': {'kind': 'shell', 'command': prefix + command}}, expect)
+                if expect == 'block':
+                    self.assertIn('configured main branch', message)
+
     def test_workflow_settings_drop_only_invalid_entries(self):
         marker = {'label': 'example', 'pattern': r'acme-\w+'}
         self.policy(git_workflow={'main_branches': [False, 'Trunk']},
@@ -147,6 +188,27 @@ class PolicyPacks(Home):
         for remote in ('public', 'second'):
             subprocess.run([*git, 'remote', 'add', remote, f'https://example.com/{remote}.git'], check=True)
         ref('remotes/public/topic')
+        checkout = shlex.join([*git, 'checkout', 'topic'])
+        self.shell('PK-prefer-main-branch', shlex.join(['ssh', 'build-host', checkout]), 'pass')
+        missing = shlex.quote(str(self.tmp / 'missing'))
+        message = self.shell('PK-prefer-main-branch', f'cd {missing} && {checkout}', 'block')
+        self.assertIn('configured main branch', message)
+        for command in ('cd . && git checkout topic && git log | head',
+                        'cd . || exit 1; git checkout topic',
+                        'cd . && git worktree add ../topic && git log | head'):
+            with self.subTest(command=command):
+                message = self.check('PK-prefer-main-branch', {
+                    'event': 'before_tool', 'cwd': str(self.project),
+                    'tool': {'kind': 'shell', 'command': command}}, 'block')
+                self.assertIn('configured main branch', message)
+        for command in ('git -C . checkout topic',
+                        'git -C /tmp/$UNRESOLVED_DIR checkout topic',
+                        shlex.join([*git, '-C', '../nonexistent', 'checkout', 'topic'])):
+            with self.subTest(command=command), patch('agentkit.git_inspect.subprocess.run') as run:
+                self.check('PK-prefer-main-branch', {
+                    'event': 'before_tool', 'cwd': str(self.project),
+                    'tool': {'kind': 'shell', 'command': f'cd {missing} && {command}'}}, 'pass')
+                run.assert_not_called()
         ref('remotes/public/main')
         ref('tags/release')
         ref('remotes/public/release')

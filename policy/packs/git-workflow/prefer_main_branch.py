@@ -1,4 +1,5 @@
 """Keep development on configured main branches unless the command opts out."""
+import os
 from pathlib import Path
 
 from agentkit import config, shell
@@ -12,7 +13,7 @@ BRANCH_ACTIONS = {
 }
 
 
-def created_branch(sub, args, read):
+def created_branch(sub, args, read, *, remote=False, cwd_known=True):
     flags = args[:args.index('--')] if '--' in args else args
     if '-h' in flags or '--help' in flags:
         return None
@@ -67,7 +68,11 @@ def created_branch(sub, args, read):
         branch = Path(operands[0]).name if implicit_name else operands[0]
     else:
         return None
+    if implicit_name and '--orphan' in flags:
+        return branch
     if branch == '-':
+        return None
+    if remote or not cwd_known or not getattr(read, 'cwd', Path('.')).is_dir():
         return None
     refs = read('for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes', 'refs/tags').splitlines()
     if 'refs/heads/' + branch in refs:
@@ -83,6 +88,28 @@ def created_branch(sub, args, read):
     return branch if default and f'refs/remotes/{default}/{branch}' in refs else None
 
 
+def _resolve_dir(word, here, valid):
+    if not word:
+        return ''
+    quoted = isinstance(word, shell.ShellWord) and word.quoted[0]
+    if not valid and not os.path.isabs(word if quoted else os.path.expanduser(str(word))):
+        return ''
+    return shell.absolute(word, here)
+
+
+def _resolved_git_dir(opts, here, cwd_valid):
+    target, valid = here, cwd_valid
+    options = iter(opts)
+    for arg in options:
+        key, sep, value = arg.partition('=')
+        if key in shell.GIT_VALUE_OPTIONS and not sep:
+            value = next(options, '')
+        if key == '-C' and value:
+            target = _resolve_dir(value, target, valid)
+            valid = bool(target)
+    return bool(valid and target and Path(target).is_dir())
+
+
 def check(e, ctx):
     tool = e.get('tool') or {}
     if tool.get('kind') != 'shell':
@@ -90,11 +117,32 @@ def check(e, ctx):
     settings = {} if ctx.get('self_test') else config.policy().get('git_workflow', {})
     main = settings.get('main_branches', ['main', 'master'])
     cwd = tool.get('workdir') or e.get('cwd', '')
+    # A pipe or || can mark the entire chain uncertain even when every cd resolves.
+    frames, entered = {}, {}
     for part, here in shell.walk(tool.get('command', ''), cwd, contextual=True):
+        frame = part.frame
+        while frame and frame not in frames and not frame.caller:
+            frame = frame.parent
+        if frame and frame not in frames:
+            frame_valid, override = entered[frame.caller]
+        else:
+            frame_valid, override = frames.get(frame, (True, None))
+        entered[part] = frame_valid, override
+        here = override or here
+        if part.name == 'cd':
+            args = part.argv[2:] if part.argv[1:2] == ['--'] else part.argv[1:]
+            dest = ''
+            if len(args) <= 1 and args != ['-']:
+                dest = _resolve_dir(args[0] if args else '~', here, frame_valid)
+            # shell.walk only updates its directory for plain cd with one operand.
+            override = dest if override or not args or len(part.argv) != 2 else None
+            frames[part.frame] = bool(dest) and Path(dest).is_dir(), override
+            continue
         if part.name != 'git' or shell.command_assignments(part).get('AGENT_KIT_ALLOW_BRANCH') == '1':
             continue
-        _, sub, args = shell.git_parts(part.argv)
-        branch = created_branch(sub, args, git_reader(part, here))
+        opts, sub, args = shell.git_parts(part.argv)
+        cwd_known = _resolved_git_dir(opts, here, frame_valid)
+        branch = created_branch(sub, args, git_reader(part, here), remote=bool(part.remote), cwd_known=cwd_known)
         if branch and branch not in main:
             return 'Use a configured main branch or prefix this command with AGENT_KIT_ALLOW_BRANCH=1.'
     return None
@@ -113,6 +161,8 @@ RULES = [dict(
         (command('git switch -c topic'), 'block'),
         (command('git branch --list topic'), 'pass'),
         (command('git checkout -B master'), 'pass'),
+        (command("ssh build-host 'git -C /tmp/new-clone checkout deadbeef'"), 'pass'),
+        (command("ssh build-host 'git -C /tmp/new-clone checkout -b topic'"), 'block'),
         (command('AGENT_KIT_ALLOW_BRANCH=1 git worktree add -b topic ../topic'), 'pass'),
     ],
 )]

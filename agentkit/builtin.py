@@ -119,6 +119,91 @@ NOT_RUNNING = {'pgrep', 'pkill', 'grep', 'rg', 'ps', 'ls', 'cat', 'find', 'echo'
                'sed', 'awk', 'wc', 'sort', 'jq', 'printf'}
 FILTERS = {'tail', 'head', 'grep', 'rg', 'less', 'more', 'awk', 'sed', 'cut', 'sort', 'uniq', 'wc'}
 RUNS_TEXT = shell.SHELLS | {'ssh', 'eval', 'xargs', 'docker', 'su', 'watch', 'parallel'}  # an argument of theirs is a command line
+CTEST_VALUE_OPTIONS = {
+    '-C', '--build-config', '-O', '--output-log', '--output-junit', '--preset', '--presets-file',
+    '-L', '--label-regex', '-R', '--tests-regex', '-E', '--exclude-regex', '-LE', '--label-exclude',
+    '-FA', '--fixture-exclude-any', '-FS', '--fixture-exclude-setup', '-FC', '--fixture-exclude-cleanup',
+    '-I', '--tests-information', '--tests-from-file', '--exclude-from-file', '--repeat', '--repeat-until-fail',
+    '--test-dir', '--build-dir', '--source-dir', '--resource-spec-file', '--test-load', '--timeout', '--stop-time',
+    '--test-output-size-passed', '--test-output-size-failed', '--test-output-truncation', '--max-width', '--no-tests',
+    '-D', '--dashboard', '-M', '--test-model', '-T', '--test-action', '-A', '--add-notes', '--group', '--overwrite',
+    '--extra-submit', '--http-header', '--submit-index', '--schedule-random-seed', '--interactive-debug-mode',
+}
+CTEST_EXECUTION_OPTIONS = {
+    '--build-and-test', '--build-options', '--test-command', '--script', '--script-new-process', '--script-run',
+}
+PYTEST_VALUE_OPTIONS = {
+    '-k', '-m', '-o', '--override-ini', '-c', '--config-file', '--rootdir', '--junitxml', '--junit-xml',
+    '--junit-prefix', '--junitprefix', '--basetemp', '--ignore', '--ignore-glob', '--deselect', '--maxfail',
+    '-p', '-r', '-W', '--pythonwarnings', '--capture', '--tb', '--show-capture', '--color', '--code-highlight',
+    '--durations', '--durations-min', '--confcutdir', '--import-mode', '--assert', '--pdbcls', '--doctest-glob',
+    '--doctest-report', '--last-failed-no-failures', '--lfnf', '--verbosity', '--log-level', '--log-format',
+    '--log-date-format', '--log-cli-level', '--log-cli-format', '--log-cli-date-format', '--log-file',
+    '--log-file-mode', '--log-file-level', '--log-file-format', '--log-file-date-format', '--log-disable',
+    '--log-auto-indent',
+}
+PYTEST_VALUE_SHORT = {opt[1] for opt in PYTEST_VALUE_OPTIONS if len(opt) == 2}
+
+
+def _python_module_args(args):
+    """Return the module and its arguments only for an interpreter invocation with -m."""
+    options = iter(args)
+    for arg in options:
+        if arg == '--check-hash-based-pycs':
+            next(options, None)
+        elif arg in ('--help', '--help-env', '--help-xoptions', '--help-all', '--version'):
+            continue
+        elif len(arg) >= 2 and arg.startswith('-') and not arg.startswith('--'):
+            for j, flag in enumerate(arg[1:], 1):
+                if flag == 'm':
+                    module = arg[j + 1:] or next(options, '')
+                    return module, list(options)
+                if flag in 'WX':
+                    if j == len(arg) - 1:
+                        next(options, None)
+                    break
+                if flag not in 'uBEIOPRsSvqxdibhV':
+                    return '', []
+        else:
+            return '', []
+    return '', []
+
+
+def _is_test_listing(producer):
+    name, args = producer.name, producer.argv[1:]
+    if '--' in args:
+        args = args[:args.index('--')]
+    if name == 'ctest':
+        values = CTEST_VALUE_OPTIONS
+    else:
+        if re.fullmatch(r'python(?:3(?:\.\d+)?)?', name):
+            name, args = _python_module_args(args)
+        if name not in ('pytest', 'py.test'):
+            return False
+        values = PYTEST_VALUE_OPTIONS
+
+    # A later CTest script or build option can still run commands after -N.
+    listing = False
+    options = enumerate(args)
+    for i, arg in options:
+        if arg in values:
+            next(options, None)
+        elif name == 'ctest':
+            if arg.startswith('-S') or arg.partition('=')[0] in CTEST_EXECUTION_OPTIONS:
+                return False
+            if arg in ('-j', '--parallel') and i + 1 < len(args) and not args[i + 1].startswith('-'):
+                next(options, None)
+            elif arg in ('-N', '--show-only') or arg.startswith('--show-only='):
+                listing = True
+        elif arg in ('--collect-only', '--co'):
+            listing = True
+        elif len(arg) > 2 and arg.startswith('-') and not arg.startswith('--'):
+            for j, flag in enumerate(arg[1:], 1):
+                if flag in PYTEST_VALUE_SHORT:
+                    if j == len(arg) - 1:
+                        next(options, None)
+                    break
+    return listing
 
 
 def test_exit(e, ctx):
@@ -132,7 +217,7 @@ def test_exit(e, ctx):
         words = producer.argv
         if producer.name not in RUNS_TEXT:  # a message handed to a command names a tool without running it
             words = [a for a in words if re.fullmatch(r'[\x21-\x7e]+', a)]
-        if tools.search(' '.join(words)):
+        if tools.search(' '.join(words)) and not _is_test_listing(producer):
             return t('rule.test-exit')
 
 
@@ -1499,7 +1584,8 @@ RULES = [
         reversible='yes, but a failing test reads as passing', evidence='test | tail hides the exit code', detect='test command piped into a filter'),
         examples=[(sh('pytest -q | tail -5'), 'block'), (sh('set -o pipefail; pytest | tail'), 'pass'),
                   (sh('pytest > log 2>&1; echo $?; tail log'), 'pass'), (sh('grep pytest setup.cfg | head'), 'pass'),
-                  (sh('tail pytest.log | grep FAIL'), 'pass')]),
+                  (sh('tail pytest.log | grep FAIL'), 'pass'), (sh('ctest --test-dir build -N | grep foo'), 'pass'),
+                  (sh('pytest --collect-only | grep foo'), 'pass'), (sh('ctest --test-dir build | grep foo'), 'block')]),
     Rule('AK-running-script', ['before_tool'], running_script, fields=F(
         reversible='no: the running copy reads shifted bytes', evidence='a queued job failed after its script was edited in place',
         detect='the edited .sh appears in the process list'),

@@ -3655,6 +3655,80 @@ class Core(Home):
             _, err, code = self.bash(cmd)
             self.assertEqual(code, want, cmd + err)
 
+    def test_test_exit_allows_readonly_test_listing_and_blocks_real_runs(self):
+        self.start()
+        for cmd in (
+                'ctest -N | grep foo',
+                'ctest --test-dir build -N | grep foo',
+                'ctest --show-only | head',
+                'ctest --show-only=json-v1 | jq .',  # jq is outside FILTERS, grep below exercises the listing check.
+                'ctest --show-only=json-v1 | grep foo',
+                'ctest -j -N | head',
+                'ctest -j 4 -N | head',
+                'ctest --parallel --show-only=json-v1 | head',
+                'pytest --collect-only | grep foo',
+                'pytest -qkfoo --co | head',
+                'python3 -m pytest --co | head',
+                'python3 -u -m pytest --co | head',
+                'python3 -um pytest --co | head',
+                'python3 -uWignore -m pytest --co | head',
+                'python3 -uX dev -m pytest --co | head',
+                'python3 -W ignore -m pytest --collect-only | grep foo',
+                'python3.12 -uB -X dev -Wignore -X=utf8 -m pytest --co | head',
+                'python -m pytest -q --collect-only | grep foo',
+                'env MODE=ci python3.12 -m pytest -k smoke --co | head',
+                'MODE=ci ctest -R smoke -N | grep foo'):
+            with self.subTest(cmd=cmd):
+                _, err, code = self.bash(cmd)
+                self.assertEqual(code, 0, err)
+
+        for cmd in (
+                'ctest | grep foo',
+                'ctest --test-dir build | grep foo',
+                'pytest | tail -5',
+                'python3 -m pytest | tail',
+                'ctest -R -N | grep foo',
+                'ctest -E -N | grep foo',
+                'ctest --test-dir -N | grep foo',
+                'ctest --build-and-test src build --test-command runner -N | head',
+                'ctest -N -S script.cmake | head',
+                'ctest --show-only=json-v1 --build-and-test src build --build-generator Ninja | head',
+                'ctest -N --test-command runner | head',
+                'ctest -N --test-command=runner | head',
+                'ctest --script=script.cmake -N | head',
+                'ctest -SR script.cmake -N | head',
+                'ctest -N -Sscript.cmake | head',
+                'ctest -N --script-run=script.cmake | head',
+                'ctest -N --script-new-process=script.cmake | head',
+                'ctest -- --show-only | grep foo',
+                'pytest -k --collect-only | tail',
+                'pytest -qk --co | head',
+                'python3 -m pytest -m --co | head',
+                'pytest --rootdir --co | tail',
+                'pytest -- --co | head',
+                'python3 runner.py -m pytest --co | tail',
+                'python3 -c "print(1)" -m pytest --co | head',
+                'python3 -W -m pytest --co | head',
+                'python3 -uW -m pytest --co | head',
+                'python3 -uc "print(1)" -m pytest --co | head',
+                'python3 -m ctest -N | head',
+                'ctest -N | grep foo && pytest | tail'):
+            with self.subTest(cmd=cmd):
+                _, err, code = self.bash(cmd)
+                self.assertEqual(code, 2, err)
+                self.assertIn('AK-test-exit', err)
+                self.assertNotIn('itself failed', err)
+
+    def test_test_exit_pytest_alias_when_configured(self):
+        self.policy(test_tools=r'py\.test')
+        self.start()
+        for tool in ('py.test', 'python3 -m py.test', 'python3 -uB -m py.test'):
+            self.assertEqual(self.bash(tool + ' --co | head')[2], 0)
+            _, err, code = self.bash(tool + ' | head')
+            self.assertEqual(code, 2, err)
+            self.assertIn('AK-test-exit', err)
+            self.assertNotIn('itself failed', err)
+
     def test_a_script_quoting_an_internal_path_is_not_writing_it(self):
         self.start()
         state = '~/.agent-kit/state/journal'
