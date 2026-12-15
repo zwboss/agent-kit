@@ -13,7 +13,7 @@ is registered, else governance. Everything it needs is put into one inbox item, 
 The journal seat tidies memory itself (every window's and the global facts) and briefs the user; what is
 governance's (norms, rules, the registry, the policy) it hands over with `agent-kit propose`.
 Seats see their own to-do changes on their next message. The rule self-test and the weekly digest run too,
-and the journal's page for each finished day (see journal). Verify commands run only when the user approved them.
+and the journal's page for each finished day (see journal). Verify commands use the shared to-do approval policy.
 """
 import hashlib
 import json
@@ -26,7 +26,7 @@ from . import activity, config, govern, journal, memory, norms, rules, seats, se
 from .i18n import t
 
 
-def store_findings(d, label):
+def store_findings(d, label, verify_audit=None):
     lines = []
     memory.index(d)
     errors, warnings = memory.lint(d)
@@ -35,10 +35,14 @@ def store_findings(d, label):
     lines += [f'{label}: ' + t('memory.expired', f=p.name, date=date) for p, date in memory.expired(d)]
     seat = memory.seat_of_home(Path(d).parent) if not memory.is_global(d) else ''
     for p, cmd in memory.verify_commands(d):
-        if not todo.approved(cmd):
-            UNAPPROVED.append(dict(title=f'{label}/{p.name}', output=cmd[:200], cmd=cmd, state='unapproved', seat=seat))
+        title = f'{label}/{p.name}'
+        source = todo.approval_source(cmd)
+        if not source:
+            UNAPPROVED.append(dict(title=title, output=cmd[:200], cmd=cmd, state='unapproved', seat=seat))
             continue
         code, out = todo.run_verify(cmd, seat)
+        if verify_audit is not None:
+            verify_audit.append(dict(title=title, cmd=cmd, approval=source, code=code, seat=seat))
         if code != 0:
             lines.append(f'{label}: ' + t('memory.verify-failed', f=p.name, out=out[-150:]))
     return lines
@@ -219,7 +223,7 @@ def friction_summary(data, *, max_lines=6):
 FRICTION = {}
 
 
-def review():
+def review(verify_audit=None):
     out = {'norms': [], 'global': [], 'seats': [], 'promote': [], 'friction': [], 'lookback': [], 'inbox': []}
     if config.feature('norms'):
         out['norms'] += norms.problems(norms.global_file(), 'global')
@@ -234,7 +238,7 @@ def review():
                                 + ''.join(f"\n    + {x[:100]}" for x in added[:8]) + ''.join(f"\n    - {x[:100]}" for x in gone[:8]))
         store.write_json(store.state('norms-text-only.json'), {'norms': text_only})
     if config.feature('memory'):
-        out['global'] += store_findings(memory.global_dir(), 'global')
+        out['global'] += store_findings(memory.global_dir(), 'global', verify_audit)
         hits = rule_hits()
         for r in rules.global_rule_list():
             if getattr(r, 'unconfirmed', False):
@@ -249,7 +253,7 @@ def review():
         names = Counter()
         for d in memory.all_stores()[1:]:
             seat = memory.seat_of_home(d.parent)
-            out['seats'] += store_findings(d, seats.label(seat) if seat else d.parent.name)
+            out['seats'] += store_findings(d, seats.label(seat) if seat else d.parent.name, verify_audit)
             for row in memory.summary(d):
                 names[row['name']] += 1
         out['promote'] = [n for n, c in names.items() if c > 1]
@@ -504,7 +508,8 @@ def run(weekly_day=0):
     UNAPPROVED.clear()
     rows = todo.check_all() if config.feature('todo') else []
     govern.prune_inbox()
-    r = review()
+    memory_verify = []
+    r = review(memory_verify)
     rows += UNAPPROVED  # verify commands in memory wait for the same approval
     unapproved = [x for x in rows if x['state'] == 'unapproved']
     unapproved_id = ''
@@ -529,8 +534,8 @@ def run(weekly_day=0):
                         confirm_ids.append(cid)
     last = store.read_json(store.state('daily.json'), {})
     result = {'checked': store.now(), 'read_from_unix': LOOKBACK.get('until'), 'run': time.time(),
-              'todo': rows, 'selftest': fails, 'review': r, 'friction': FRICTION.get('data', {}),
-              'zero_hit_rules': FRICTION.get('zero_hit_rules', []),
+              'todo': rows, 'memory_verify': memory_verify, 'selftest': fails, 'review': r,
+              'friction': FRICTION.get('data', {}), 'zero_hit_rules': FRICTION.get('zero_hit_rules', []),
               'digest_unix': last.get('digest_unix', 0)}
     store.write_json(store.state('daily.json'), result)  # saved first: nothing below can lose today's results
     review_id = govern.add('daily-review', review_text(r), dedupe='daily-review')

@@ -13,6 +13,7 @@ from . import store, wildcards
 
 DEFAULT_POLICY = store.REPO / 'policy' / 'default.json'
 PACKS = store.REPO / 'policy' / 'packs'
+AUTO_APPROVE_READONLY_VERIFY = 'auto_approve_readonly_verify'
 RULE_ACTIONS = ('block', 'remind', 'trial', 'off')
 SCOPE_LISTS = ('seats', 'except_seats', 'tags', 'except_tags')
 RULE_SCOPE = SCOPE_LISTS + ('permission', 'min_tier')
@@ -282,10 +283,17 @@ def policy():
     override_ids = set()
     user = user_policy(user_file, warnings)
     validate_workflow_fields(user, warnings)
+    option = AUTO_APPROVE_READONLY_VERIFY
+    if option in user and type(user[option]) is not bool:
+        warnings.append(t('policy.bad-override', key=option, field=option, expected='bool'))
+        del user[option]
     for directory in pack_dirs(user.get('packs', merged.get('packs', [])), warnings):
         settings = directory / 'settings.json'
         try:
             values = decode_policy(settings.read_text())
+            if option in values:
+                warnings.append(t('policy.user-only', pack=directory.name, key=option))
+                del values[option]
             for field, expected in container_types.items():
                 if field in values and not isinstance(values[field], expected):
                     warnings.append(t('policy.bad-pack-field', pack=directory.name,

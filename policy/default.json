@@ -30,6 +30,7 @@
  "norms_clean_check": true,
  "test_tools": "pytest|unittest|jest|vitest|mocha|go test|cargo test|ctest|npm (?:run )?test|pnpm test|yarn test|make test",
  "read_commands_extra": [],
+ "auto_approve_readonly_verify": false,
  "patterns": {
   "diagram_words": "架构图|流程图|示意图|时序图|拓扑图|系统架构(?![\\s_：:—-]*(?:决策记录|说明|文档|指南|参考|手册|教程|规范|api\\b))|(?<![a-z0-9])(?:flow[ _-]?charts?|(?:sequence|architecture|class|network|component|deployment|state)[ _-]+diagrams?|(?:diagrams?|architecture)(?![\\s_.:—-]+(?:(?:decision|design)[\\s_.-]+)?(?:records?|reference|api|docs?|documentation|guides?|manuals?|tutorials?|spec(?:ifications?)?)(?![a-z0-9])))(?![a-z0-9])",
   "diagram_page_ok": [

@@ -9,10 +9,11 @@
 
 Done items are deleted, not ticked; history stays in git. Work for another seat goes through governance
 (`agent-kit propose --kind crossseat`), which writes it into that seat's file and tells the seat. The daily
-run executes a verify command only after the user approved that exact command (`agent-kit todo approve`):
-nothing runs unattended because it looks harmless.
+run requires approval of each exact command (`agent-kit todo approve`) by default. Users can opt into
+automatic approval of a restricted set of read-only checks.
 """
 import hashlib
+import os
 import re
 import subprocess
 import time
@@ -191,15 +192,32 @@ def add(seat, title, done_when):
     store.commit(f'todo: {f.parent.name} (added by governance)', 'governance', [f])
 
 
+def _command_digest(cmd):
+    return hashlib.sha1(cmd.strip().encode()).hexdigest()
+
+
+def approval_source(cmd):
+    """Prefer explicit approval even when the command also qualifies for automatic approval."""
+    digest = _command_digest(cmd)
+    settings = config.config()
+    if digest in (settings.get('approved_commands') or []):
+        return 'manual'
+    if digest in (settings.get('revoked_commands') or []):
+        return ''
+    if config.policy().get(config.AUTO_APPROVE_READONLY_VERIFY) is True and shell.safe_readonly_verify(cmd):
+        return 'auto_readonly'
+    return ''
+
+
 def approved(cmd):
-    """The user approved this exact command for the daily run."""
-    digest = hashlib.sha1(cmd.strip().encode()).hexdigest()
-    return digest in (config.config().get('approved_commands') or [])
+    return bool(approval_source(cmd))
 
 
 def approve(cmd):
-    digest = hashlib.sha1(cmd.strip().encode()).hexdigest()
+    digest = _command_digest(cmd)
     with store.update_json(store.path('config.json')) as c:
+        if digest in (c.get('revoked_commands') or []):
+            c['revoked_commands'] = [x for x in c['revoked_commands'] if x != digest]
         c.setdefault('approved_commands', [])
         if digest not in c['approved_commands']:
             c['approved_commands'].append(digest)
@@ -211,11 +229,18 @@ def list_id(cmds):
 
 
 def revoke(cmd):
-    digest = hashlib.sha1(cmd.strip().encode()).hexdigest()
+    """Keep a revoked read-only check pending even if automatic approval is enabled later."""
+    digest = _command_digest(cmd)
+    auto = config.policy().get(config.AUTO_APPROVE_READONLY_VERIFY) is True
     with store.update_json(store.path('config.json')) as c:
-        had = digest in (c.get('approved_commands') or [])
-        c['approved_commands'] = [x for x in c.get('approved_commands') or [] if x != digest]
-    return had
+        had_manual = digest in (c.get('approved_commands') or [])
+        if had_manual:
+            c['approved_commands'] = [x for x in c['approved_commands'] if x != digest]
+        revoked = c.get('revoked_commands') or []
+        if (auto or had_manual) and digest not in revoked and shell.safe_readonly_verify(cmd.strip()):
+            c['revoked_commands'] = [*revoked, digest]
+            return True
+    return had_manual
 
 
 def pending():
@@ -229,8 +254,10 @@ def pending():
                 out.append(it['verify'])
     for d in memory.all_stores():
         for _, cmd in memory.verify_commands(d):
-            if not approved(cmd) and cmd not in out:
-                out.append(cmd)
+            # Quoted memory fields can retain padding stripped by the to-do parser.
+            normalized = cmd.strip(' \t')
+            if not approved(cmd) and normalized not in out:
+                out.append(normalized)
     return out
 
 
@@ -253,14 +280,35 @@ def workdir(seat):
     return s.get('cwd') if s.get('cwd') and Path(s['cwd']).is_dir() else None
 
 
+def _verify_env():
+    env = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0'}
+    # Git diff can still refresh a stat-only change independently of optional locks.
+    # Git reads parameters from -c after the numbered settings, so append to both.
+    params = env.get('GIT_CONFIG_PARAMETERS', '')
+    override = "'diff.autoRefreshIndex'='false'"
+    env['GIT_CONFIG_PARAMETERS'] = f'{params} {override}' if params else override
+    try:
+        index = int(env.get('GIT_CONFIG_COUNT') or '0')
+    except ValueError:
+        index = -1  # let Git report malformed settings without breaking other checks
+    if index >= 0:
+        env['GIT_CONFIG_COUNT'] = str(index + 1)
+        env[f'GIT_CONFIG_KEY_{index}'] = 'diff.autoRefreshIndex'
+        env[f'GIT_CONFIG_VALUE_{index}'] = 'false'
+    return env
+
+
 def run_verify(cmd, seat):
     """(exit code, trimmed stdout) of an approved verify command, run in the seat's directory."""
     try:
-        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60, cwd=workdir(seat) if seat else None,
-                           stdin=subprocess.DEVNULL)
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, errors='replace', timeout=60,
+                           cwd=workdir(seat) if seat else None, stdin=subprocess.DEVNULL,
+                           env=_verify_env())
         return p.returncode, p.stdout.strip() or p.stderr.strip()[-200:]
     except subprocess.TimeoutExpired:
         return -1, '(timeout)'
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return -1, str(exc)[-200:]
 
 
 def check_all(seats=None):
@@ -287,12 +335,13 @@ def check_all(seats=None):
             elif it.get('verify') and not shell.is_command(it['verify']):
                 rows.append(dict(base, state='invalid', output=it['verify'][:200]))  # a sentence: never run
             elif it.get('verify'):
-                if not approved(it['verify']):
+                source = approval_source(it['verify'])
+                if not source:
                     rows.append(dict(base, state='unapproved', output=it['verify'][:200], cmd=it['verify']))
                     continue
                 code, out = run_verify(it['verify'], seat)
                 state = 'error' if code != 0 else 'open' if out == it.get('open_if', '') else 'changed'
-                rows.append(dict(base, state=state, output=out[-200:]))
+                rows.append(dict(base, state=state, output=out[-200:], approval=source, cmd=it['verify'], code=code))
             elif due is not None:
                 rows.append(dict(base, state='due' if due <= today else 'open', output=it['due']))
             elif not it.get('waiting') and time.time() - first > stale_days * 86400:

@@ -216,6 +216,8 @@ M = {
                                  'Skipped settings from {pack}/settings.json ({err}).'),
     'policy.bad-pack-field': ('已跳过 {pack}/settings.json 中的 {key}，该项应为 {expected}。',
                               'Skipped {key} in {pack}/settings.json (expected {expected}).'),
+    'policy.user-only': ('已忽略 {pack}/settings.json 中的 {key}。只有用户策略可以设置此项。',
+                         'Ignored {key} in {pack}/settings.json. Only the user policy can set this option.'),
     'policy.load-fallback': ('policy.json 读取失败（{err}）。回退到上次提交的对象，若无有效版本则使用内置默认值。',
                              'Could not read policy.json ({err}). Falling back to the last committed object or built-in defaults.'),
     'policy.bad-regex': ('策略项 {key} 无效（{err}），已回退到内置正则。',
@@ -228,7 +230,8 @@ M = {
                          'The parts of policy.json that constrain the governance seat itself (strict, governance_seat, permissions, inherit_dir_sessions, built-in rule switches) changed without the user\'s grant and were put back. To change them: after the user agrees, run agent-kit grant "<the user\'s words>".'),
     # daily / digest
     'daily.todo-changed': ('每日核对发现本窗口这些待办需要处理，请核对并更新：', 'The daily check flagged these to-dos for this seat. Review and update them.'),
-    'daily.unapproved': ('这些待办的核对命令不是只读的，需要用户同意后才自动执行（agent-kit todo pending 列出清单给用户看，同意后 agent-kit todo approve --pending <编号>）：', 'These verify commands are not read-only and run only after the user approves them (agent-kit todo pending lists them for the user; once they agree, agent-kit todo approve --pending <id>):'),
+    'daily.unapproved': ('以下核对命令需要用户批准。用 agent-kit todo pending 向用户展示清单，获得同意后运行 agent-kit todo approve --pending <编号>。',
+                         'These verify commands require user approval. Show the list with agent-kit todo pending and run agent-kit todo approve --pending <id> once the user agrees.'),
     'daily.selfcheck': ('规则自检失败（规则可能已经不起作用），马上处理：', 'Rule self-test failed (a rule may no longer work); handle it now:'),
     'daily.summary': ('每日核对完成：待办变化 {todo} 件，记忆问题 {memory} 处，自检失败 {fails} 条。', 'Daily run done: {todo} to-do changes, {memory} memory findings, {fails} self-test failures.'),
     'digest.title': ('# 每周简报 {date}（请转告用户）', '# Weekly digest {date} (relay it to the user)'),

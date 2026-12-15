@@ -31,7 +31,7 @@ LEAVES = {
 }
 PROTECTED_KEYS = ('strict', 'strict_scope', 'governance_seat', 'permissions', 'inherit_dir_sessions', 'confirm_new_rules',
                   'features', 'ephemeral_env', 'ephemeral_paths', 'read_commands_extra', 'scope_extra', 'delete_extra',
-                  'governance_files_extra')
+                  'governance_files_extra', config.AUTO_APPROVE_READONLY_VERIFY)
 
 
 # ------------------------------------------------------------ inbox
@@ -847,7 +847,7 @@ def confirm_needed(path):
 
 
 def protected_part(pol):
-    out = {k: pol.get(k) for k in PROTECTED_KEYS}
+    out = {k: pol[k] for k in PROTECTED_KEYS if k in pol}
     overrides = pol.get('rule_overrides')
     out['builtin_overrides'] = {k: v for k, v in overrides.items() if k.startswith('AK-')} if isinstance(overrides, dict) else {}
     return out
@@ -871,7 +871,9 @@ def guard_policy_write(path, before=None):
     except ValueError:
         old = config.committed_policy()
     msgs = []
-    if protected_part(new) != protected_part(old) and not granted():
+    # JSON distinguishes booleans from numbers even when Python considers them equal.
+    changed = json.dumps(protected_part(new), sort_keys=True) != json.dumps(protected_part(old), sort_keys=True)
+    if changed and not granted():
         for k in PROTECTED_KEYS:
             if k in old:
                 new[k] = old[k]

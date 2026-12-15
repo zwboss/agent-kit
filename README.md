@@ -15,7 +15,7 @@ Codex and Antigravity, with one shared memory.
   secrets, where it came from and *what would make it wrong*), indexed and committed to git. agent-kit
   replaces the harnesses' own memory (it switches off Claude Code's auto memory, with your yes, and puts it
   back on uninstall), so there is one memory, not two.
-- **To-dos** say how to tell they are done (a command you approved, a date, or "waiting for the user") and
+- **To-dos** say how to tell they are done (an approved command, a date, or "waiting for the user") and
   are checked every day. If `due:` is later than the day after tomorrow, use `after: <dependency>` or
   `waiting: user` to say what the item is waiting for. Start promised work this turn when possible and
   set up a background wait for pending results. Record a to-do when the work has to be deferred.
@@ -133,7 +133,7 @@ same command: keep a profile directory with your `policy.json`, `config.json` an
 | `adopt` key | What happens at install | At uninstall |
 |---|---|---|
 | `hooks` | Claude hook commands containing these strings come out of settings.json in the same write that puts agent-kit's in: no window is ever without hooks, none runs both | they go back |
-| `todos` | a to-do file with one `## <window>` section per window is split into the windows' to-dos (an unknown section goes to governance); verify commands wait for one approval by the user | the windows' files stay in the data directory |
+| `todos` | The importer splits to-dos by `## <window>` and sends unknown sections to governance. Each `verify` command needs manual approval by default. Enabling `auto_approve_readonly_verify` allows automatic approval for checks that pass the static read-only test. | the windows' files stay in the data directory |
 | `jobs` | `launchd:<label>` or `systemd:<unit>` scheduled jobs the daily run replaces are stopped | started again |
 | `checks` | commands the daily run executes as self-checks; a failure lands in the governance inbox with the lines that do not say OK, the whole output kept in a file | – |
 | `acceptance` | commands run right after the install; if one fails, the install is undone at once | – |
@@ -308,6 +308,14 @@ their contents, and `*` matches within a single path component. Work windows can
 files and edit other files in the same repository. The protection covers writes, moves and deletes,
 including deletions allowed by `delete_extra`. Request changes with `agent-kit propose` and see the
 configured paths and patterns in `agent-kit doctor`, `agent-kit seat list`, and the session duty summary.
+
+**Daily verification.** By default, each `verify` command in a to-do or memory note needs manual approval.
+With a user grant, set `"auto_approve_readonly_verify": true` in `policy.json` to allow a restricted set
+of static checks such as `test -f ready` and `git status --short`. Use this only where you trust the
+executables on `PATH` and local tool configuration. Packs cannot set this option, and `read_commands_extra`
+cannot extend it. Other commands stay in `agent-kit todo pending`. In `state/daily.json`, the `todo` and
+`memory_verify` rows record `manual` or `auto_readonly` for each execution. Manual approval takes precedence.
+`agent-kit todo revoke "<command>"` blocks automatic approval for that exact command until you approve it again.
 
 **The governance inbox.** Code files anything that needs judgment: new windows, proposed rules,
 reported errors, reverts, retractions, failed self-tests, work for another window, rules and verify commands waiting for your OK,

@@ -875,10 +875,214 @@ def literal_pipe_input(c):
 
 def read_only(cmd, extra=()):
     """True when every simple command only reads and nothing is redirected into a file. Anything it cannot
-    parse counts as not read-only. This is a judgment for interactive checks only: nothing is ever run
-    unattended because it looks read-only (verify commands need the user's approval)."""
+    parse counts as not read-only. This judgment is for interactive checks only."""
     cs = commands(cmd)
     return all(simple_read_only(c, extra) for c in cs)
+
+
+# Unattended checks have their own fixed command set, independent of interactive policy.
+SAFE_READONLY_VERIFY_COMMANDS = frozenset('''
+ls cat head tail grep egrep fgrep rg wc sort uniq cut tr pwd echo printf date which file stat du df jq tree
+basename dirname true false test [ cd diff cmp column nl tac realpath readlink ps uname whoami id hostname
+type fold paste comm expand unexpand rev seq shasum sha1sum sha224sum sha256sum sha384sum sha512sum md5
+md5sum cksum sum b2sum b3sum xxhsum crc32 hexdump od strings nm otool uptime nproc sw_vers arch groups
+tty getconf look zcat gzcat bzcat xzcat zstdcat zgrep git
+'''.split())
+_VERIFY_GIT = frozenset('''
+status log diff show branch rev-parse ls-files blame grep describe rev-list cat-file shortlog reflog
+ls-tree merge-base tag name-rev worktree stash version
+'''.split())
+_VERIFY_REDIRECTS = {('2>', '/dev/null'), ('2>&', '1'), ('>', '/dev/null'), ('1>', '/dev/null')}
+_VERIFY_SEPARATORS = {'|', '&&', '||', ';'}
+
+
+def _verify_git_listing(sub, args):
+    """Require explicit list mode before accepting a name as a pattern."""
+    listing = False
+    required = {'--sort', '--format', '--points-at'}
+    refs = {'--contains', '--no-contains', '--merged', '--no-merged'}
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg in ('-l', '--list'):
+            listing = True
+        elif arg == '--':
+            return listing
+        elif not arg.startswith('-'):
+            if not listing:
+                return False
+        elif sub == 'tag':
+            if not re.fullmatch(r'-n[0-9]*', arg):
+                return False
+        elif re.fullmatch(r'-[arvl]+', arg):
+            listing = listing or 'l' in arg
+        elif arg in ('--all', '--remotes', '--verbose', '--show-current', '--no-color', '--no-column'):
+            continue
+        elif arg in required or arg in refs:
+            if i < len(args) and args[i] and not args[i].startswith('-'):
+                i += 1
+            elif arg in required:
+                return False
+        elif arg.partition('=')[0] not in required | refs | {'--color', '--column'}:
+            return False
+    return True
+
+
+def _blocked_verify_option(arg, blocked):
+    """Include abbreviated long options accepted by some argument parsers."""
+    if not arg.startswith('--'):
+        return False
+    option = arg.partition('=')[0]
+    return arg.startswith(blocked) or (len(option) > 2 and any(flag.startswith(option) for flag in blocked))
+
+
+def _verify_git(args):
+    blocked = ('--textconv', '--ext-diff', '--output', '--open-files-in-pager', '--paginate', '--filters', '--help')
+    if any('ext::' in a.lower() or a.startswith('-O') or _blocked_verify_option(a, blocked) for a in args):
+        return False
+    i = 0
+    while i < len(args) and args[i].startswith('-'):
+        if args[i] == '-C' and i + 1 < len(args) and args[i + 1] not in ('', '-h'):
+            i += 2
+        elif args[i] in ('--no-pager', '-P'):
+            i += 1
+        else:
+            return False
+    if i == len(args) or args[i] not in _VERIFY_GIT:
+        return False
+    sub, rest = args[i], args[i + 1:]
+    for arg in rest:
+        if arg == '--':
+            break
+        if arg == '-h':
+            return False
+    if sub in ('branch', 'tag'):
+        return _verify_git_listing(sub, rest)
+    if sub == 'worktree':
+        return rest[:1] == ['list']
+    if sub == 'stash':
+        return rest[:1] in (['list'], ['show'])
+    if sub == 'reflog':
+        return not {'expire', 'delete', 'drop', 'write'}.intersection(rest)
+    if sub == 'grep':
+        return not any(re.match(r'-[^-]*O', a) for a in rest)
+    return True
+
+
+def _verify_uniq(args):
+    """The first operand is input. Any further operand can be an output path."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == '--':
+            return len(args) - i <= 1
+        if arg == '-' or not arg.startswith('-'):
+            return i == len(args)
+        if re.fullmatch(r'-[cdiuzD]*[fsw]|--(?:skip-fields|skip-chars|check-chars)', arg):
+            if i == len(args) or not re.fullmatch(r'[0-9]+', args[i]):
+                return False
+            i += 1
+    return True
+
+
+_VERIFY_BLOCKED_FLAGS = {
+    'tail': ('fF', ('--follow',)),
+    'rg': ('', ('--pre', '--hostname-bin')),
+    'sort': ('o', ('--output', '--compress-program')),
+    'file': ('C', ('--compile',)),
+    'tree': ('o', ('--output',)),
+    'date': ('s', ('--set',)),
+    'hostname': ('Fb', ('--file', '--boot')),
+    'diff': ('l', ('--paginate',)),
+    'printf': ('v', ()),
+    'zstdcat': ('o', ('--output',)),
+    'nm': ('', ('--plugin',)),
+    'strings': ('', ('--plugin',)),
+}
+
+# Immediately after a value-taking option, "--" may be its value. Only trust
+# the marker after an operand or a known group of switches that take no value.
+_VERIFY_SWITCHES = {
+    'tail': 'qv', 'rg': 'nqiIlLuvwsF', 'sort': 'ubdfinr', 'file': 'bikLr',
+    'tree': 'adflp', 'date': 'uR', 'hostname': 'adfis', 'diff': 'qruw',
+}
+
+
+def _verify_args(name, args):
+    if name == 'git':
+        return _verify_git(args)
+    if name == 'uniq':
+        return _verify_uniq(args)
+    if name == 'arch':
+        return not args  # some implementations run the supplied command
+    if name not in _VERIFY_BLOCKED_FLAGS:
+        return True
+    short, long = _VERIFY_BLOCKED_FLAGS[name]
+    options = True
+    for i, arg in enumerate(args):
+        if options and arg == '--':
+            if i and args[i - 1].startswith('-') and not set(args[i - 1][1:]) <= set(_VERIFY_SWITCHES.get(name, '')):
+                return False
+            options = False
+        elif options and arg.startswith('--'):
+            if _blocked_verify_option(arg, long):
+                return False
+        elif options and arg.startswith('-') and arg != '-':
+            if any(flag in arg[1:] for flag in short):
+                return False
+        elif name == 'hostname':
+            return False
+        elif name == 'date' and not arg.startswith(('+', '-')):
+            if not (options and i and args[i - 1] in ('-r', '--reference', '-d', '--date')):
+                return False  # a positional time can set the clock
+        elif name == 'tail' and options and re.fullmatch(r'\+[0-9]+[a-zA-Z]*[fF]', arg):
+            return False
+    return True
+
+
+def _verify_simple_command(c, first):
+    if not c.argv or c.opaque or c.bodies or c.name not in SAFE_READONLY_VERIFY_COMMANDS:
+        return False
+    if c.original != c.argv and not (first == '!' and c.original == ['!', *c.argv]):
+        return False
+    prog = c.argv[0]
+    if '/' in prog and prog not in (f'/bin/{c.name}', f'/usr/bin/{c.name}'):
+        return False
+    if any((op, target) not in _VERIFY_REDIRECTS or getattr(target, 'process', False)
+           for op, target in c.redirects):
+        return False
+    return _verify_args(c.name, c.argv[1:])
+
+
+def safe_readonly_verify(cmd):
+    """Accept only static, simple commands suitable for opt-in unattended verification."""
+    if not isinstance(cmd, str) or not cmd.strip() or any(ch in cmd for ch in ('\n', '\r', '\0', '$', '`', '<(', '>(')):
+        return False
+    try:
+        tokens, substitutions, bodies = _lex(cmd)
+    except ValueError:
+        return False
+    if substitutions or bodies:
+        return False
+    # Keep the raw start of each segment. A quoted "!" is a command, not negation.
+    starts = [0]
+    for i, token in enumerate(tokens):
+        word = token.value
+        if token.operator:
+            if word in _VERIFY_SEPARATORS:
+                starts.append(i + 1)
+            elif word not in ('>', '>&'):
+                return False
+        elif word in ('((', '[['):
+            return False
+        elif word != '[' and any(ch in '*?[{' and not quoted for ch, quoted in zip(word, word.quoted)):
+            return False  # expansion could introduce options or additional operands
+    parsed = commands(cmd, descend=False)
+    if len(parsed) != len(starts):
+        return False  # the general parser skips empty segments
+    return all(_verify_simple_command(c, cmd[tokens[i].start:tokens[i].end]) for c, i in zip(parsed, starts))
 
 
 # ------------------------------------------------------------------ what a command does
