@@ -4628,9 +4628,20 @@ class Core(Home):
                                           harness='antigravity', session_id=sid)
                 self.assertEqual(blocks, [], f'should allow {target}')
 
-            # Blocked: <sid>/ root files, logs, sibling prefix scratch-evil, and another session's scratch/.
+            # Root artifacts are writable without becoming scratch space or a directory grant.
+            agy_ctx = {'seat': 'name:worker', 'harness': 'antigravity', 'session': sid}
+            notes = cli_brain / sid / 'notes.md'
+            blocks, _, _ = hook.judge('name:worker', str(self.project), write=str(notes),
+                                      harness='antigravity', session_id=sid)
+            self.assertEqual(blocks, [])
+            for path in (notes.parent, notes):
+                self.assertFalse(builtin.under(path, builtin.antigravity_scratch_dirs(agy_ctx)))
+                self.assertFalse(builtin.under(path, builtin.scope_allowed(agy_ctx)))
+                self.assertFalse(journal.temporary(path, str(self.project), agy_ctx))
+
+            # Blocked: hidden files, logs, sibling prefix scratch-evil, and another session's scratch/.
             for denied_path in (
-                cli_brain / sid / 'notes.md',
+                cli_brain / sid / '.hidden',
                 cli_brain / sid / '.system_generated' / 'logs' / 'transcript.jsonl',
                 cli_brain / sid / 'scratch-evil' / 'x.py',
                 cli_brain / 'other-session-999' / 'scratch' / 'x.py',
@@ -4638,6 +4649,7 @@ class Core(Home):
                 blocks, _, _ = hook.judge('name:worker', str(self.project), write=str(denied_path),
                                           harness='antigravity', session_id=sid)
                 self.assertTrue(any(r == 'AK-seat-scope' for r, _ in blocks), f'must block {denied_path}')
+                self.assertNotIn('itself failed', str(blocks))
 
             # Blocked: non-antigravity harness or invalid/traversal session IDs.
             blocks_claude, _, _ = hook.judge('name:worker', str(self.project),
@@ -4647,7 +4659,7 @@ class Core(Home):
             for bad_sid in ('', '../escape', 'a/b', 'bad sid'):
                 self.assertEqual(builtin.antigravity_scratch_dirs({'harness': 'antigravity', 'session': bad_sid}), [])
 
-            # Subagent: allows <agent_id>/scratch/ when agent_id matches ^[A-Za-z0-9_-]+$; blocks root & bad agent_id.
+            # Subagent: add scratch/ only for a valid agent_id.
             sub_ctx = {'harness': 'antigravity', 'session': sid, 'is_subagent': True, 'agent_id': sub_id}
             sub_dirs = builtin.antigravity_scratch_dirs(sub_ctx)
             self.assertIn(str(cli_brain / sub_id / 'scratch') + '/', sub_dirs)
@@ -4669,10 +4681,214 @@ class Core(Home):
             (cli_brain / sid / 'scratch').unlink()
 
             # journal.temporary recognizes session's Antigravity scratch/ (and not root or other session).
-            agy_ctx = {'harness': 'antigravity', 'session': sid}
             self.assertTrue(journal.temporary(cli_brain / sid / 'scratch' / 'tmp.py', str(self.project), agy_ctx))
-            self.assertFalse(journal.temporary(cli_brain / sid / 'notes.md', str(self.project), agy_ctx))
             self.assertFalse(journal.temporary(cli_brain / 'other' / 'scratch' / 'tmp.py', str(self.project), agy_ctx))
+
+    def assert_artifact_scope(self, result, allowed):
+        blocks, reminders, _ = result
+        for _, message in blocks + reminders:
+            for failure in ('itself failed', 'failed during evaluation', '本身发生故障', '执行失败'):
+                self.assertNotIn(failure, message)
+        if allowed:
+            self.assertEqual(blocks, [])
+        else:
+            self.assertIn('AK-seat-scope', dict(blocks), blocks)
+
+    def test_antigravity_session_artifact_literal_brackets(self):
+        from agentkit import hook, seats
+
+        self.policy(scope_temp=[])
+        seats.set_governance('name:control')
+        sid = 'sess-1'
+        seats.admit('name:worker', scope_=[str(self.project)], session_id=sid)
+        app = self.tmp / 'Workspace [local]'
+        os.environ['ANTIGRAVITY_APP_DATA_DIR'] = str(app)
+        base = app / 'brain' / sid
+
+        def check(allowed, **tool):
+            with self.subTest(**tool):
+                result = hook.judge('name:worker', str(self.project), harness='antigravity', session_id=sid, **tool)
+                self.assert_artifact_scope(result, allowed)
+
+        for name in ('report.md', '*.md', 'a?', 'a[1]'):
+            path = base / name
+            check(name == 'report.md', write=str(path))
+            check(name == 'report.md', command=f'printf ok > "{path}"')
+        check(False, command=f'rm -rf "{base}"/*')
+        check(False, command=f'rm -rf "{base}/*"')
+        # Only the bracket expression in the parent is unquoted.
+        check(False, command=f'printf ok > "{self.tmp}/Workspace "[local]/brain/{sid}/report.md')
+
+    def test_antigravity_session_root_artifacts_scope(self):
+        from agentkit import adapters, builtin, hook, journal, rules, seats
+
+        self.policy(scope_temp=[])  # The test HOME itself lives under the system temp directory.
+        seats.set_governance('name:control')
+        sid, aid = 'sess-abc_123', 'sub-agent_9'
+        seats.admit('name:worker', scope_=[str(self.project)], session_id=sid)
+        app = self.tmp / 'custom-app'
+        os.environ['ANTIGRAVITY_APP_DATA_DIR'] = str(app)
+        cli = Path.home() / '.gemini' / 'antigravity-cli' / 'brain'
+        desktop = Path.home() / '.gemini' / 'antigravity' / 'brain'
+        base = cli / sid
+        other = cli / 'other-session-999'
+        cwd = str(self.project)
+
+        def check(path, allowed, *, command=None, seat='name:worker', **identity):
+            # Exercise the same normalization and rules as judge(), including subagent identity.
+            event = dict({'cwd': cwd, 'session': sid, 'harness': 'antigravity'}, **identity)
+            events = [builtin.sh(command, **event)] if command else [
+                builtin.write(str(path), **event), builtin.sh(f'printf ok > "{path}"', **event)]
+            for e in events:
+                with self.subTest(path=path, tool=e['tool'], seat=seat, identity=identity):
+                    adapters.normalize(e)
+                    ctx = hook.context(e, {'seat': seat, 'project': cwd}, resolve_identity=False)
+                    self.assert_artifact_scope(rules.run(e, ctx), allowed)
+
+        ctx = {'seat': 'name:worker', 'harness': 'antigravity', 'session': sid}
+        for root in (cli, desktop, app / 'brain'):
+            self.assertFalse(root.exists())
+            for name in ('report.md', 'chart.png'):
+                check(root / sid / name, True)
+            self.assertFalse(builtin.under(root / sid, builtin.scope_allowed(ctx)))
+            self.assertFalse(builtin.under(root / sid, builtin.antigravity_scratch_dirs(ctx)))
+            self.assertFalse(journal.temporary(root / sid, cwd, ctx))
+
+        report = base / 'report.md'
+        for ident in (sid, aid):
+            check(cli / ident / 'report.md', True, is_subagent=True, agent_id=aid)
+        check(cli / aid / 'report.md', False)
+        for harness in ('claude', 'codex'):
+            check(report, False, harness=harness)
+        for bad in ('../escape', 'a/b', '', 'bad sid', 'bad\n'):
+            check(cli / bad / 'report.md', False, session=bad)
+            check(cli / aid / 'report.md', False, session=bad, is_subagent=True, agent_id=aid)
+            check(cli / bad / 'report.md', False, is_subagent=True, agent_id=bad)
+
+        (base / 'sub').mkdir(parents=True)
+        report.touch()
+        check(report, True)
+        check('report.md', True, cwd=str(base))
+        check('.secret', False, cwd=str(base))
+
+        reader = 'name:reader'
+        reader_sid = 'reader-1'
+        seats.admit(reader, tags_=['readonly'], scope_=[], session_id=reader_sid)
+        reader_base = cli / reader_sid
+        check(reader_base / 'report.md', True, seat=reader, session=reader_sid)
+        for path in (self.project / 'report.md', reader_base / '.secret', reader_base / 'sub/file.md'):
+            check(path, False, seat=reader, session=reader_sid)
+
+        src_dir = self.project / 'images'
+        src_dir.mkdir()
+        src_file = src_dir / 'chart.png'
+        src_file.touch()
+        outside = self.other('outside')
+        (outside / 'file').touch()
+        for seat, session, dest in (('name:worker', sid, base), (reader, reader_sid, reader_base)):
+            new = dest / 'new_sub'
+            self.assertFalse(new.exists())
+            for command in (
+                f'mkdir "{new}"', f'mkdir -p "{new}"', f'mkdir "{new}/"', f'rmdir "{new}"',
+                f'install -d "{new}"', f'install -vd "{new}"', f'install --directory "{new}"',
+                f'cp -r "{src_dir}" "{new}"', f'cp -R "{src_dir}" "{new}"', f'cp -a "{src_dir}" "{new}"',
+                f'cp -pR "{src_file}" "{new}"', f'cp --recursive "{src_file}" "{new}"',
+                f'cp --archive "{src_file}" "{new}"', f'cp "{src_dir}" "{new}"',
+                f'cp -s "{src_file}" "{new}"', f'cp --symbolic-link "{src_file}" "{new}"',
+                f'cp "{src_dir}/missing/" "{new}"', f'mv "{src_dir}" "{new}"',
+                f'rsync -a "{src_dir}/" "{new}"', f'ln -s "{outside}/file" "{dest}/new_link.md"',
+                f'rm -rf "{new}"', f'rm -r "{dest}/report.md"', f'rm -d "{new}"',
+                f'rm --dir "{new}"', f'rm --recursive "{new}"',
+                f'cp "{src_file}" "{new}/"', f'touch "{new}/"', f'printf ok > "{new}/"',
+                f'custom-tool "{new}/"', f'gtar -xf archive.tar -C "{new}"',
+                f'tar -xf archive.tar -C "{new}"', f'unzip archive.zip -d "{new}"',
+                f'7z x archive.7z -o"{new}"', f'git worktree add "{new}"',
+            ):
+                check(dest, False, command=command, seat=seat, session=session)
+            for command in (
+                f'cp "{src_file}" "{dest}/chart.png"', f'touch "{dest}/report.md"',
+                f'install -m 644 "{src_file}" "{dest}/chart.png"', f'mkdir -p "{dest}/scratch/out"',
+                f'rm "{dest}/report.md"', f'printf ok > "{dest}/report.md"',
+                f'cp -- -r "{dest}/chart.png"', f'printf "%s" "data/" > "{dest}/report.md"',
+            ):
+                check(dest, True, command=command, seat=seat, session=session)
+
+        check(report, True, command=f'mv "{src_file}" "{base}/chart.png"')
+        check(report, True, command=f'touch "{src_dir}/" "{report}"')
+        check(report, True, command=f'mkdir -p "{self.project}/out" && touch "{report}"')
+        check(report, True, command=f'7z x archive.7z -o"{self.project}/out"')
+        check(report, False, command=f'mkdir -p "{self.project}/out" "{base}/new_sub"')
+        for name in ('.system_generated/logs/transcript.jsonl', '.system_generated', 'sub/file.md',
+                     'artifacts/chart.png', '.secret', '.env', '.hidden.md', 'sub', '*', '*.md', 'a?', 'a[1]'):
+            check(base / name, False)
+        check(other / 'report.md', False)
+        check(base, False)
+        for operand in (f'"{base}"', f'"{base}/"', f'"{base}/sub"', f'"{base}"/*', f'"{base}"/*.md', f'"{base}/*"'):
+            check(base, False, command=f'rm -rf {operand}')
+
+        other.mkdir()
+        (other / 'report.md').touch()
+        link = base / 'link.md'
+        for target in (outside / 'file', other / 'report.md', report, base / 'missing.md', link):
+            with self.subTest(target=target):
+                link.symlink_to(target)
+                check(link, False)
+                link.unlink()
+        desktop.parent.mkdir(parents=True)
+        desktop.symlink_to(outside)
+        check(desktop / sid / 'report.md', False)
+        (app / 'brain').mkdir(parents=True)
+        linked = app / 'brain' / sid
+        for target in (outside, other):
+            linked.symlink_to(target)
+            check(linked / 'report.md', False)
+            linked.unlink()
+
+        # With a separate deletion grant, rm operands go through removal_targets().
+        self.policy(delete_extra=[str(outside)])
+        check(report, False, command=f'rm -rf "{report}"')
+        check(report, False, command=f'rm "{report}/"')
+        check(report, True, command=f'rm -- "{report}"')
+
+        # The artifact exception cannot override another seat's registered business scope.
+        seats.admit('name:lead', lead=True)
+        seats.move('name:worker', 'name:lead')
+        check(report, True)
+        seats.admit('name:other', scope_=[str(base)])
+        check(report, False)
+
+    def test_antigravity_session_artifact_paths(self):
+        from agentkit import builtin, shell
+
+        ctx = {'harness': 'antigravity', 'session': 'sess-1'}
+        ids = builtin._antigravity_session_ids
+        self.assertEqual(ids(None), [])
+        self.assertEqual(ids(dict(ctx, agent_id='child')), ['sess-1'])
+        self.assertEqual(ids(dict(ctx, is_subagent=True, agent_id='sess-1')), ['sess-1'])
+        self.assertEqual(ids(dict(ctx, is_subagent=True, agent_id='../escape')), ['sess-1'])
+        self.assertEqual(ids(dict(ctx, is_subagent=True, agent_id='child')), ['sess-1', 'child'])
+        for bad in (123, True, None):
+            self.assertEqual(ids(dict(ctx, session=bad, is_subagent=True, agent_id='child')), [])
+            self.assertEqual(ids(dict(ctx, is_subagent=True, agent_id=bad)), ['sess-1'])
+
+        env = {'ANTIGRAVITY_APP_DATA_DIR': str(self.tmp), 'NAME': 'report.md', 'DIR': 'sub/'}
+        base = self.tmp / 'brain' / ctx['session']
+        report = base / 'report.md'
+        resolved = str(report.resolve())
+        artifact = builtin._is_antigravity_session_artifact
+        for path in (report, 'report.md', '$NAME', '${NAME}', '~/.gemini/antigravity/brain/sess-1/report.md',
+                     shell.ShellPath(resolved, None)):
+            self.assertTrue(artifact(path, ctx, cwd=base, env=env), path)
+        for path in ('', 'sub/', '$DIR', '$MISSING', '${MISSING}', shell.ShellPath(resolved, '*.md'),
+                     shell.ShellPath(resolved, None, ''), shell.ShellPath(resolved, None, resolved + '/'),
+                     shell.ShellPath(resolved + '/', None)):
+            self.assertFalse(artifact(path, ctx, cwd=base, env=env), path)
+
+        app = self.tmp / 'Workspace [local]'
+        path = str(app / 'brain' / ctx['session'] / 'report.md')
+        env = {'ANTIGRAVITY_APP_DATA_DIR': str(app)}
+        self.assertTrue(artifact(shell.ShellWord(path), ctx, env=env))
+        self.assertFalse(artifact(shell.ShellWord(path, (False,) * len(path)), ctx, env=env))
 
     def test_messages_exist(self):
         import re

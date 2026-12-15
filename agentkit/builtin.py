@@ -720,6 +720,20 @@ def _antigravity_brain_roots(env=None):
     return roots
 
 
+def _antigravity_session_ids(ctx):
+    if not isinstance(ctx, dict) or ctx.get('harness') != 'antigravity':
+        return []
+    sid = ctx.get('session')
+    if not isinstance(sid, str) or not SAFE_SESSION_ID.fullmatch(sid):
+        return []
+    ids = [sid]
+    if ctx.get('is_subagent'):
+        aid = ctx.get('agent_id')
+        if isinstance(aid, str) and aid != sid and SAFE_SESSION_ID.fullmatch(aid):
+            ids.append(aid)
+    return ids
+
+
 def antigravity_scratch_dirs(ctx, *, env=None):
     """Dynamic per-session Antigravity scratch/ allowlist (never added to static scope_temp).
 
@@ -728,16 +742,9 @@ def antigravity_scratch_dirs(ctx, *, env=None):
     2. Only <brain_root>/<sid>/scratch/ (never <brain_root>/<sid>/ root, protecting logs).
     3. When is_subagent and agent_id matches ^[A-Za-z0-9_-]+$, also allows <brain_root>/<agent_id>/scratch/.
     """
-    if not isinstance(ctx, dict) or ctx.get('harness') != 'antigravity':
+    ids = _antigravity_session_ids(ctx)
+    if not ids:
         return []
-    sid = str(ctx.get('session') or '')
-    if not SAFE_SESSION_ID.fullmatch(sid):
-        return []
-    ids = [sid]
-    if ctx.get('is_subagent'):
-        aid = str(ctx.get('agent_id') or '')
-        if aid and aid != sid and SAFE_SESSION_ID.fullmatch(aid):
-            ids.append(aid)
     out = []
     for root in _antigravity_brain_roots(env=env):
         for ident in ids:
@@ -747,6 +754,56 @@ def antigravity_scratch_dirs(ctx, *, env=None):
                 continue
             out.append(str(scratch) + '/')
     return out
+
+
+def _is_antigravity_session_artifact(path, ctx, *, cwd='', env=None):
+    """Allow a direct, visible file without granting the session tree or marking it temporary."""
+    ids = _antigravity_session_ids(ctx)
+    if not ids or not path:
+        return False
+    # Only shell operands carry glob syntax. A literal app directory may contain brackets.
+    if isinstance(path, shell.ShellPath) and path.pattern:
+        return False
+    if isinstance(path, shell.ShellWord) and path.first_glob() is not None:
+        return False
+    separators = ('/', os.sep)
+    if isinstance(path, shell.ShellPath):
+        raw_target = str(path)
+        raw_entry = getattr(path, 'entry', raw_target)
+        if not raw_target or not raw_entry or raw_target.endswith(separators) or str(raw_entry).endswith(separators):
+            return False
+        target, entry = Path(raw_target), Path(raw_entry)
+    else:
+        raw = str(path)
+        if not raw or raw.endswith(separators):
+            return False
+        expanded = shell.expand_variables(os.path.expanduser(raw), os.environ if env is None else env)
+        if not expanded or expanded.endswith(separators) or shell.VARIABLE.search(expanded):
+            return False
+        if not os.path.isabs(expanded):
+            expanded = os.path.join(cwd or os.getcwd(), expanded)
+        target = Path(shell.resolve_path(expanded))
+        entry = Path(shell.resolve_entry(expanded))
+
+    if entry != target or entry.is_symlink() or target.is_symlink() or entry.is_dir() or target.is_dir():
+        return False
+    name = entry.name
+    if not name or name.startswith('.') or wildcards.has_magic(name) or wildcards.has_magic(target.name):
+        return False
+    for root in _antigravity_brain_roots(env=env):
+        if root.is_symlink():
+            continue
+        root_real = Path(shell.resolve_path(root))
+        for ident in ids:
+            base = root / ident
+            if base.is_symlink():
+                continue
+            base_real = Path(shell.resolve_path(base))
+            if base_real != root_real / ident or base_real.is_symlink():
+                continue
+            if entry.parent == base_real and target.parent == base_real:
+                return True
+    return False
 
 
 def scope_allowed(ctx):
@@ -788,7 +845,37 @@ def scope_targets(c, here, *, extended=False):
         if a[:1] == ['start'] and not ({'--readonly', 'review', 'gemini'} & set(a)) and '--cwd' in a[:-1]:
             return [shell.absolute(a[a.index('--cwd') + 1], here)] + shell.redirect_targets(c, here), []
         return shell.redirect_targets(c, here), []
-    return shell.touched(c, here, extended=extended)
+    sure, named = shell.touched(c, here, extended=extended)
+    if c.name == '7z' and len(c.argv) > 1 and c.argv[1] in ('x', 'e'):
+        # The generic path scanner treats -o<directory> as a relative path including the -o.
+        for arg in c.argv[2:]:
+            if arg == '--':
+                break
+            if arg.startswith('-o') and len(arg) > 2:
+                sure.append(shell.absolute(arg[2:], here))
+    return sure, named
+
+
+def _shell_allows_artifact_file(c, here):
+    """Exclude directory and link operations even when their destination does not exist yet."""
+    if c.name in ('mkdir', 'rmdir', 'ln', 'tar', 'bsdtar', 'gtar', 'unzip', '7z', 'rsync', 'git'):
+        return False
+    if c.name not in ('install', 'cp', 'mv', 'rm'):
+        return True
+
+    args = c.argv[1:]
+    before_end = args[:args.index('--')] if '--' in args else args
+    options = {arg for arg in before_end if arg.startswith('-')}
+    short = {flag for arg in options if not arg.startswith('--') for flag in arg[1:]}
+    if c.name == 'install':
+        return 'd' not in short and '--directory' not in options
+    if c.name == 'rm':
+        return short.isdisjoint('rRd') and options.isdisjoint(('--recursive', '--dir'))
+    if c.name == 'cp':
+        if short & {'r', 'R', 'a', 's'} or options & {'--recursive', '--archive', '--symbolic-link'}:
+            return False
+    sources = shell.path_operands(args)[:-1]
+    return not any(src.endswith(('/', os.sep)) or Path(shell.absolute(src, here)).is_dir() for src in sources)
 
 
 def seat_scope(e, ctx):
@@ -817,11 +904,12 @@ def seat_scope(e, ctx):
     def scoped(path, dirs):
         return under(seats.scope_path(path) if mapped else path, dirs)
 
-    def writable(path):
+    def writable(path, *, allow_artifact=True):
         if scoped(path, roots):
             return True
         if not under(path, allowed):
-            return False
+            if not allow_artifact or not _is_antigravity_session_artifact(path, ctx, cwd=shell_cwd(e)):
+                return False
         # A checkout under the system temp directory is still business scope.
         return not scoped(path, business)
 
@@ -849,9 +937,20 @@ def seat_scope(e, ctx):
     elif tl.get('kind') == 'shell':
         outside = []
         extended = bool(delete_roots) or extra_path_policies()
+        session_artifacts = bool(_antigravity_session_ids(ctx))
         for c, here in shell.walk(tl.get('command', ''), shell_cwd(e), contextual=extended):
             if c.remote or shell.simple_read_only(c, extra_reads()):
                 continue  # a path on another machine is not in this machine's scope
+            can_artifact = session_artifacts and _shell_allows_artifact_file(c, here)
+            # Preserve directory syntax per operand before absolute() drops trailing slashes.
+            dir_marked = set()
+            if can_artifact:
+                words = c.argv[1:] + [target for _, target in c.redirects]
+                dir_marked = {shell.absolute(word, here) for word in words if word.endswith(('/', os.sep))}
+
+            def shell_writable(path):
+                return writable(path, allow_artifact=can_artifact and str(path) not in dir_marked)
+
             removal = shell.removal_targets(c, here) if delete_roots else None
             if removal is None:
                 sure, named = scope_targets(c, here, extended=extended)
@@ -859,10 +958,10 @@ def seat_scope(e, ctx):
                 deletes, sure = removal
                 named = []
                 outside += [p for path in deletes for p in (path, *shell.glob_paths(path))
-                            if not writable(p) and not removable(p)]
-            outside += [p for path in sure for p in (path, *shell.glob_paths(path)) if p and not writable(p)]
+                            if not shell_writable(p) and not removable(p)]
+            outside += [p for path in sure for p in (path, *shell.glob_paths(path)) if p and not shell_writable(p)]
             outside += [p for path in named for p in (path, *shell.glob_paths(path))
-                        if p and not writable(p) and not scoped(p, inputs)]
+                        if p and not shell_writable(p) and not scoped(p, inputs)]
     else:
         return None
     if outside:
