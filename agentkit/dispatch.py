@@ -427,7 +427,7 @@ def _item_key(entry):
 
 def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction='downstream',
             item_id='', source_seat='', chain_id='', not_before=0.0, guard_key='',
-            todo_title='', todo_hash=''):
+            todo_title='', todo_hash='', wait_for_answer=False):
     path = store.state(QUEUE_FILE)
     key = item_id or notice_id
     dedupe_key = key or guard_key
@@ -459,6 +459,8 @@ def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction
                         existing['reason'] = reason
                     if guard_key:
                         existing['guard_key'] = guard_key
+                    if wait_for_answer:
+                        existing['wait_for_answer'] = True
                     if not_before and float(existing.get('not_before') or 0.0) < not_before:
                         existing['not_before'] = float(not_before)
                     return existing['id']
@@ -483,6 +485,8 @@ def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction
         }
         if woken_key and woken_key != key:
             entry['guard_key'] = woken_key
+        if wait_for_answer:
+            entry['wait_for_answer'] = True
         if todo_title:
             entry['todo_title'] = todo_title
         if todo_hash:
@@ -631,7 +635,7 @@ def _check_active_window_guard(sid, win, session_states, *, conv=None, env=None,
 
 def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, source_seat, chain_id,
                     text='', auto_open=False, cwd='', harness='', env=None, start_watcher=True, now=None,
-                    guard_key=''):
+                    guard_key='', inject_running=False):
     """Shared state-aware wakeup engine with single-shot, max-hops, and same-pair cooldown guardrails."""
     env = os.environ if env is None else env
     now = time.time() if now is None else float(now)
@@ -683,12 +687,15 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
     use_agentapi = _can_use_agentapi(
         sid, session_states, env=env, prefer_cache=False, win=win, require_session_ls=require_session_ls,
     )
-    if not win and not use_agentapi:
+    question_pending = bool(((session_states or {}).get(sid) or {}).get('question_in_flight'))
+    injecting = bool(inject_running and busy and not waiting_user and not question_pending and use_agentapi)
+    if not win and not use_agentapi and not (inject_running and (busy or waiting_user or question_pending)):
         if in_tm and auto_open and sid:
             rem, until = _cooldown_remaining(guard, source_seat, target_seat, now)
             if rem > 0:
                 qid = enqueue(
                     target_seat, notice_id, trigger, session_id=sid, reason='cooldown',
+                    wait_for_answer=inject_running,
                     direction=direction, item_id=item_id, source_seat=source_seat,
                     chain_id=chain_id, not_before=until, guard_key=guard_key,
                 )
@@ -712,11 +719,11 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
     base['window'] = win['window_name'] if win else ''
 
     rem, until = _cooldown_remaining(guard, source_seat, target_seat, now)
-    if busy or waiting_user:
-        reason = 'waiting_user' if waiting_user else 'busy'
+    if (busy or waiting_user or (inject_running and question_pending)) and not injecting:
+        reason = 'waiting_user' if (waiting_user or (inject_running and question_pending)) else 'busy'
         qid = enqueue(
             target_seat, notice_id, trigger, session_id=sid,
-            reason=reason,
+            reason=reason, wait_for_answer=inject_running,
             direction=direction, item_id=item_id, source_seat=source_seat,
             chain_id=chain_id, not_before=until if rem > 0 else 0.0, guard_key=guard_key,
         )
@@ -726,7 +733,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
         base.update(action='queued', queue_id=qid, reason=reason)
         return base
 
-    if win:
+    if win and not injecting:
         quiet_reason, quiet_until = _check_active_window_guard(
             sid, win, session_states, conv=conv, env=env, now=now
         )
@@ -734,7 +741,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
             nb = max(quiet_until, until if rem > 0 else 0.0)
             qid = enqueue(
                 target_seat, notice_id, trigger, session_id=sid,
-                reason=quiet_reason,
+                reason=quiet_reason, wait_for_answer=inject_running,
                 direction=direction, item_id=item_id, source_seat=source_seat,
                 chain_id=chain_id, not_before=nb, guard_key=guard_key,
             )
@@ -749,7 +756,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
         if pane_state != 'ready':
             qid = enqueue(
                 target_seat, notice_id, trigger, session_id=sid,
-                reason=pane_state,
+                reason=pane_state, wait_for_answer=inject_running,
                 direction=direction, item_id=item_id, source_seat=source_seat,
                 chain_id=chain_id, not_before=until if rem > 0 else 0.0, guard_key=guard_key,
             )
@@ -763,6 +770,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
     if rem > 0:
         qid = enqueue(
             target_seat, notice_id, trigger, session_id=sid, reason='cooldown',
+            wait_for_answer=inject_running,
             direction=direction, item_id=item_id, source_seat=source_seat,
             chain_id=chain_id, not_before=until, guard_key=guard_key,
         )
@@ -778,7 +786,9 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
     if use_agentapi:
         pane_id = win.get('pane_id', '') if isinstance(win, dict) else ''
         pane_pid = win.get('pane_pid', '') if isinstance(win, dict) else ''
-        wakeup_nonce = record_external_wakeup(sid, trigger, ref=key, now=now)
+        # A mid-turn message must leave the current turn's wakeup marker untouched.
+        if not injecting:
+            wakeup_nonce = record_external_wakeup(sid, trigger, ref=key, now=now)
         agentapi_res = antigravity_api.send_agentapi_message(
             sid, trigger, title=_wakeup_title(direction), env=env, prefer_cache=False,
             require_session_ls=require_session_ls, pane_id=pane_id, pane_pid=pane_pid,
@@ -786,14 +796,14 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
         if agentapi_res.get('ok'):
             woken = True
             transport = 'agentapi'
-        else:
+        elif not injecting:
             clear_external_wakeup(sid, wakeup_nonce)
-        if not woken and win:
+        if not woken and win and not injecting:
             pane_state = tmux.check_pane_input(win['pane_id'], env=env)
             if pane_state != 'ready':
                 qid = enqueue(
                     target_seat, notice_id, trigger, session_id=sid,
-                    reason=pane_state,
+                    reason=pane_state, wait_for_answer=inject_running,
                     direction=direction, item_id=item_id, source_seat=source_seat,
                     chain_id=chain_id, not_before=until if rem > 0 else 0.0, guard_key=guard_key,
                 )
@@ -813,6 +823,8 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
                        chain_ids={woken_key: chain_id}, now=now)
         _best_effort_sync(env)
         base.update(action='woken', transport=transport, hops=hops + 1)
+        if injecting:
+            base['injected'] = True
         return base
 
     # LS offline anti-spin protection: when LS is offline/unreachable and there is no fallback tmux
@@ -825,6 +837,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
 
     qid = enqueue(
         target_seat, notice_id, trigger, session_id=sid, reason='send_failed',
+        wait_for_answer=inject_running,
         direction=direction, item_id=item_id, source_seat=source_seat,
         chain_id=chain_id, guard_key=guard_key,
     )
@@ -835,8 +848,13 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
 
 
 def dispatch(seat, text, *, actor=None, trigger='', auto_open=True, cwd='', harness='', env=None,
-             start_watcher=True, reply_to='', chain_id='', kind='dispatch', now=None, source_seat=None):
-    """Write a dispatched task to `seat`'s inbox and wake it immediately if idle, or queue if busy."""
+             start_watcher=True, reply_to='', chain_id='', kind='dispatch', now=None, source_seat=None,
+             inject_running=False):
+    """Write a task to the seat's inbox and wake it if idle.
+
+    Busy seats queue by default. With inject_running, agentapi may deliver the trigger
+    during the current turn if no user response is pending.
+    """
     if kind == 'closed':
         return {
             'notice_id': '',
@@ -873,6 +891,7 @@ def dispatch(seat, text, *, actor=None, trigger='', auto_open=True, cwd='', harn
         env=env,
         start_watcher=start_watcher,
         now=now,
+        inject_running=inject_running,
     )
 
 
@@ -1217,8 +1236,10 @@ def drain_queue(*, seat=None, env=None, now=None):
                     busy = False
                     waiting_user = False
             if busy or waiting_user:
-                new_reason = 'waiting_user' if waiting_user else 'busy'
+                question_pending = bool(((session_states or {}).get(sid) or {}).get('question_in_flight'))
                 for x in group:
+                    waiting = waiting_user or (x.get('wait_for_answer') and question_pending)
+                    new_reason = 'waiting_user' if waiting else 'busy'
                     if new_reason == 'waiting_user' and not x.get('waiting_user_since'):
                         x['waiting_user_since'] = now
                     if x.get('reason') != new_reason:
@@ -1254,6 +1275,11 @@ def drain_queue(*, seat=None, env=None, now=None):
                             reason_changed = True
                         if quiet_until and float(x.get('not_before') or 0.0) != quiet_until:
                             x['not_before'] = quiet_until
+                    continue
+            # An immediate watcher retry must respect pending questions even on unfocused seats.
+            if ((session_states or {}).get(sid) or {}).get('question_in_flight'):
+                group = [x for x in group if not x.get('wait_for_answer')]
+                if not group:
                     continue
             trigger = _format_merged_trigger(group)
             ok = False

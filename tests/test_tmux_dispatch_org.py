@@ -12,6 +12,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from helpers import Home, REPO
 
@@ -438,6 +439,191 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         sent2 = [c for c in self.tmux_calls() if c[:1] == ['send-keys'] and '-l' in c]
         self.assertEqual(len(sent2), 1)
         self.assertEqual(dispatch.queued_for('name:frontend-lead'), [])
+
+    def _dispatch_with_window(self, run_state='RUN_STATE_RUNNING', *, use_agentapi=True, active=True, **kwargs):
+        win = {'window_name': 'lead', 'window_id': '@1', 'pane_id': '%1', 'active': active}
+        with patch.object(tmux, 'find_seat_window', return_value=win), \
+                patch.object(antigravity_api, 'get_conversation', return_value={'runState': run_state}), \
+                patch.object(dispatch, '_can_use_agentapi', return_value=use_agentapi), \
+                patch.object(dispatch, '_best_effort_sync'):
+            return dispatch.dispatch('name:frontend-lead', 'Review changes', start_watcher=False, **kwargs)
+
+    def test_dispatch_running_requires_opt_in_and_agentapi_without_pending_question(self):
+        cases = [
+            ('RUN_STATE_RUNNING', True, False, {}, 'busy'),
+            ('RUN_STATE_RUNNING', True, True, {}, 'busy'),
+            ('RUN_STATE_WAITING_USER', True, False, {'inject_running': True}, 'waiting_user'),
+            ('RUN_STATE_RUNNING', True, True, {'inject_running': True}, 'waiting_user'),
+            ('RUN_STATE_RUNNING', False, False, {'inject_running': True}, 'busy'),
+        ]
+        for state, native, pending, options, reason in cases:
+            with self.subTest(state=state, native=native, pending=pending, options=options), \
+                    patch.object(antigravity_api, 'send_agentapi_message') as send, \
+                    patch.object(tmux, 'send_wakeup') as keys:
+                st = session.load(self.lead_sid)
+                st['question_in_flight'] = pending
+                session.save(self.lead_sid, st)
+                result = self._dispatch_with_window(state, use_agentapi=native, **options)
+                self.assertEqual((result['action'], result['reason']), ('queued', reason))
+                self.assertEqual(dispatch.queued_for(result['seat'])[-1]['reason'], reason)
+                send.assert_not_called()
+                keys.assert_not_called()
+
+    def test_dispatch_inject_running_idle_unfocused_waits_for_answer(self):
+        st = session.load(self.lead_sid)
+        st['question_in_flight'] = True
+        session.save(self.lead_sid, st)
+        with patch.object(antigravity_api, 'send_agentapi_message', return_value={'ok': True}) as send, \
+                patch.object(tmux, 'check_pane_input', return_value='ready') as probe, \
+                patch.object(tmux, 'send_wakeup', return_value=True) as keys:
+            for native in (True, False):
+                with self.subTest(native=native):
+                    result = self._dispatch_with_window('RUN_STATE_IDLE', active=False,
+                                                        use_agentapi=native, inject_running=True)
+                    self.assertEqual((result['action'], result['reason']), ('queued', 'waiting_user'))
+                    self.assertEqual(dispatch.queued_for(result['seat'])[-1]['reason'], 'waiting_user')
+            send.assert_not_called()
+            probe.assert_not_called()
+            keys.assert_not_called()
+
+            # A watcher can retry immediately, even without a focused window.
+            with patch.object(dispatch, '_can_use_agentapi', return_value=True):
+                self.assertEqual(dispatch.drain_queue(), [])
+                send.assert_not_called()
+                st['question_in_flight'] = False
+                session.save(self.lead_sid, st)
+                self.assertEqual(dispatch.drain_queue()[0]['action'], 'woken')
+                send.assert_called_once()
+                self.assertEqual(dispatch.queued_for(result['seat']), [])
+
+    def test_dispatch_inject_running_retry_waits_for_new_question(self):
+        with patch.object(antigravity_api, 'send_agentapi_message', side_effect=[{'ok': True}, {'ok': False}]):
+            self._dispatch_with_window(inject_running=True, now=1000)
+            delayed = self._dispatch_with_window(inject_running=True, now=1001)
+            failed = self._dispatch_with_window(inject_running=True, now=1100)
+        queued = dispatch.queued_for(delayed['seat'])
+        self.assertEqual([(q['id'], q['reason']) for q in queued],
+                         [(delayed['queue_id'], 'cooldown'), (failed['queue_id'], 'send_failed')])
+
+        st = session.load(self.lead_sid)
+        st['question_in_flight'] = True
+        session.save(self.lead_sid, st)
+        win = {'window_name': 'lead', 'pane_id': '%1', 'active': False}
+        with patch.object(tmux, 'find_seat_window', return_value=win), \
+                patch.object(antigravity_api, 'get_conversation', return_value={'runState': 'RUN_STATE_IDLE'}), \
+                patch.object(dispatch, '_can_use_agentapi', return_value=True), \
+                patch.object(antigravity_api, 'send_agentapi_message', return_value={'ok': True}) as send, \
+                patch.object(tmux, 'send_wakeup') as keys:
+            self.assertEqual(dispatch.drain_queue(now=1101), [])
+            send.assert_not_called()
+            keys.assert_not_called()
+            self.assertEqual(len(dispatch.queued_for(delayed['seat'])), 2)
+            st['question_in_flight'] = False
+            session.save(self.lead_sid, st)
+            self.assertEqual(dispatch.drain_queue(now=1102)[0]['action'], 'woken')
+            send.assert_called_once()
+            self.assertEqual(dispatch.queued_for(delayed['seat']), [])
+
+    def test_dispatch_inject_running_pending_question_does_not_block_default_queue_entries(self):
+        st = session.load(self.lead_sid)
+        st['question_in_flight'] = True
+        session.save(self.lead_sid, st)
+        default = self._dispatch_with_window()
+        guarded = self._dispatch_with_window('RUN_STATE_IDLE', active=False, inject_running=True)
+        with patch.object(dispatch, '_can_use_agentapi', return_value=True), \
+                patch.object(antigravity_api, 'send_agentapi_message', return_value={'ok': True}) as send:
+            self.ls.set_conv(self.lead_sid, run_state='RUN_STATE_RUNNING')
+            self.assertEqual(dispatch.drain_queue(), [])
+            reasons = [q['reason'] for q in dispatch.queued_for(guarded['seat'])]
+            self.assertEqual(reasons, ['busy', 'waiting_user'])
+            self.ls.set_conv(self.lead_sid, run_state='RUN_STATE_IDLE')
+            events = dispatch.drain_queue()
+        self.assertEqual([event['notice_id'] for event in events], [default['notice_id']])
+        self.assertEqual(send.call_args.args[1], dispatch.DEFAULT_TRIGGER.format(id=default['notice_id']))
+        remaining = dispatch.queued_for(guarded['seat'])
+        self.assertEqual([q['notice_id'] for q in remaining], [guarded['notice_id']])
+
+    def test_dispatch_inject_running_no_transport_skips_auto_open(self):
+        cases = [
+            ('RUN_STATE_RUNNING', False, 'busy'),
+            ('RUN_STATE_WAITING_USER', False, 'waiting_user'),
+            ('RUN_STATE_IDLE', True, 'waiting_user'),
+        ]
+        seat = 'name:frontend-lead'
+        with patch.object(tmux, 'open_seat_window', return_value={'ok': True}) as launch, \
+                patch.object(tmux, 'send_wakeup') as keys, \
+                patch.object(antigravity_api, 'send_agentapi_message') as send:
+            for state, pending, reason in cases:
+                with self.subTest(state=state, pending=pending):
+                    self.ls.set_conv(self.lead_sid, run_state=state)
+                    st = session.load(self.lead_sid)
+                    st['question_in_flight'] = pending
+                    session.save(self.lead_sid, st)
+                    result = dispatch.dispatch(seat, 'Review', inject_running=True, start_watcher=False)
+                    self.assertEqual((result['action'], result['reason']), ('queued', reason))
+                    self.assertEqual(dispatch.queued_for(seat)[-1]['id'], result['queue_id'])
+            launch.assert_not_called()
+            keys.assert_not_called()
+            send.assert_not_called()
+            default = dispatch.dispatch(seat, 'Review', start_watcher=False)
+            self.assertEqual(default['action'], 'launched')
+            launch.assert_called_once()
+
+    def test_dispatch_inject_running_preserves_inbox_and_guardrails(self):
+        with patch.object(antigravity_api, 'send_agentapi_message', return_value={'ok': True}) as send, \
+                patch.object(dispatch, '_check_active_window_guard') as quiet:
+            result = self._dispatch_with_window(inject_running=True, now=1000)
+            self.assertEqual((result['action'], result['transport']), ('woken', 'agentapi'))
+            self.assertIs(result['injected'], True)
+            self.assertFalse(store.state(dispatch.EXTERNAL_WAKEUP_FILE).exists())
+            self.assertEqual(dispatch.queued_for(result['seat']), [])
+            mid = result['notice_id']
+            item = store.read_json(govern.seatbox(result['seat']), {})['items'][0]
+            self.assertEqual((item['id'], item['kind'], item['text']), (mid, 'dispatch', 'Review changes'))
+            self.assertEqual(result['hops'], 1)
+            guard = store.read_json(store.state(dispatch.GUARD_FILE), {})
+            self.assertEqual(guard['chains'][result['chain_id']]['hops'], 1)
+            self.assertIn(mid, guard['woken_items'])
+
+            second = self._dispatch_with_window(inject_running=True, now=1001)
+            self.assertEqual(second['action'], 'cooldown')
+            self.policy(dispatch_max_hops=1)
+            capped = self._dispatch_with_window(inject_running=True, reply_to=mid, now=1100)
+            self.assertEqual(capped['action'], 'degraded-max-hops')
+            quiet.assert_not_called()
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args, (self.lead_sid, dispatch.DEFAULT_TRIGGER.format(id=mid)))
+
+    def test_dispatch_inject_running_failure_queues_without_tmux_or_marker_changes(self):
+        with patch.object(antigravity_api, 'send_agentapi_message', return_value={'ok': False}) as send, \
+                patch.object(tmux, 'check_pane_input', return_value='ready') as probe, \
+                patch.object(tmux, 'send_wakeup') as keys, \
+                patch.object(dispatch, 'record_external_wakeup') as record, \
+                patch.object(dispatch, 'clear_external_wakeup') as clear:
+            result = self._dispatch_with_window(inject_running=True)
+        send.assert_called_once()
+        probe.assert_not_called()
+        keys.assert_not_called()
+        record.assert_not_called()
+        clear.assert_not_called()
+        self.assertEqual(result['action'], 'queued')
+        self.assertNotIn('injected', result)
+        queued = dispatch.queued_for(result['seat'])
+        self.assertEqual([(q['id'], q['reason']) for q in queued], [(result['queue_id'], 'send_failed')])
+
+    def test_dispatch_inject_running_idle_keeps_quiet_guard_and_external_wakeup(self):
+        now = time.time()
+        with patch.object(antigravity_api, 'send_agentapi_message', return_value={'ok': True}) as send, \
+                patch.object(tmux, 'focused_window_client_activity', return_value=now):
+            quiet = self._dispatch_with_window('RUN_STATE_IDLE', inject_running=True, now=now + 1)
+            self.assertEqual((quiet['action'], quiet['reason']), ('queued', 'active_quiet_wait'))
+            send.assert_not_called()
+            result = self._dispatch_with_window('RUN_STATE_IDLE', inject_running=True, now=now + 100)
+        send.assert_called_once()
+        self.assertEqual((result['action'], result['transport']), ('woken', 'agentapi'))
+        self.assertNotIn('injected', result)
+        marker = store.read_json(store.state(dispatch.EXTERNAL_WAKEUP_FILE), {})['items'][self.lead_sid]
+        self.assertEqual(marker['ref'], result['notice_id'])
 
     def test_drain_cancels_already_delivered_dispatch(self):
         reg = seats.registry()
