@@ -17,9 +17,19 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 
 
+def expand_path(p):
+    """Expand a leading ~ and keep unresolvable tokens such as '~0.00' literal."""
+    text = os.fspath(p)
+    try:
+        text = os.path.expanduser(text)
+    except (ValueError, RuntimeError):
+        pass
+    return Path(text)
+
+
 def home():
     """The data directory: $AGENT_KIT_HOME, else ~/.agent-kit."""
-    return Path(os.environ.get('AGENT_KIT_HOME') or Path.home() / '.agent-kit').expanduser()
+    return expand_path(os.environ.get('AGENT_KIT_HOME') or Path.home() / '.agent-kit')
 
 
 def path(*parts):
@@ -59,8 +69,8 @@ def locked(name, timeout=15):
 
 def managed_path(p, directory):
     """Check a managed file against its intended directory, including redirects in parent directories."""
-    p = Path(os.path.abspath(Path(p).expanduser()))
-    root = Path(os.path.abspath(Path(directory).expanduser()))
+    p = Path(os.path.abspath(expand_path(p)))
+    root = Path(os.path.abspath(expand_path(directory)))
     home_path = home().absolute()
     real_home = home_path.resolve()
     expected = real_home / root.relative_to(home_path) if root.is_relative_to(home_path) else (
@@ -172,7 +182,7 @@ def ensure_repo():
 def rel(p):
     """`p` relative to the data directory, or None when it lies outside."""
     try:
-        return str(Path(p).expanduser().resolve().relative_to(home().resolve()))
+        return str(expand_path(p).resolve().relative_to(home().resolve()))
     except (ValueError, OSError):
         return None
 

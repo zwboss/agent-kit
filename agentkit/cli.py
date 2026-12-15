@@ -117,11 +117,12 @@ def cmd_init(a):
     from . import install
     hs = [x for x in a.harness.split(',') if x.strip()] if a.harness is not None else None
     if a.profile:
-        if not Path(a.profile).expanduser().is_dir():
+        profile = store.expand_path(a.profile)
+        if not profile.is_dir():
             print(t('init.no-profile', d=a.profile))
             return 2
         if a.plan or a.dry_run:
-            config.PREVIEW['dir'] = str(Path(a.profile).expanduser())  # shown as if copied in; nothing is written
+            config.PREVIEW['dir'] = str(profile)  # shown as if copied in; nothing is written
         else:
             install.load_profile(a.profile)
     if a.plan:
@@ -648,8 +649,9 @@ def cmd_memory(a):
                 raise ValueError('domain memory can be promoted only by governance')
             dst = memory.promote(f)
             print(dst)
-            store.commit('memory: promote to global', 'governance', [f, dst, Path(f).expanduser().with_suffix(''), dst.with_suffix(''),
-                                                                    Path(f).expanduser().parent / 'MEMORY.md',
+            src = store.expand_path(f)
+            store.commit('memory: promote to global', 'governance', [f, dst, src.with_suffix(''), dst.with_suffix(''),
+                                                                    src.parent / 'MEMORY.md',
                                                                     memory.global_dir() / 'MEMORY.md'])
         return 0
     if a.action in ('confirm', 'reject'):

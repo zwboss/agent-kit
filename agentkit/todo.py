@@ -34,7 +34,7 @@ def file_of(seat, *, create=True):
 
 def is_todo_file(path):
     try:
-        rp = Path(path).expanduser().resolve()
+        rp = store.expand_path(path).resolve()
         rel = rp.relative_to(store.home().resolve())
     except (ValueError, OSError):
         return False

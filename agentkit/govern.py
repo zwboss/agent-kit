@@ -193,14 +193,14 @@ def check_left(item, left, note, *, actor=None):
         from . import seats
         return '' if ref in seats.registry()['seats'] else t('inbox.no-seat', ref=ref)
     if kind in ('norm', 'memory', 'skill', 'fix'):
-        p = Path(ref).expanduser()
+        p = store.expand_path(ref)
         if not p.exists():
             return t('inbox.no-file', ref=ref)
         return '' if p.stat().st_mtime >= created - 5 else t('inbox.unchanged', ref=ref)
     if kind == 'todo':
         f, _, text = ref.partition('#')
         try:
-            return '' if text and text in Path(f).expanduser().read_text() else t('inbox.no-todo', ref=ref)
+            return '' if text and text in store.expand_path(f).read_text() else t('inbox.no-todo', ref=ref)
         except OSError:
             return t('inbox.no-todo', ref=ref)
     if len(note.strip()) < 10:
@@ -248,7 +248,7 @@ def evidence_scope(actor, item, left):
         if domain and seats.authorize(*actor, 'manage_child', ref) and ref == item.get('ref'):
             return ''
     elif kind in ('memory', 'norm', 'todo'):
-        p = Path(ref.split('#', 1)[0]).expanduser().resolve()
+        p = store.expand_path(ref.split('#', 1)[0]).resolve()
         if domain:
             if kind == 'norm' and p == memory.domain_norms_file(domain).resolve():
                 return ''
@@ -604,7 +604,7 @@ def close_error(eid, left, note='', who='governance', *, actor=None):
     if err:
         return err
     if kind in ('memory', 'norm'):
-        p = Path(ref).expanduser()
+        p = store.expand_path(ref)
         if not ref or not p.exists():
             return t('inbox.no-file', ref=ref)
         note_text = (note or '').strip()

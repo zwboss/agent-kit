@@ -45,7 +45,7 @@ def native_targets():
 def kind(path, project_root=None):
     """'global' | 'project' | 'native' | None"""
     try:
-        rp = Path(path).expanduser().resolve()
+        rp = store.expand_path(path).resolve()
     except OSError:
         return None
     if rp == global_file().resolve():
@@ -56,7 +56,7 @@ def kind(path, project_root=None):
         return 'domain'
     if project_root and rp.parent == Path(project_root).resolve() and rp.name in ('AGENTS.md', 'CLAUDE.md', 'GEMINI.md'):
         return 'project'
-    if rp in {p.expanduser().resolve() for p in native_targets().values()}:
+    if rp in {store.expand_path(p).resolve() for p in native_targets().values()}:
         return 'native'
     return None
 
@@ -64,7 +64,8 @@ def kind(path, project_root=None):
 def fixed(p):
     """Norm files whose text is fixed elsewhere (policy "norms_fixed", globs; a project file under a contract,
     say): nobody here can shorten or clean them, so they are not checked."""
-    names = {str(Path(p).expanduser()), os.path.realpath(Path(p).expanduser())}  # whichever way the path is written
+    p = store.expand_path(p)
+    names = {str(p), os.path.realpath(p)}  # whichever way the path is written
     globs = [str(Path(pattern)) for g in config.policy().get('norms_fixed') or []
              if (pattern := config.expanded_path(g))]
     return any(wildcards.matches(n, g) or wildcards.matches(n, os.path.realpath(g)) for n in names for g in globs)

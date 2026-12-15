@@ -326,7 +326,7 @@ def resolve_agentapi_cmd(env=None):
         return None
     override = (env.get('AGENT_KIT_AGENTAPI_CMD') or '').strip()
     if override:
-        p = Path(override).expanduser()
+        p = store.expand_path(override)
         if p.is_file() and os.access(p, os.X_OK):
             return [str(p)] if p.name == 'agentapi' else [str(p), 'agentapi']
     _, _, cached_dir = _cached_ls_info()
@@ -335,7 +335,7 @@ def resolve_agentapi_cmd(env=None):
         if cand and cand not in app_dirs:
             app_dirs.append(cand)
     for d in app_dirs:
-        wrapper = Path(d).expanduser() / 'bin' / 'agentapi'
+        wrapper = store.expand_path(d) / 'bin' / 'agentapi'
         if wrapper.is_file() and os.access(wrapper, os.X_OK):
             return [str(wrapper)]
     found = shutil.which('agentapi', path=env.get('PATH'))
@@ -345,7 +345,7 @@ def resolve_agentapi_cmd(env=None):
                      str(Path.home() / '.local' / 'bin' / 'agy')):
         if not exe_cand:
             continue
-        p = Path(exe_cand).expanduser()
+        p = store.expand_path(exe_cand)
         if p.is_file() and os.access(p, os.X_OK):
             return [str(p)] if p.name == 'agentapi' else [str(p), 'agentapi']
     return None

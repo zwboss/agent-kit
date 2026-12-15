@@ -632,6 +632,127 @@ class Core(Home):
         out, _, _ = self.bash('cd ~/code/app && ls', post=True)
         self.assertNotIn('workspace', out)                             # a directory is not a reason to recall
 
+    def test_expand_path(self):
+        from agentkit import shell, store
+        self.assertEqual(store.expand_path('~'), Path.home())
+        self.assertEqual(store.expand_path('~/a/b'), Path.home() / 'a/b')
+        self.assertEqual(store.expand_path(shell.ShellPath('~/a/b', None)), Path.home() / 'a/b')
+        for p in ('', '~0.00', '~10%', '~50%', '~50ms', '~no_such_user_xyz_999/x', Path('~0.00'),
+                  shell.ShellPath('~0.00', None), '~\x00/a'):
+            with self.subTest(path=p):
+                self.assertEqual(store.expand_path(p), Path(p))
+        for error in (ValueError, RuntimeError):
+            with mock.patch('os.path.expanduser', side_effect=error):
+                self.assertEqual(store.expand_path('~/a/b'), Path('~/a/b'))
+
+    def test_expand_non_user_tokens_at_path_entry_points(self):
+        from agentkit import builtin, memory, norms, shell, store, todo
+        p = '~0.00'
+        with mock.patch.object(subprocess, 'run', return_value=mock.Mock(stdout='')):
+            self.assertFalse(builtin.script_running(p))
+        self.assertFalse(todo.is_todo_file(p))
+        self.assertIsNone(norms.kind(p, self.project))
+        self.assertEqual(memory.domain_of(p), '')
+        self.assertIsNone(store.rel(p))
+        self.assertEqual(shell.repo_of(p), shell.repo_of('.'))
+
+    def test_recall_filters_estimates_and_rebuilds_old_cache(self):
+        from agentkit import memory, store
+        d = memory.seat_dir(self.me())
+        note = d / 'samples.md'
+        files = ['sample.' + ext for ext in ('py', 'sh', 'md', 'json', 'mp4', '7z', 'sqlite3', 'h5', 'py3')]
+        files += ['2026.md', 'archive.7z', 'model.h5', 'video.mp4', 'v2_report.py']
+        body = ('`~0.00` `~50%` `~10.5ms` `~50ms` `~1.5x` `~no_such_user_xyz_999/foo.py` '
+                '~0.00/1.00 ~no_such_user_xyz_999/file.py ~10%/foo/run.sh `1.5s` `v1.2.3rc1` '
+                '`1.25` `0.177.3` `127.0.0.1` `sample.é` `sample.123_` ' + ' '.join(f'`{f}`' for f in files))
+        note.write_text(NOTE.format(name='samples', desc='Samples', type='fact', extra='source: user', body=body))
+        self.assertEqual(memory.mentions(d)[note.name]['mentions'], sorted(files))
+        cache = next(store.state('recall').glob('*.json'))
+        data = store.read_json(cache)
+        for version, token in ((2, '~0.00'), (3, '~/.cache')):
+            data['stamp'][0] = version
+            data['map'][note.name]['mentions'] = [token]
+            store.write_json(cache, data)
+            self.assertEqual(memory.recall({'paths': [token]}, self.me()), [])
+            rebuilt = store.read_json(cache)
+            self.assertEqual(rebuilt['stamp'][0], memory.RECALL_VERSION)
+            self.assertEqual(rebuilt['map'][note.name]['mentions'], sorted(files))
+
+    def test_recall_dotted_directories_and_hidden_files(self):
+        from agentkit import memory
+        d = memory.seat_dir(self.me())
+        note = d / 'hidden.md'
+        body = ('~/.cache/ ~/.git/ ~/.venv/ ~/config.d/ ~/env.d/, /etc/conf.d/ `~/extra.d/` '
+                '~/.bashrc ~/.config.json `~/.foo.rc`')
+        note.write_text(NOTE.format(name='hidden', desc='Hidden files', type='fact', extra='source: user', body=body))
+        self.assertEqual(memory.mentions(d)[note.name]['mentions'], ['~/.bashrc', '~/.config.json', '~/.foo.rc'])
+        self.assertEqual(memory.recall({'paths': ['~/.cache/item.md', '/etc/conf.d/app.rc']}, self.me()), [])
+
+    def test_recall_home_files_but_not_directories(self):
+        from agentkit import memory
+        d = memory.seat_dir(self.me())
+        note = d / 'home-files.md'
+        note.write_text(NOTE.format(name='home-files', desc='Home files', type='fact', extra='source: user',
+                                    body='Run `~/code/run.sh` under `~/code/`. See ~/notes.md and ~/notes/guide.md.'))
+        files = ['~/code/run.sh', '~/notes.md', '~/notes/guide.md']
+        self.assertEqual(memory.mentions(d)[note.name]['mentions'], files)
+        for path in files:
+            hits = memory.recall({'paths': [str(Path.home() / path[2:])]}, self.me())
+            self.assertEqual([hit[1] for hit in hits], [note.name])
+        for path in ('~/code/other.sh', '/other/user/code/run.sh', '~/code/run.sh.bak', '~/notes.md/sub'):
+            self.assertEqual(memory.recall({'paths': [path]}, self.me()), [], path)
+        absolute = shlex.quote(str(Path.home() / 'notes/guide.md'))
+        cases = [('vim ~/code/run.sh', True), ('vim ~/notes.md', True), ('vim "~/notes.md"', True),
+                 (f'cat {absolute}', True), ('vim /other/user/code/run.sh', False), ('vim ~/code/run.sh.bak', False),
+                 ('vim prefix~/notes.md', False), ('vim ~/notes.md/sub', False)]
+        for i, (cmd, expected) in enumerate(cases):
+            with self.subTest(cmd=cmd):
+                sid = f'recall-{i}'  # each note is only shown once per session
+                self.start(sid)
+                self.assertEqual(self.bash(cmd, sid)[2], 0)
+                out, _, code = self.bash(cmd, sid, post=True)
+                self.assertEqual(code, 0)
+                self.assertEqual('home-files' in out, expected, out)
+
+    def test_recall_non_user_tokens_in_current_cache_and_tool_paths(self):
+        self.start()
+        from agentkit import hook, memory, store
+        d = memory.seat_dir(self.me())
+        note = d / 'script.md'
+        note.write_text(NOTE.format(name='script', desc='Run script', type='fact', extra='source: user',
+                                    body='Run `tools/run.sh`.'))
+        memory.mentions(d)
+        cache = next(p for p in store.state('recall').glob('*.json') if note.name in store.read_json(p)['map'])
+        data = store.read_json(cache)
+        tokens = ['~0.00', '~no_such_user_xyz_999/file.py']
+        data['map'][note.name]['mentions'] = tokens + ['~', '~/', 'tools/run.sh']
+        store.write_json(cache, data)
+        with mock.patch('pwd.getpwnam', side_effect=AssertionError('looked up a cached token')):
+            hits = memory.recall({'command': 'cat tools/run.sh'}, self.me())
+            self.assertEqual([hit[1] for hit in hits], [note.name])
+            for token in tokens + ['~', '~/']:
+                self.assertEqual(memory.recall({'command': f'echo {token}'}, self.me()), [])
+        self.assertEqual(memory.recall({'paths': ['~', '~/']}, self.me()), [])
+        for token in tokens:
+            self.assertEqual(memory.recall({'paths': [token]}, self.me()), [])
+            self.assertEqual(self.write(token, post=False)[2], 0)
+        self.assertEqual(self.bash('echo ~0.00')[2], 0)
+        payload = self.claude('PreToolUse', tool_name='Bash', tool_input={'command': 'echo ~0.00'})
+        self.assertEqual(self.cli('hook', '--harness', 'claude', input_text=json.dumps(payload))[0], 0)
+        self.policy(packs=['coding'])
+        cmd = 'pytest ~0.00 | tail -1'
+        blocks, _, _ = hook.judge(self.me(), str(self.project), command=cmd)
+        self.assertIn('AK-test-exit', dict(blocks))
+        _, err, code = self.bash(cmd)
+        self.assertEqual(code, 2)
+        self.assertIn('AK-test-exit', err)
+        blocks, _, _ = hook.judge(self.me(), str(self.project), write=str(cache))
+        self.assertIn('AK-internal-files', dict(blocks))
+        _, err, code = self.write(cache, post=False)
+        self.assertEqual(code, 2)
+        self.assertIn('AK-internal-files', err)
+        self.assertFalse(store.state('hook-errors.log').exists())
+
     def test_global_memory_is_rendered_and_changes_reach_running_sessions(self):
         self.start()
         self.start('s2', self.other())

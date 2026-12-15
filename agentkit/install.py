@@ -58,7 +58,7 @@ def load_profile(src):
     """Copy a profile (policy.json, rules/*.py and *.md) into the data directory, and merge its config.json into the one
     there: the install's own records (what it replaced, backed up and took over) must survive a second run.
     git keeps what was there."""
-    src = Path(src).expanduser()
+    src = store.expand_path(src)
     store.ensure_repo()
     copied = []
     if (src / 'policy.json').exists():

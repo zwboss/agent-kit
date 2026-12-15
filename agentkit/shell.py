@@ -903,7 +903,7 @@ CI_FILES = ('.github/workflows/*.yml', '.github/workflows/*.yaml', '.gitlab-ci.y
 
 def repo_of(path):
     """The working tree a path is in (the directory holding .git), or ''."""
-    p = Path(path or '.').expanduser()
+    p = Path(os.path.expanduser(os.fspath(path or '.')))
     for d in [p] + list(p.parents):
         if (d / '.git').exists():
             return str(d)

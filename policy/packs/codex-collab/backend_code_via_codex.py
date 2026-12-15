@@ -51,9 +51,9 @@ def scratch_path(target):
 
 def code_path(path, cwd):
     """Classify a destination after resolving relative paths and explicit exclusions."""
-    target = (Path(cwd) / Path(path).expanduser()).resolve()
+    target = (Path(cwd) / store.expand_path(path)).resolve()
     parts = target.parts
-    home = store.home().expanduser().resolve()
+    home = store.expand_path(store.home()).resolve()
     if target == home or home in target.parents:
         return False
     if scratch_path(target):

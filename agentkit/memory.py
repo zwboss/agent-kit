@@ -40,7 +40,10 @@ APPEND = re.compile(r'已改为|改为了|之前是|此前的规则|已被取代
 TODO = re.compile(r'^\s*[-*\s]*\**\s*(Next|TODO|下一步|待办)\**\s*[:：]|\bnext steps?\b|(?-i:\bTODO\b)|待处理|尚未完成', re.I)
 CODE = re.compile(r'`[^`]*`')
 DIRECTIVE = re.compile(r'不要|不能|禁止|必须|一律|务必|绝不|\b[Nn]ever\b|\b[Aa]lways\b|\b[Mm]ust\b')
-MENTION = re.compile(r'`([^`\s]{3,120})`|(?<![\w`])((?:~|/)[\w.@+-]+(?:/[\w.@+-]+)+)')
+MENTION = re.compile(r'`([^`\s]{3,120})`|(?<![\w`~%])(~/[\w.@+-]+(?:/[\w.@+-]+)*/?|/[\w.@+-]+(?:/[\w.@+-]+)+/?)')
+HOME_PREFIXES = ('~/', '~' + os.sep)
+FILE_SUFFIX = re.compile(r'\.(?=\w*[a-z])(?:\w{1,5}|sqlite3)$', re.ASCII | re.I)
+NUMBER_OR_VERSION = re.compile(r'v?\d+(?:\.\d+)+[a-z0-9_-]*', re.ASCII | re.I)
 ACTIONS = ('remind', 'block', 'trial', 'off')
 WHY = re.compile(r'为什么|原因|因为|\bwhy\b|\bbecause\b|\breason', re.I)
 HOW = re.compile(r'怎么用|如何应用|怎么做|适用|\bhow to apply\b|\bapply\b|\bwhen\b|遇到', re.I)
@@ -71,7 +74,7 @@ def domain_of(path):
     """The canonical domain store containing this path, even if it has yet to be created."""
     from .seats import DOMAIN_ID
     try:
-        parts = Path(path).expanduser().resolve().relative_to(store.home().resolve() / 'domains').parts
+        parts = store.expand_path(path).resolve().relative_to(store.home().resolve() / 'domains').parts
     except (OSError, ValueError):
         return ''
     return parts[0] if parts and DOMAIN_ID.fullmatch(parts[0]) else ''
@@ -120,7 +123,7 @@ def all_stores():
 def owner(path):
     """'global' for global memory, the seat id for a seat's memory or to-dos, '' otherwise."""
     try:
-        rp = Path(path).expanduser().resolve()
+        rp = store.expand_path(path).resolve()
         rel = rp.relative_to(store.home().resolve())
     except (ValueError, OSError):
         return ''
@@ -136,7 +139,7 @@ def owner(path):
 
 def store_of(path):
     """The memory store a written path belongs to, or None."""
-    rp = Path(path).expanduser()
+    rp = store.expand_path(path)
     try:
         rp = rp.resolve()
         rp.relative_to(store.home().resolve())
@@ -447,7 +450,7 @@ def names(d):
     return sorted(p.stem for p in notes(d))
 
 
-RECALL_VERSION = 2  # files only: a directory would match every command under it
+RECALL_VERSION = 4  # rebuild entries that lost a directory's trailing slash
 
 
 def mentions(d):
@@ -465,7 +468,11 @@ def mentions(d):
         found = set()
         for a, b in MENTION.findall(body):
             m = (a or b).rstrip('.,;:)')
-            if re.search(r'\.\w{1,5}$', m):
+            if m.endswith(('/', os.sep)) or NUMBER_OR_VERSION.fullmatch(m):
+                continue
+            if m.startswith('~') and not m.startswith(HOME_PREFIXES):
+                continue
+            if FILE_SUFFIX.search(m) or m.rsplit('/', 1)[-1] == '.bashrc':
                 found.add(m)
         if found:
             out[p.name] = {'mentions': sorted(found), 'name': (fm or {}).get('name', p.stem),
@@ -474,20 +481,28 @@ def mentions(d):
     return out
 
 
+def _mention_matches(m, hay):
+    if not m.startswith('~'):
+        return any(h and (h.endswith(m) or (len(m) > 6 and m in h)) for h in hay)
+    if not m.startswith(HOME_PREFIXES) or m.endswith(('/', os.sep)):
+        return False
+    # Shell commands retain ~/ while tool paths are expanded. Neither spelling matches a backup or child.
+    expanded = str(store.expand_path(m))
+    pattern = rf'(?<![\w/])(?:{re.escape(m)}|{re.escape(expanded)})(?![\w/.-])'
+    return any(re.search(pattern, h) for h in hay if h and (m in h or expanded in h))
+
+
 def recall(tool_event, seat, domain=''):
     """Plain entries that mention a path or command the tool call touches: [(store, file, name, description)]."""
     if not config.feature('memory'):
         return []
     tl = tool_event or {}
-    hay = [str(Path(p).expanduser()) for p in tl.get('paths', [])] + [tl.get('command', '')]
+    hay = [str(store.expand_path(p)) for p in tl.get('paths', [])] + [tl.get('command', '')]
     hits = []
     for d in stores(seat, domain):
         for f, info in mentions(d).items():
-            for m in info['mentions']:
-                mm = str(Path(m).expanduser()) if m.startswith('~') else m
-                if any(h and (h.endswith(mm) or (len(mm) > 6 and mm in h)) for h in hay):
-                    hits.append((str(d), f, info['name'], info['description']))
-                    break
+            if any(_mention_matches(m, hay) for m in info['mentions']):
+                hits.append((str(d), f, info['name'], info['description']))
     return hits
 
 
@@ -522,13 +537,13 @@ def global_rules():
 
 def rule_domain(p):
     """Only files in a domain's own memory directory can define its declarative rules."""
-    return domain_memory(Path(p).expanduser().resolve().parent)
+    return domain_memory(store.expand_path(p).resolve().parent)
 
 
 def domain_memory(directory):
     domain = domain_of(directory)
     expected = store.home().resolve() / 'domains' / domain / 'memory'
-    return domain if domain and Path(directory).expanduser().resolve() == expected else ''
+    return domain if domain and store.expand_path(directory).resolve() == expected else ''
 
 
 def rule_key(name, domain=''):
@@ -599,7 +614,7 @@ def write_note(d, name, description, type_, body, **fields):
 
 def promote(path):
     """Move a seat's entry into global memory. Returns the new path."""
-    src = Path(path).expanduser()
+    src = store.expand_path(path)
     dst = global_dir() / src.name
     store.managed_path(src, src.parent)
     if src.suffix != '.md' or src.name == 'MEMORY.md' or not (

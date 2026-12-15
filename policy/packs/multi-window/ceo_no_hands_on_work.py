@@ -91,7 +91,7 @@ def check(e, ctx):
     if tl.get('kind') == 'write':
         paths = tl.get('paths') or []
         for item in paths:
-            path = (Path(cwd) / Path(item).expanduser()).resolve()
+            path = (Path(cwd) / store.expand_path(item)).resolve()
             if not (inside(path, writes) or temporary(path)):
                 return 'Assign this project edit to a worker window.'
         if not paths:

@@ -224,7 +224,7 @@ def test_exit(e, ctx):
 # ------------------------------------------------------------ never edit a running shell script in place
 
 def script_running(p):
-    p = Path(p).expanduser()
+    p = store.expand_path(p)
     try:
         out = subprocess.run(['ps', '-axo', 'command='], capture_output=True, text=True, timeout=3).stdout
     except (OSError, subprocess.TimeoutExpired):
@@ -578,7 +578,7 @@ def foreign_domain(path, ctx):
     root = store.home().resolve() / 'domains'
     actual = Path(shell.absolute(path))
     # Check both spellings so a symlink can't turn a write to another store into a domain write.
-    lexical = Path(os.path.abspath(Path(path).expanduser()))
+    lexical = Path(os.path.abspath(store.expand_path(path)))
     if not (actual.is_relative_to(root) or lexical.is_relative_to(store.path('domains').absolute())):
         return ''
     dom = memory.domain_of(path)
@@ -703,7 +703,7 @@ def _antigravity_brain_roots(env=None):
 
     def add(p):
         try:
-            resolved = Path(p).expanduser()
+            resolved = store.expand_path(p)
         except OSError:
             return
         key = str(resolved)

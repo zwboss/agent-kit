@@ -497,7 +497,7 @@ def project_root(cwd):
             return str(Path(p.stdout.strip()).resolve())
     except (OSError, subprocess.TimeoutExpired):
         pass
-    return str(Path(cwd).expanduser().resolve())
+    return str(store.expand_path(cwd).resolve())
 
 
 def worktree_root(cwd):
@@ -535,7 +535,7 @@ def ephemeral(e):
     pol = config.policy()
     if any(os.environ.get(v) for v in pol.get('ephemeral_env') or ['AGENT_KIT_EPHEMERAL']):
         return True
-    cwd = Path(e.get('cwd') or os.getcwd()).expanduser()
+    cwd = store.expand_path(e.get('cwd') or os.getcwd())
     resolved_cwd = None
     for entry in pol.get('ephemeral_paths') or []:
         expanded = config.expanded_path(entry)
