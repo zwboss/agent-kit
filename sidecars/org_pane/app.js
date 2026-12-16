@@ -2,6 +2,7 @@
   const ACTIVE_POLL_MS = 2500;
   const IDLE_POLL_MS = 4000;
   const MAX_BACKOFF_MS = 30000;
+  const STREAM_RETRY_MS = 1000;
   const UNREAD_FRESH_MS = 60 * 60 * 1000;
   const PREF_KEY = 'agent-kit-org-pane:prefs:v1';
 
@@ -43,16 +44,27 @@
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[c]));
 
+  function localPrefs() {
+    try {
+      return JSON.parse(localStorage.getItem(PREF_KEY) || '{}') || {};
+    } catch {
+      return {};
+    }
+  }
+
   function loadPrefs() {
     try {
-      const raw = window.sidecar?.loadPrefs?.() ?? JSON.parse(localStorage.getItem(PREF_KEY) || '{}');
+      const host = window.sidecar?.loadPrefs?.();
+      const raw = host ?? localPrefs();
+      const seenReplyAt = raw.seenReplyAt && typeof raw.seenReplyAt === 'object' ? { ...raw.seenReplyAt } : {};
+      if (host && !window.sidecar.isGlobalView) mergeSeen(localPrefs().seenReplyAt || {}, seenReplyAt);
       return {
         window: ['24h', '7d', 'open'].includes(raw.window) ? raw.window : '24h',
         tab: ['map', 'flows'].includes(raw.tab) ? raw.tab : 'map',
         collapsedDomains: Array.isArray(raw.collapsedDomains) ? raw.collapsedDomains : [],
         preferredSessions: raw.preferredSessions && typeof raw.preferredSessions === 'object' ? raw.preferredSessions : {},
         customLayout: raw.customLayout && typeof raw.customLayout === 'object' ? raw.customLayout : null,
-        seenReplyAt: raw.seenReplyAt && typeof raw.seenReplyAt === 'object' ? raw.seenReplyAt : {},
+        seenReplyAt,
       };
     } catch {
       return { window: '24h', tab: 'map', collapsedDomains: [], preferredSessions: {}, customLayout: null, seenReplyAt: {} };
@@ -60,6 +72,8 @@
   }
   function savePrefs() {
     try {
+      // A storage event from a sibling window may still be queued.
+      mergeSeen(loadPrefs().seenReplyAt);
       const prefs = {
         window: state.window,
         tab: state.tab,
@@ -68,8 +82,12 @@
         customLayout: state.customLayout,
         seenReplyAt: state.seenReplyAt,
       };
-      if (window.sidecar?.savePrefs) window.sidecar.savePrefs(prefs);
-      else localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
+      if (window.sidecar?.savePrefs) {
+        window.sidecar.savePrefs(prefs);
+        if (window.sidecar.isGlobalView) return;
+        // Native preference bridges do not dispatch cross-window storage events.
+        localStorage.setItem(PREF_KEY, JSON.stringify({ ...localPrefs(), seenReplyAt: prefs.seenReplyAt }));
+      } else localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
     } catch {
       // Ignore storage failures in restricted webviews.
     }
@@ -85,8 +103,6 @@
     preferredSessions: saved.preferredSessions,
     customLayout: saved.customLayout,
     seenReplyAt: saved.seenReplyAt,
-    prevStatusBySeat: new Map(),
-    finishedAtBySeat: new Map(),
     suppressClickUntil: 0,
     interaction: null,
     graph: null,
@@ -102,9 +118,15 @@
     lastTriggerEl: null,
     pollTimer: 0,
     abortCtrl: null,
+    streamCtrl: null,
+    streamQuery: '',
+    renderedQuery: '',
+    retryTimer: 0,
+    retryMs: STREAM_RETRY_MS,
     backoffMs: ACTIVE_POLL_MS,
     toastTimer: 0,
     wasHidden: false,
+    pageHidden: false,
     edgeRaf: 0,
   };
 
@@ -136,7 +158,7 @@
   const params = new URLSearchParams(location.search);
   const currentConv = () => window.sidecar?.conversationId || params.get('conversationId') || '';
   const globalDetailOnly = () => window.sidecar?.isGlobalView && !window.sidecar?.ui?.toggleConversation;
-  const isHidden = () => document.hidden || window.innerWidth === 0 || window.innerHeight === 0;
+  const isHidden = () => state.pageHidden || document.hidden || window.innerWidth === 0 || window.innerHeight === 0;
 
   function showToast(text) {
     const el = $('toast');
@@ -166,21 +188,15 @@
     return (seat?.sessions || []).filter(s => s.canJump);
   }
 
-  function replyStamp(seat) {
-    if (!seat) return '';
-    if (seat.lastReplyAt) return seat.lastReplyAt;
-    const finished = state.finishedAtBySeat.get(seat.id);
-    if (finished) return finished;
-    // Fallback when host sidecar process has not reloaded store.mjs yet:
-    if (seat.lastReplyAt === undefined && seat.status === 'waiting' && seat.lastActiveAt) {
-      return seat.lastActiveAt;
+  function mergeSeen(seen, target = state.seenReplyAt) {
+    for (const [id, stamp] of Object.entries(seen)) {
+      if (stamp > (target[id] || '')) target[id] = stamp;
     }
-    return '';
   }
 
   function hasUnreadReply(seat) {
-    if (!seat || seat.isCurrent || seat.status === 'working' || seat.status === 'unbound') return false;
-    const replyAt = replyStamp(seat);
+    if (!seat || seat.isCurrent || ['working', 'error', 'unbound'].includes(seat.status)) return false;
+    const replyAt = seat.lastReplyAt;
     if (!replyAt) return false;
     const seen = state.seenReplyAt[seat.id];
     if (seen) return replyAt > seen;
@@ -188,13 +204,20 @@
     return Number.isFinite(ms) && (Date.now() - ms) <= UNREAD_FRESH_MS;
   }
 
-  function markSeatSeen(seat) {
-    const stamp = replyStamp(seat);
-    if (!seat || !stamp) return false;
-    if (state.seenReplyAt[seat.id] === stamp) return false;
-    state.seenReplyAt[seat.id] = stamp;
+  function markSeatSeen(seatId, stamp) {
+    if (!stamp || state.seenReplyAt[seatId] >= stamp) return false;
+    state.seenReplyAt[seatId] = stamp;
     savePrefs();
     return true;
+  }
+
+  function markCurrentSeen() {
+    if (isHidden() || !document.hasFocus() || state.renderedQuery !== graphQuery()) return;
+    for (const seat of state.seatById.values()) {
+      if (!seat.isCurrent) continue;
+      const currentSession = seat.sessions?.find(s => s.isCurrent);
+      markSeatSeen(seat.id, currentSession?.lastReplyAt);
+    }
   }
 
   function pickTargetSession(seat) {
@@ -223,7 +246,11 @@
     const seat = state.seatById.get(seatId);
     if (!seat) return;
     state.lastTriggerEl = triggerEl;
-    if (markSeatSeen(seat)) renderMap();
+    const target = pickTargetSession(seat);
+    let viewed = seat;
+    if (seat.isCurrent) viewed = seat.sessions?.find(s => s.isCurrent);
+    else if (seat.sessions?.length > 1) viewed = target.session;
+    if (markSeatSeen(seatId, viewed?.lastReplyAt)) renderMap();
     if (globalDetailOnly()) {
       openDetail(seatId);
       showToast('全局总览页暂不支持一键切窗，已在详情展示会话 ID');
@@ -234,7 +261,6 @@
       showToast('已在当前窗口');
       return;
     }
-    const target = pickTargetSession(seat);
     if (target.mode === 'direct') {
       jumpToConversation(target.session.sid, seat.name);
       if (state.selectedSeatId) openDetail(seatId);
@@ -264,6 +290,107 @@
     $('live-label').textContent = text;
   }
 
+  function graphQuery() {
+    const query = new URLSearchParams({ window: state.window });
+    const conv = currentConv();
+    if (conv) query.set('conversationId', conv);
+    return query.toString();
+  }
+
+  function applyGraph(data, etag = data.etag) {
+    state.renderedQuery = state.streamQuery;
+    state.graph = data;
+    state.etag = etag || '';
+    state.seatById = new Map((data.seats || []).map(s => [s.id, s]));
+    markCurrentSeen();
+    renderAll();
+    if (state.selectedSeatId && state.seatById.has(state.selectedSeatId)) {
+      fetchSeatDetail(state.selectedSeatId, { silent: true });
+    }
+  }
+
+  function stopPolling() {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = 0;
+    state.abortCtrl?.abort();
+    state.abortCtrl = null;
+  }
+
+  function stopUpdates() {
+    stopPolling();
+    clearTimeout(state.retryTimer);
+    state.retryTimer = 0;
+    state.streamCtrl?.abort();
+    state.streamCtrl = null;
+  }
+
+  function startUpdates() {
+    stopUpdates();
+    if (isHidden()) return;
+    state.streamQuery = graphQuery();
+    state.retryMs = STREAM_RETRY_MS;
+    if (window.sidecar?.isGlobalView) fetchGraph({ force: true });
+    else openStream();
+  }
+
+  async function openStream() {
+    state.retryTimer = 0;
+    if (isHidden()) return;
+    const ctrl = new AbortController();
+    state.streamCtrl = ctrl;
+    const { signal } = ctrl;
+    let reader;
+    let timeout;
+    function reconnect() {
+      if (state.streamCtrl !== ctrl) return;
+      state.streamCtrl = null;
+      ctrl.abort();
+      if (isHidden()) return;
+      state.retryTimer = setTimeout(openStream, state.retryMs);
+      state.retryMs = Math.min(MAX_BACKOFF_MS, state.retryMs * 2);
+      if (!state.pollTimer && !state.abortCtrl) fetchGraph();
+    }
+    signal.addEventListener('abort', () => {
+      clearTimeout(timeout);
+      reader?.cancel?.()?.catch(() => {});
+    }, { once: true });
+    try {
+      // Some webviews buffer the entire response instead of exposing a stream.
+      timeout = setTimeout(reconnect, 5000);
+      const res = await apiFetch('/api/events?' + state.streamQuery, {
+        headers: { Accept: 'text/event-stream' }, signal,
+      });
+      if (signal.aborted || !res.ok || !res.body?.getReader) return;
+      reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (!signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done || signal.aborted) break;
+        buffer += decoder.decode(value, { stream: true });
+        let end;
+        while ((end = buffer.indexOf('\n\n')) !== -1) {
+          const frame = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          clearTimeout(timeout);
+          timeout = setTimeout(reconnect, 40_000);
+          const lines = frame.split('\n');
+          if (!lines.includes('event: graph')) continue;
+          if (state.streamQuery !== graphQuery()) return startUpdates();
+          const data = JSON.parse(lines.find(line => line.startsWith('data:')).slice(5));
+          stopPolling();
+          state.retryMs = STREAM_RETRY_MS;
+          applyGraph(data);
+          setLiveState('live', '实时');
+        }
+      }
+    } catch {
+      // Poll while the stream is unavailable, including on malformed frames.
+    } finally {
+      reconnect();
+    }
+  }
+
   async function fetchGraph({ force = false } = {}) {
     if (isHidden()) {
       setLiveState('paused', '已挂起');
@@ -273,21 +400,22 @@
     const ctrl = new AbortController();
     state.abortCtrl = ctrl;
 
-    const query = new URLSearchParams({ window: state.window });
-    const conv = currentConv();
-    if (conv) query.set('conversationId', conv);
+    const query = state.streamQuery;
+    const label = window.sidecar?.isGlobalView ? '实时' : '轮询中';
     const headers = {};
     if (!force && state.etag) headers['If-None-Match'] = state.etag;
 
     try {
-      const res = await apiFetch('/api/graph?' + query.toString(), {
+      const res = await apiFetch('/api/graph?' + query, {
         method: 'GET',
         headers,
         signal: ctrl.signal,
       });
+      if (ctrl.signal.aborted) return;
+      if (query !== graphQuery()) return startUpdates();
       if (res.status === 304) {
         state.backoffMs = hasWorkingSeat() ? ACTIVE_POLL_MS : IDLE_POLL_MS;
-        setLiveState('live', '实时');
+        setLiveState('live', label);
         if (state.selectedSeatId && state.seatById.has(state.selectedSeatId)) {
           fetchSeatDetail(state.selectedSeatId, { silent: true });
         }
@@ -304,31 +432,19 @@
         throw new Error(error?.message || `HTTP ${res.status}`);
       }
       const data = await res.json();
+      if (ctrl.signal.aborted) return;
+      if (query !== graphQuery()) return startUpdates();
       if (data.unchanged) {
-        setLiveState('live', '实时');
+        setLiveState('live', label);
         schedulePoll();
         return;
       }
-      state.graph = data;
-      state.etag = res.headers.get('ETag') || data.etag || '';
-      state.seatById = new Map((data.seats || []).map(s => [s.id, s]));
-      for (const s of state.seatById.values()) {
-        const prev = state.prevStatusBySeat.get(s.id);
-        if (prev === 'working' && s.status !== 'working' && !s.isCurrent) {
-          state.finishedAtBySeat.set(s.id, s.lastReplyAt || s.lastActiveAt || new Date().toISOString());
-        }
-        state.prevStatusBySeat.set(s.id, s.status);
-        if (s.isCurrent) markSeatSeen(s);
-      }
+      applyGraph(data, res.headers.get('ETag') || data.etag);
       state.backoffMs = hasWorkingSeat() ? ACTIVE_POLL_MS : IDLE_POLL_MS;
-      setLiveState('live', '实时');
-      renderAll();
-      if (state.selectedSeatId && state.seatById.has(state.selectedSeatId)) {
-        fetchSeatDetail(state.selectedSeatId, { silent: true });
-      }
+      setLiveState('live', label);
       schedulePoll();
     } catch (err) {
-      if (err.name === 'AbortError') return;
+      if (ctrl.signal.aborted || err.name === 'AbortError') return;
       state.backoffMs = Math.min(MAX_BACKOFF_MS, state.backoffMs * 2);
       setLiveState('stale', state.graph ? '重连中' : '加载失败');
       if (!state.graph) {
@@ -532,7 +648,7 @@
     const dutyText = seat.duty || (seat.role === 'governance' ? '全局规范、记忆与窗口治理' : '点击进入窗口');
     const timeText = relTime(seat.lastActiveAt) || STATUS_LABELS[seat.status] || '';
     const collapsed = laneToggleDomain && state.collapsedDomains.has(laneToggleDomain);
-    const replyAt = replyStamp(seat);
+    const replyAt = seat.lastReplyAt;
     const seatAction = globalDetailOnly() ? '查看详情' : '点击进入窗口';
     const jumpTip = unread
       ? `${seat.name} · 已回复 (${relTime(replyAt) || '刚刚'})，${seatAction}`
@@ -1194,7 +1310,7 @@
       state.etag = '';
       savePrefs();
       syncTabs();
-      fetchGraph({ force: true });
+      startUpdates();
       return;
     }
 
@@ -1219,7 +1335,7 @@
       state.etag = '';
       savePrefs();
       syncTabs();
-      fetchGraph({ force: true });
+      startUpdates();
       return;
     }
 
@@ -1315,7 +1431,7 @@
   function retryGraph() {
     window.sidecar?.retryConnection?.();
     if (!state.graph) setLiveState('stale', '重连中');
-    fetchGraph({ force: true });
+    startUpdates();
   }
   $('refresh-btn').addEventListener('click', retryGraph);
   $('retry-btn').addEventListener('click', retryGraph);
@@ -1323,7 +1439,6 @@
     state.customLayout = null;
     savePrefs();
     renderMap();
-    fetchGraph({ force: true });
     showToast('已恢复自动布局');
   });
 
@@ -1479,7 +1594,7 @@
     state.collapsedDomains = new Set(fresh.collapsedDomains);
     state.preferredSessions = fresh.preferredSessions;
     state.customLayout = fresh.customLayout;
-    state.seenReplyAt = fresh.seenReplyAt;
+    mergeSeen(fresh.seenReplyAt);
     if (state.graph) renderAll();
   }
 
@@ -1487,16 +1602,17 @@
     if (isHidden()) return;
     state.wasHidden = false;
     if (!window.sidecar?.isGlobalView) syncPrefsFromStorage();
-    fetchGraph();
+    if (state.streamQuery !== graphQuery()) return startUpdates();
+    markCurrentSeen();
+    if (window.sidecar?.isGlobalView) return fetchGraph();
+    if (!state.streamCtrl && !state.retryTimer) startUpdates();
   }
 
   function handleVisibility() {
     const hidden = isHidden();
     if (hidden && !state.wasHidden) {
       state.wasHidden = true;
-      clearTimeout(state.pollTimer);
-      state.pollTimer = 0;
-      if (state.abortCtrl) state.abortCtrl.abort();
+      stopUpdates();
       setLiveState('paused', '已挂起');
     } else if (!hidden && state.wasHidden) {
       refreshIfVisible();
@@ -1508,21 +1624,27 @@
     if (e.key === PREF_KEY) syncPrefsFromStorage();
   });
   window.addEventListener('focus', refreshIfVisible);
-  window.addEventListener('pageshow', refreshIfVisible);
+  window.addEventListener('pageshow', () => {
+    state.pageHidden = false;
+    refreshIfVisible();
+  });
   window.addEventListener('resize', handleVisibility);
-  document.addEventListener('visibilitychange', handleVisibility);
+  document.addEventListener('visibilitychange', () => {
+    if (isHidden()) handleVisibility();
+    else refreshIfVisible();
+  });
   window.addEventListener('pagehide', () => {
-    clearTimeout(state.pollTimer);
-    state.pollTimer = 0;
-    if (state.abortCtrl) state.abortCtrl.abort();
+    state.pageHidden = true;
+    stopUpdates();
   });
   new ResizeObserver(handleVisibility).observe(document.documentElement);
   new ResizeObserver(() => {
     if (state.tab === 'map') scheduleEdgeDraw();
   }).observe($('org-canvas'));
-  // Watchdog: recover polling if a hidden tab became visible without firing visibilitychange/resize.
+  // Recover from missed visibility events or a host changing the conversation in place.
   setInterval(() => {
-    if (!isHidden() && !state.pollTimer && !state.abortCtrl) {
+    if (!isHidden() && (state.streamQuery !== graphQuery() ||
+        (!state.streamCtrl && !state.retryTimer && !state.pollTimer && !state.abortCtrl))) {
       refreshIfVisible();
     }
   }, 5000);
@@ -1530,5 +1652,5 @@
   // Boot
   syncTabs();
   state.wasHidden = isHidden();
-  if (!state.wasHidden) fetchGraph({ force: true });
+  if (!state.wasHidden) startUpdates();
 })();

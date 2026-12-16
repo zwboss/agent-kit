@@ -16,7 +16,9 @@ const STATIC = new Map([
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
 ]);
-const BUSINESS = new Set(['GET /api/graph', 'GET /api/seat', 'POST /_sidecar/get-conversation-metadata']);
+const BUSINESS = new Set(['GET /api/graph', 'GET /api/seat', 'GET /api/events', 'POST /_sidecar/get-conversation-metadata']);
+const EVENT_INTERVAL_MS = 1_500;
+const KEEPALIVE_MS = 25_000;
 const MOCK_PRELOAD = String.raw`
 (() => {
   const params = new URLSearchParams(window.location.search);
@@ -92,6 +94,85 @@ export function createOrgPaneServer(options = {}) {
   const token = Buffer.from(env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '');
   const hostClient = synthetic ? null : createConversationClient({ env, fetch: options.fetch, now: options.now });
   const conversationClient = hostClient && (options.conversationClient ?? hostClient);
+  const subscribers = new Set();
+  let ticker;
+  let refreshing = false;
+
+  async function readConversations(refresh = false) {
+    if (!conversationClient) return;
+    try {
+      const ids = store.boundConversationIds?.() ?? [];
+      if (refresh) {
+        try {
+          const latest = await conversationClient.refreshNow?.(ids);
+          if (latest instanceof Map) return latest;
+        } catch {
+          // Fall back to the last successful snapshot.
+        }
+      }
+      return await conversationClient.getConversations(ids);
+    } catch {
+      // Conversation metadata is optional. Keep serving data from disk.
+    }
+  }
+
+  function unsubscribe(client) {
+    if (!subscribers.delete(client)) return;
+    clearTimeout(client.keepalive);
+    if (!subscribers.size) {
+      clearInterval(ticker);
+      ticker = undefined;
+    }
+  }
+
+  function pushGraph(client, graph) {
+    if (client.etag === graph.etag || client.response.writableNeedDrain) return;
+    client.response.write('event: graph\ndata: ' + JSON.stringify(graph) + '\n\n');
+    client.etag = graph.etag;
+    client.keepalive.refresh();
+  }
+
+  async function broadcast() {
+    if (refreshing || !subscribers.size) return;
+    refreshing = true;
+    try {
+      const clients = [...subscribers];
+      const liveConversations = await readConversations(true);
+      for (const client of clients) {
+        if (!subscribers.has(client)) continue;
+        try {
+          pushGraph(client, store.graph({ ...client.view, liveConversations }));
+        } catch {
+          unsubscribe(client);
+          client.response.destroy();
+        }
+      }
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function subscribe(response, view, graph) {
+    if (response.destroyed || !server.listening) return response.end();
+    response.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'private, no-store, no-transform',
+      'X-Accel-Buffering': 'no',
+    });
+    const client = { response, view, etag: null };
+    subscribers.add(client);
+    response.once('close', () => unsubscribe(client));
+    response.once('error', () => {
+      unsubscribe(client);
+      response.destroy();
+    });
+    client.keepalive = setTimeout(() => {
+      if (!response.writableNeedDrain) response.write(': keepalive\n\n');
+      client.keepalive.refresh();
+    }, KEEPALIVE_MS);
+    pushGraph(client, graph);
+    if (!ticker) ticker = setInterval(broadcast, EVENT_INTERVAL_MS);
+  }
 
   async function route(request, response) {
     const [path, query = ''] = (request.url || '').split(/\?(.*)/s, 2);
@@ -136,23 +217,21 @@ export function createOrgPaneServer(options = {}) {
       return;
     }
     const currentConversationId = params.get('conversationId') ?? '';
-    let liveConversations;
-    if (conversationClient) {
-      try {
-        liveConversations = await conversationClient.getConversations(store.boundConversationIds?.() ?? []);
-      } catch {
-        // Conversation metadata is optional. Keep serving data from disk.
-      }
-    }
+    const liveConversations = await readConversations();
     if (path === '/api/seat') {
       const result = store.seat(params.get('id'), { currentConversationId, liveConversations });
       if (result) json(response, 200, result);
       else json(response, 404, { error: 'not_found' });
       return;
     }
-    const graph = store.graph({ window: params.get('window') ?? '24h', currentConversationId, liveConversations });
+    const view = { window: params.get('window') ?? '24h', currentConversationId };
+    const graph = store.graph({ ...view, liveConversations });
     if (!graph) {
       json(response, 400, { error: 'invalid_window' });
+      return;
+    }
+    if (path === '/api/events') {
+      subscribe(response, view, graph);
       return;
     }
     if (sameValidator(request.headers['if-none-match'], graph.etag)) {
@@ -172,6 +251,15 @@ export function createOrgPaneServer(options = {}) {
     });
   });
   server.requestTimeout = 15_000;
+  // The server's 'close' event itself waits for long-lived responses to end.
+  const close = server.close.bind(server);
+  server.close = callback => {
+    for (const client of subscribers) {
+      unsubscribe(client);
+      client.response.end();
+    }
+    return close(callback);
+  };
   return server;
 }
 

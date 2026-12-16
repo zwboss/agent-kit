@@ -300,7 +300,7 @@ test('only a single jumpable conversation title replaces the seat name', t => {
   assert.equal(instance.seat(seatId).seat.conversationTitle, '');
 });
 
-test('live state is native evidence and updates activity while pause and errors take priority', t => {
+test('live running overrides a previous error, idle keeps errors and pause always takes priority', t => {
   const f = sample(t);
   const seatId = 'name:sample';
   const sid = 'live-session';
@@ -323,11 +323,184 @@ test('live state is native evidence and updates activity while pause and errors 
   assert.equal(seat().status, 'waiting');
   live.updateTime = 'invalid timestamp';
   assert.equal(seat().lastActiveAt, iso(now - MINUTE));
-  live.runState = 'RUN_STATE_RUNNING';
   f.writeTranscript(sid, [{ type: 'ERROR_MESSAGE' }], now);
   assert.equal(seat().status, 'error');
+  live.runState = 'RUN_STATE_RUNNING';
+  live.updateTime = now + 1;
+  assert.equal(seat().status, 'working');
   f.writeHome('state/paused.json', { sessions: [sid] }, now + 1);
   assert.equal(seat().status, 'paused');
+});
+
+test('idle overrides unfinished transcript and journal activity without inventing a reply', t => {
+  const f = sample(t);
+  const instance = store(f);
+  const live = { runState: 'RUN_STATE_IDLE', updateTime: now };
+  const liveConversations = new Map([['backend-main', live], ['frontend-main', live]]);
+  const graph = instance.graph({ liveConversations });
+  for (const id of [ids.backend, ids.frontend]) {
+    assert.equal(instance.seat(id).seat.status, 'working');
+    const seat = findSeat(graph, id);
+    assert.equal(seat.status, 'waiting');
+    assert.equal(seat.lastReplyAt, null);
+    assert.equal(seat.turnEnded, false);
+  }
+  live.runState = 'RUN_STATE_CANCELLING';
+  assert.equal(instance.seat(ids.backend, { liveConversations }).seat.status, 'working');
+});
+
+test('forced refresh shares requests, falls back to observation time and preserves replies across cancellation', async t => {
+  const f = sample(t);
+  const sid = fixtureSid(1);
+  const id = 'name:sample';
+  f.writeHome('seats.json', { seats: { [id]: { name: 'Sample', bound_sessions: [sid] } } });
+  let clock = now;
+  let updateTime;
+  let runState = 'RUN_STATE_RUNNING';
+  let calls = 0;
+  const client = createConversationClient({
+    env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:1234', ANTIGRAVITY_CSRF_TOKEN: 'test' },
+    now: () => clock,
+    fetch: async () => {
+      calls++;
+      return Response.json({ conversations: [{ id: sid, state: { runState, updateTime } }] });
+    },
+  });
+  const instance = store(f, () => clock);
+  const check = async (status, stamp) => {
+    const pending = client.refreshNow([sid]);
+    assert.equal(client.refreshNow([sid]), pending);
+    await pending;
+    const liveConversations = client.getConversations([sid]);
+    assert.equal(liveConversations.get(sid).completedAt, stamp);
+    const graph = findSeat(instance.graph({ liveConversations }), id);
+    assert.deepEqual(instance.seat(id, { liveConversations }).seat, graph);
+    for (const view of [graph, graph.primarySession]) {
+      assert.equal(view.status, status);
+      assert.equal(view.turnEnded, status === 'waiting');
+      assert.equal(view.lastReplyAt, stamp ? iso(stamp) : null);
+    }
+  };
+  await check('working', 0);
+  assert.equal(calls, 1);
+  runState = 'RUN_STATE_IDLE';
+  await check('waiting', now);
+  clock += 100;
+  await check('waiting', now);
+  f.writeTranscript(sid, [{ type: 'USER_INPUT' }], clock);
+  runState = 'RUN_STATE_RUNNING';
+  await check('working', now);
+  runState = 'RUN_STATE_CANCELLING';
+  await check('working', now);
+  runState = 'RUN_STATE_IDLE';
+  updateTime = iso(clock + 50);
+  await check('waiting', now);
+  assert.equal(calls, 6);
+});
+
+test('late idle observations cannot move a read transcript reply forward or relight its dot', async t => {
+  const f = sample(t);
+  const sid = 'gov-main';
+  const replyAt = now - 2000;
+  f.writeTranscript(sid, [{ type: 'PLANNER_RESPONSE', completed_at: iso(replyAt) }], replyAt);
+  const instance = store(f);
+  let runState = 'RUN_STATE_RUNNING';
+  const client = createConversationClient({
+    env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:1234', ANTIGRAVITY_CSRF_TOKEN: 'test' },
+    now: () => now,
+    fetch: async () => Response.json({ conversations: [{
+      id: sid, state: { runState, updateTime: iso(replyAt + 200) },
+    }] }),
+  });
+  const storage = new Map();
+  const viewer = await paneWindow(t, { storage, conversationId: sid });
+  viewer.document.focused = true;
+  const running = await client.refreshNow();
+  await viewer.push(instance.seat(ids.governance, { currentConversationId: sid, liveConversations: running }).seat);
+  const observer = await paneWindow(t, { storage });
+  runState = 'RUN_STATE_IDLE';
+  const liveConversations = await client.refreshNow();
+  assert.equal(liveConversations.get(sid).completedAt, replyAt + 200);
+  const seat = findSeat(instance.graph({ liveConversations }), ids.governance);
+  assert.equal(seat.lastReplyAt, iso(replyAt));
+  assert.equal(seat.primarySession.lastReplyAt, iso(replyAt));
+  await observer.push({ ...seat, role: 'direct' });
+  assert.match(observer.html(), /seat-card/);
+  assert.doesNotMatch(observer.html(), /unread-reply-dot|已回复/);
+  f.writeTranscript(sid, [{ type: 'PLANNER_RESPONSE', completed_at: iso(now) }], now);
+  await observer.push({ ...instance.seat(ids.governance, { liveConversations }).seat, role: 'direct' });
+  assert.match(observer.html(), /unread-reply-dot/);
+});
+
+test('cancelling an unfinished first turn does not produce a reply', async t => {
+  const instance = store(sample(t));
+  const sid = 'backend-main';
+  let runState;
+  const client = createConversationClient({
+    env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:1234', ANTIGRAVITY_CSRF_TOKEN: 'test' },
+    now: () => now,
+    fetch: async () => Response.json({ conversations: [{ id: sid, state: { runState, updateTime: iso(now) } }] }),
+  });
+  for (runState of ['RUN_STATE_RUNNING', 'RUN_STATE_CANCELLING', 'RUN_STATE_IDLE']) {
+    const liveConversations = await client.refreshNow();
+    assert.equal(liveConversations.get(sid).completedAt, 0);
+    const seat = instance.seat(ids.backend, { liveConversations }).seat;
+    assert.equal(seat.lastReplyAt, null);
+    assert.equal(seat.turnEnded, false);
+    assert.equal(seat.status, runState === 'RUN_STATE_IDLE' ? 'waiting' : 'working');
+  }
+});
+
+test('failed refreshes keep live state for 30 seconds, then fall back to disk until recovery', async t => {
+  const instance = store(sample(t));
+  let clock = now;
+  let offline = false;
+  const client = createConversationClient({
+    env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:1234', ANTIGRAVITY_CSRF_TOKEN: 'test' },
+    now: () => clock,
+    fetch: async () => {
+      if (offline) throw new Error('offline');
+      return Response.json({ conversations: [
+        { id: 'backend-main', state: { runState: 'RUN_STATE_IDLE' } },
+        { id: 'gov-main', state: { runState: 'RUN_STATE_RUNNING' } },
+      ] });
+    },
+  });
+  const statuses = liveConversations => {
+    const graph = instance.graph({ liveConversations });
+    return [ids.backend, ids.governance].map(id => findSeat(graph, id).status);
+  };
+  const live = ['waiting', 'working'];
+  assert.deepEqual(statuses(await client.refreshNow()), live);
+  offline = true;
+  clock += 15_000;
+  assert.deepEqual(statuses(await client.refreshNow()), live);
+  clock += 15_000;
+  assert.deepEqual(statuses(await client.refreshNow()), live);
+  clock++;
+  assert.equal(client.getConversations().size, 0);
+  assert.deepEqual(statuses(await client.refreshNow()), ['working', 'waiting']);
+  offline = false;
+  assert.deepEqual(statuses(await client.refreshNow()), live);
+});
+
+test('a successful list cannot extend a failing supplemental conversation indefinitely', async () => {
+  const sid = fixtureSid(1);
+  let clock = now;
+  const client = createConversationClient({
+    env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:1234', ANTIGRAVITY_CSRF_TOKEN: 'test' },
+    now: () => clock,
+    fetch: async url => {
+      if (url.endsWith('ListConversations')) return Response.json({ conversations: [{ id: 'listed' }] });
+      if (clock > now) throw new Error('lookup unavailable');
+      return Response.json({ id: sid, state: { runState: 'RUN_STATE_RUNNING' } });
+    },
+  });
+  assert.equal((await client.refreshNow([sid])).size, 2);
+  clock += 30_000;
+  assert.equal((await client.refreshNow([sid])).size, 2);
+  clock++;
+  assert.deepEqual([...(await client.refreshNow([sid])).keys()], ['listed']);
 });
 
 test('joint status gives pause scope, explicit errors and no false working journal dot', t => {
@@ -672,7 +845,308 @@ test('host authorization gates all business routes and permits both exact token 
   await response.text();
 });
 
-test('host graph and seat share ConversationService refreshes, supplements and the ten-second cache', async t => {
+async function graphStream(url, headers = {}) {
+  const response = await fetch(url, { headers });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  async function frame() {
+    while (!buffer.includes('\n\n')) {
+      const { done, value } = await reader.read();
+      if (done) return null;
+      buffer += value;
+    }
+    const end = buffer.indexOf('\n\n');
+    const result = buffer.slice(0, end);
+    buffer = buffer.slice(end + 2);
+    return result;
+  }
+  return {
+    frame,
+    cancel: () => reader.cancel(),
+    async graph() {
+      const event = await frame();
+      assert.match(event, /^event: graph\ndata: [^\n]+$/);
+      return JSON.parse(event.slice('event: graph\ndata: '.length));
+    },
+  };
+}
+
+test('events authenticate, share one ticker, skip unchanged graphs and stop on last disconnect',
+    { timeout: 9000 }, async t => {
+  const f = sample(t);
+  const sid = fixtureSid(1);
+  const id = 'name:sample';
+  f.writeHome('seats.json', { seats: { [id]: { name: 'Sample', bound_sessions: [sid] } } });
+  let refreshes = 0;
+  const live = new Map([[sid, { runState: 'RUN_STATE_RUNNING', updateTime: now }]]);
+  const env = {
+    ANTIGRAVITY_SIDECAR_UI_TOKEN: 'test-token', ANTIGRAVITY_LS_ADDRESS: 'localhost:1234',
+    ANTIGRAVITY_CSRF_TOKEN: 'test',
+  };
+  const received = [];
+  const server = createOrgPaneServer({ store: store(f), env, conversationClient: {
+    getConversations: () => live,
+    async refreshNow(bound) {
+      received.push(bound);
+      if (++refreshes === 1) throw new Error('temporary failure');
+      live.set(sid, { runState: 'RUN_STATE_IDLE', updateTime: now, completedAt: now });
+    },
+  } });
+  const url = await listen(t, server) + '/api/events';
+  const start = t.mock.method(globalThis, 'setInterval');
+  const stop = t.mock.method(globalThis, 'clearInterval');
+  const tickers = () => start.mock.calls.filter(call => call.arguments[1] === 1500);
+  const stopped = () => stop.mock.calls.some(call => call.arguments[0] === tickers()[0].result);
+  for (const [path, status] of [['', 401], ['?token=wrong', 401], ['?token=test-token&window=bad', 400]]) {
+    const response = await fetch(url + path);
+    assert.equal(response.status, status);
+    await response.text();
+  }
+  assert.equal(tickers().length, 0);
+  const a = await graphStream(url + '?conversationId=' + sid, { 'X-Sidecar-Token': 'test-token' });
+  const b = await graphStream(url + '?token=test-token&window=7d');
+  const initial = await Promise.all([a.graph(), b.graph()]);
+  assert.equal(refreshes, 0);
+  assert.equal(tickers().length, 1);
+  assert.deepEqual(initial.map(g => g.window), ['24h', '7d']);
+  assert.deepEqual(initial.map(g => findSeat(g, id).isCurrent), [true, false]);
+  assert.ok(initial.every(g => findSeat(g, id).status === 'working'));
+  const changed = await Promise.all([a.graph(), b.graph()]);
+  assert.deepEqual(received, [[sid], [sid]]);
+  for (const [i, graph] of changed.entries()) {
+    assert.notEqual(graph.etag, initial[i].etag);
+    assert.equal(graph.window, initial[i].window);
+    assert.equal(findSeat(graph, id).isCurrent, i === 0);
+    assert.equal(findSeat(graph, id).status, 'waiting');
+    assert.equal(findSeat(graph, id).lastReplyAt, iso(now));
+  }
+  await a.cancel();
+  assert.equal(stopped(), false);
+  await b.cancel();
+  await eventually(stopped, Boolean);
+});
+
+test('events send keepalives and server.close ends active streams and clears timers', { timeout: 5000 }, async t => {
+  const f = sample(t);
+  const server = createOrgPaneServer({ standalone: true, requireToken: false, store: store(f), env: {} });
+  const url = await listen(t, server);
+  const start = t.mock.method(globalThis, 'setInterval');
+  const stop = t.mock.method(globalThis, 'clearInterval');
+  const timers = t.mock.method(globalThis, 'setTimeout');
+  const clear = t.mock.method(globalThis, 'clearTimeout');
+  const stream = await graphStream(url + '/api/events?window=open');
+  assert.equal((await stream.graph()).window, 'open');
+  const ticker = start.mock.calls.find(call => call.arguments[1] === 1500);
+  const heartbeat = timers.mock.calls.find(call => call.arguments[1] === 25_000);
+  heartbeat.arguments[0]();
+  assert.equal(await stream.frame(), ': keepalive');
+  const closed = once(server, 'close');
+  server.close();
+  assert.equal(await stream.frame(), null);
+  await closed;
+  assert.ok(stop.mock.calls.some(call => call.arguments[0] === ticker.result));
+  assert.ok(clear.mock.calls.some(call => call.arguments[0] === heartbeat.result));
+});
+
+// Run the shipped app with separate window realms, a shared storage area and controlled streams.
+async function paneWindow(t, { storage = new Map(), conversationId = '', isGlobalView = false } = {}) {
+  const noop = () => {};
+  const elements = new Map();
+  const timers = new Map();
+  const requests = [];
+  const streams = [];
+  const listeners = {};
+  const events = { addEventListener(name, fn) { listeners[name] = fn; } };
+  const element = () => ({
+    style: {}, dataset: {}, classList: { toggle: noop, add: noop, remove: noop },
+    addEventListener: noop, appendChild: noop, setAttribute: noop, remove: noop,
+  });
+  const document = {
+    ...events, documentElement: element(), createElement: element, querySelectorAll: () => [],
+    hidden: false, focused: false, hasFocus: () => document.focused,
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, element());
+      return elements.get(id);
+    },
+  };
+  const sidecar = {
+    conversationId, isGlobalView,
+    fetch(path, options) {
+      requests.push({ path, ...options });
+      if (path.startsWith('/api/graph?')) return Response.json({ seats: [], etag: 'poll' });
+      if (sidecar.buffered) return { ok: true, body: null };
+      return new Response(new ReadableStream({ start(controller) { streams.push(controller); } }));
+    },
+  };
+  const Observer = class { observe() {} };
+  await runInNewContext(readFileSync(new URL('../app.js', import.meta.url), 'utf8'), {
+    document, window: { ...events, sidecar, innerWidth: 800, innerHeight: 600 }, location: { search: '' },
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    ResizeObserver: Observer, MutationObserver: Observer, getComputedStyle: () => ({ color: 'rgb(0,0,0)' }),
+    requestAnimationFrame: noop, cancelAnimationFrame: noop, setInterval: noop,
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout: fn => timers.delete(fn), AbortController, TextDecoder, URLSearchParams,
+  });
+  t.after(() => listeners.pagehide());
+  return {
+    document, listeners, requests, streams, sidecar,
+    html: () => elements.get('org-layers').innerHTML,
+    label: () => elements.get('live-label').textContent,
+    async fire(ms) {
+      const timer = [...timers].find(([, wait]) => wait === ms);
+      assert.ok(timer, 'expected timer ' + ms);
+      timers.delete(timer[0]);
+      timer[0]();
+      await delay(0);
+    },
+    async push(seat) {
+      const data = { seats: [{ role: 'direct', id: 'sample', name: '示例', ...seat }] };
+      const bytes = new TextEncoder().encode(': keepalive\n\nevent: graph\ndata: ' + JSON.stringify(data) + '\n\n');
+      const stream = streams.at(-1);
+      const split = bytes.indexOf(0xe7) + 1;
+      stream.enqueue(bytes.slice(0, split));
+      stream.enqueue(bytes.slice(split, -1));
+      stream.enqueue(bytes.slice(-1));
+      await delay(0);
+    },
+  };
+}
+
+test('background panes leave replies unread until focus or a visible return, then sync other windows', async t => {
+  const storage = new Map();
+  const background = await paneWindow(t, { storage, conversationId: 'sample' });
+  const foreground = await paneWindow(t, { storage, conversationId: 'other' });
+  // A native preference bridge can lag behind the browser's storage event.
+  background.sidecar.savePrefs = () => {};
+  foreground.sidecar.loadPrefs = () => ({});
+  foreground.document.focused = true;
+  const reply = { status: 'waiting', lastReplyAt: iso(Date.now()) };
+  const current = data => ({ ...data, isCurrent: true, sessions: [{ ...data, sid: 'sample', isCurrent: true }] });
+  await background.push(current(reply));
+  await foreground.push(reply);
+  assert.equal(storage.size, 0);
+  assert.match(foreground.html(), /unread-reply-dot/);
+  assert.match(foreground.html(), /已回复/);
+  assert.match(foreground.html(), /示例/);
+  assert.equal(foreground.label(), '实时');
+  background.document.hidden = true;
+  background.document.focused = true;
+  background.listeners.focus();
+  await background.push(current(reply));
+  assert.equal(storage.size, 0);
+  background.document.hidden = false;
+  background.listeners.visibilitychange();
+  const [key] = storage.keys();
+  assert.equal(JSON.parse(storage.get(key)).seenReplyAt.sample, reply.lastReplyAt);
+  foreground.listeners.storage({ key });
+  assert.doesNotMatch(foreground.html(), /unread-reply-dot/);
+
+  await foreground.push({ status: 'working' });
+  await foreground.push({ status: 'waiting', lastActiveAt: iso(Date.now() + 1) });
+  assert.doesNotMatch(foreground.html(), /已回复/);
+  const next = { ...reply, lastReplyAt: iso(Date.now() + 2) };
+  background.document.focused = false;
+  await background.push(current(next));
+  assert.equal(JSON.parse(storage.get(key)).seenReplyAt.sample, reply.lastReplyAt);
+  background.document.focused = true;
+  background.listeners.focus();
+  assert.equal(JSON.parse(storage.get(key)).seenReplyAt.sample, next.lastReplyAt);
+});
+
+test('viewing one session only acknowledges its own reply on a shared seat', async t => {
+  const storage = new Map();
+  const pane = await paneWindow(t, { storage, conversationId: 'a' });
+  const observer = await paneWindow(t, { storage, conversationId: 'other' });
+  pane.document.focused = true;
+  const a = { sid: 'a', canJump: true, isCurrent: true, lastReplyAt: null };
+  const b = { sid: 'b', canJump: true, lastReplyAt: iso(now) };
+  const shared = { status: 'waiting', isCurrent: true, lastReplyAt: b.lastReplyAt, sessions: [b, a] };
+  await pane.push(shared);
+  assert.equal(storage.size, 0);
+  a.lastReplyAt = iso(now - 1000);
+  await pane.push(shared);
+  pane.listeners.focus();
+  const [key] = storage.keys();
+  assert.equal(JSON.parse(storage.get(key)).seenReplyAt.sample, a.lastReplyAt);
+  observer.listeners.storage({ key });
+  await observer.push({ ...shared, isCurrent: false, sessions: [{ ...a, isCurrent: false }, b] });
+  assert.match(observer.html(), /unread-reply-dot/);
+  observer.listeners.click({ target: { closest: selector => selector === '[data-action]' ?
+    { dataset: { action: 'jump', seatId: 'sample' } } : null } });
+  assert.equal(JSON.parse(storage.get(key)).seenReplyAt.sample, a.lastReplyAt);
+  assert.match(observer.html(), /unread-reply-dot/);
+  pane.sidecar.conversationId = 'b';
+  pane.listeners.focus();
+  await pane.push({ ...shared, sessions: [{ ...a, isCurrent: false }, { ...b, isCurrent: true }] });
+  observer.listeners.storage({ key });
+  assert.doesNotMatch(observer.html(), /unread-reply-dot/);
+});
+
+test('an error seat never shows a reply dot alongside the error signal', async t => {
+  const pane = await paneWindow(t);
+  await pane.push({ status: 'error', lastReplyAt: iso(Date.now()) });
+  assert.match(pane.html(), /异常/);
+  assert.doesNotMatch(pane.html(), /unread-reply-dot|已回复/);
+});
+
+test('a host switching conversations in place cannot acknowledge the previous graph on focus', async t => {
+  const storage = new Map();
+  const pane = await paneWindow(t, { storage, conversationId: 'previous' });
+  const reply = { status: 'waiting', lastReplyAt: iso(Date.now()) };
+  await pane.push({ ...reply, isCurrent: true, sessions: [{ ...reply, sid: 'previous', isCurrent: true }] });
+  pane.sidecar.conversationId = 'next';
+  pane.document.focused = true;
+  pane.listeners.focus();
+  pane.listeners.visibilitychange();
+  assert.equal(pane.requests[0].signal.aborted, true);
+  assert.equal(pane.requests.at(-1).path, '/api/events?window=24h&conversationId=next');
+  assert.equal(storage.size, 0);
+  await pane.push({ ...reply, isCurrent: false, sessions: [{ sid: 'previous', canJump: true }] });
+  assert.match(pane.html(), /unread-reply-dot/);
+  pane.listeners.click({ target: { closest: selector => selector === '[data-action]' ?
+    { dataset: { action: 'jump', seatId: 'sample' } } : null } });
+  assert.doesNotMatch(pane.html(), /unread-reply-dot/);
+  assert.equal(JSON.parse([...storage.values()][0]).seenReplyAt.sample, reply.lastReplyAt);
+});
+
+test('app resubscribes on range changes, polls during backoff and leaves MCP on polling', async t => {
+  const pane = await paneWindow(t, { conversationId: 'example' });
+  const first = pane.requests[0];
+  assert.equal(first.path, '/api/events?window=24h&conversationId=example');
+  assert.equal(first.headers.Accept, 'text/event-stream');
+  await pane.push({ status: 'working' });
+  assert.match(pane.html(), /工作中/);
+  for (const window of ['7d', 'open']) {
+    const previous = pane.requests.at(-1);
+    pane.listeners.click({ target: { closest: () => ({ dataset: { window } }) } });
+    assert.equal(previous.signal.aborted, true);
+    assert.equal(pane.requests.at(-1).path, '/api/events?window=' + window + '&conversationId=example');
+    await pane.push({ status: 'waiting' });
+  }
+  pane.streams.at(-1).close();
+  await delay(0);
+  assert.equal(pane.requests.at(-1).path, '/api/graph?window=open&conversationId=example');
+  assert.equal(pane.label(), '轮询中');
+  pane.sidecar.buffered = true;
+  await pane.fire(1000);
+  pane.sidecar.buffered = false;
+  await pane.fire(2000);
+  await pane.push({ status: 'working' });
+  assert.equal(pane.label(), '实时');
+  assert.match(pane.html(), /工作中/);
+  pane.document.hidden = true;
+  pane.listeners.visibilitychange();
+  assert.equal(pane.requests.at(-1).signal.aborted, true);
+  const global = await paneWindow(t, { isGlobalView: true });
+  await delay(0);
+  await global.fire(4000);
+  assert.deepEqual(global.requests.map(r => r.path), ['/api/graph?window=24h', '/api/graph?window=24h']);
+  assert.equal(global.requests[1].headers['If-None-Match'], 'poll');
+});
+
+test('host graph and seat share ConversationService refreshes, supplements and the two-second cache', async t => {
   const f = sample(t);
   const listed = 'name:listed';
   const supplemented = 'name:supplemented';
@@ -754,7 +1228,7 @@ test('host graph and seat share ConversationService refreshes, supplements and t
   title = 'Second title';
   runState = 'RUN_STATE_IDLE';
   getFails = true;
-  clock += 9_999;
+  clock += 1_999;
   assert.equal((await graph()).etag, firstGraph.etag);
   assert.equal(listCalls().length, 1);
   clock += 1;
@@ -765,7 +1239,7 @@ test('host graph and seat share ConversationService refreshes, supplements and t
   assert.equal(listCalls().length, 2);
   assert.equal(getCalls().length, 20);
 
-  clock += 10_000;
+  clock += 2_000;
   listFails = true;
   await eventually(async () => {
     assert.equal((await graph()).etag, refreshed.etag);
@@ -832,6 +1306,7 @@ test('the conversation cache stores only projected and redacted RPC fields', asy
     summary: 'password=[redacted] ' + 'b'.repeat(100),
     runState: 'RUN_STATE_IDLE',
     updateTime: now,
+    completedAt: 0,
   });
 });
 
@@ -898,7 +1373,7 @@ test('a stalled ConversationService body times out while graph and seat return d
   assert.equal(findSeat(await graph(), seatId).name, 'Sample seat');
   assert.equal(callCount, 1);
   stalled = false;
-  clockOffset += 10_000;
+  clockOffset += 2_000;
   await eventually(graph, result => findSeat(result, seatId).name === 'Recovered title');
   assert.equal(callCount, 2);
 });

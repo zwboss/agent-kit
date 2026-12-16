@@ -500,14 +500,22 @@ function sessionView(brain, sid, bound, state, id, paused, current, now, liveCon
   const updateTime = liveConv?.updateTime;
   const liveAt = typeof updateTime === 'number' ? new Date(updateTime).getTime() || 0 : timestamp(updateTime);
   const at = Math.max(touched, transcript?.mtime ?? 0, liveAt);
-  const replyAt = transcript ? (transcript.lastReplyAt || (transcript.turnEnded ? transcript.mtime : 0)) : 0;
+  const transcriptReplyAt = transcript ? (transcript.lastReplyAt || (transcript.turnEnded ? transcript.mtime : 0)) : 0;
+  // A later idle observation must not turn the same transcript reply into a new one.
+  const replyAt = transcriptReplyAt || liveConv?.completedAt || 0;
+  const runState = liveConv?.runState;
+  const idle = runState === 'RUN_STATE_IDLE';
+  const running = runState === 'RUN_STATE_RUNNING' || runState === 'RUN_STATE_CANCELLING';
+  const turnEnded = Boolean(transcript?.turnEnded || (idle && replyAt > 0));
   const scope = pauseScope(paused, sid, string(state?.project) || (id.startsWith('dir:') ? id.slice(4) : ''));
   const journalStart = object(state?.j) ? timestamp(state.j.start) : 0;
-  const active = liveConv?.runState === 'RUN_STATE_RUNNING' || (transcript ?
-    transcript.hasStep && !transcript.turnEnded && now - transcript.mtime < ACTIVE :
-    touched && now - touched < ACTIVE &&
-      journalStart > 0 && journalStart <= now && now - journalStart <= MAX_JOURNAL_TURN_AGE);
-  const error = transcript && (transcript.modelError ||
+  let active = running;
+  if (!running && !idle) {
+    active = transcript ? transcript.hasStep && !transcript.turnEnded && now - transcript.mtime < ACTIVE :
+      touched && now - touched < ACTIVE &&
+        journalStart > 0 && journalStart <= now && now - journalStart <= MAX_JOURNAL_TURN_AGE;
+  }
+  const error = runState !== 'RUN_STATE_RUNNING' && transcript && (transcript.modelError ||
     transcript.toolError && now - (transcript.errorAt || transcript.mtime) >= TOOL_ERROR_GRACE);
   const status = scope ? 'paused' : error ? 'error' : active ? 'working' : 'waiting';
   return {
@@ -515,7 +523,7 @@ function sessionView(brain, sid, bound, state, id, paused, current, now, liveCon
     conversationTitle: liveConv?.title || '',
     isCurrent: sid === current,
     status, pausedScope: scope, lastActiveAt: iso(at),
-    turnEnded: Boolean(transcript?.turnEnded), lastReplyAt: iso(replyAt),
+    turnEnded, lastReplyAt: iso(replyAt),
   };
 }
 

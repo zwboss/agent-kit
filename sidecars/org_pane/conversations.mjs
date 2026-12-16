@@ -3,7 +3,8 @@ import { clean, string, timestamp, UUID_SID } from './store.mjs';
 const LOOPBACK_ADDRESS = /^(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})$/i;
 const SERVICE = '/product.v1.ConversationService/';
 const TIMEOUT_MS = 1500;
-const TTL_MS = 10_000;
+const TTL_MS = 2_000;
+const MAX_STALE_MS = 30_000;
 const GET_LIMIT = 10;
 
 function project(conversation) {
@@ -27,6 +28,9 @@ export function createConversationClient({ env = process.env, fetch = globalThis
     'x-antigravity-csrf-token': token,
   };
   let cache = new Map();
+  // A failed supplemental lookup reuses the old projection even when the list succeeds.
+  const lastSuccessAt = new WeakMap();
+  const lastCompletedAt = new Map();
   let expiresAt = -Infinity;
   let inFlight = null;
 
@@ -67,19 +71,43 @@ export function createConversationClient({ env = process.env, fetch = globalThis
         if (cache.has(id)) conversations.set(id, cache.get(id));
       }
     }));
+    const observedAt = now();
+    for (const [id, conv] of conversations) {
+      if (lastSuccessAt.has(conv)) continue;
+      lastSuccessAt.set(conv, observedAt);
+      const previous = cache.get(id)?.runState;
+      if (previous === 'RUN_STATE_RUNNING' && conv.runState === 'RUN_STATE_IDLE') {
+        lastCompletedAt.set(id, conv.updateTime || observedAt);
+      }
+      conv.completedAt = lastCompletedAt.get(id) || 0;
+    }
     cache = conversations;
   }
 
+  function currentCache() {
+    const time = now();
+    for (const [id, conv] of cache) {
+      if (time - lastSuccessAt.get(conv) > MAX_STALE_MS) cache.delete(id);
+    }
+    return cache;
+  }
+
+  function refreshNow(boundIds = []) {
+    if (!inFlight) {
+      inFlight = refresh(boundIds).catch(() => {}).then(currentCache).finally(() => {
+        expiresAt = now() + TTL_MS;
+        inFlight = null;
+      });
+    }
+    return inFlight;
+  }
+
   return {
+    refreshNow,
     getConversations(boundIds = []) {
       // A host failure must not delay the panel. Its next poll sees the latest completed refresh.
-      if (!inFlight && now() >= expiresAt) {
-        inFlight = refresh(boundIds).catch(() => {}).finally(() => {
-          expiresAt = now() + TTL_MS;
-          inFlight = null;
-        });
-      }
-      return cache;
+      if (now() >= expiresAt) refreshNow(boundIds);
+      return currentCache();
     },
   };
 }
