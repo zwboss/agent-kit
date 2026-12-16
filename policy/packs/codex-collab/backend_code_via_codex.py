@@ -22,7 +22,7 @@ TOOL_COMMANDS = {
 }
 GIT_READ_COMMANDS = {
     'status', 'diff', 'log', 'show', 'branch', 'rev-parse', 'ls-files', 'grep', 'fetch', 'remote',
-    'tag', 'config', 'describe', 'shortlog', 'blame',
+    'tag', 'config', 'describe', 'shortlog', 'blame', 'check-ignore', 'check-attr',
 }
 GIT_WORKTREE_WRITES = {'restore', 'checkout', 'apply', 'reset', 'mv', 'rm'}
 GIT_WORKTREE_WIDE = {'switch', 'merge', 'pull', 'rebase', 'cherry-pick', 'revert'}
@@ -33,6 +33,21 @@ NODE_WRITE_PATH = re.compile(
 NODE_OPEN_PATH = re.compile(
     r'''\bopen(?:Sync)?\s*\(\s*(['"])([^'"\n]+)\1\s*,\s*(['"])[rbt]*[wax+][rbt+]*\3'''
 )
+NODE_MUTATION = re.compile(
+    r'\bchild_process\b|\b(?:execSync|execFile(?:Sync)?|spawn(?:Sync)?)\s*\('
+    r'|\b(?:writeFile|appendFile|createWriteStream|truncate|unlink|rm|rmdir|'
+    r'rename|copyFile|cp|mkdir|chmod|chown|link|symlink)(?:Sync)?\s*\('
+    # Skip commas inside a path helper before checking the explicit read mode.
+    r'''|\bopen(?:Sync)?\s*\((?!(?:[^(),\n]|\([^()\n]*\))+,\s*(['"])rb?\1\s*[,)])'''
+)
+FIND_PATTERNS = {'-name', '-iname', '-path', '-ipath', '-wholename', '-iwholename'}
+FIND_VALUE_FLAGS = shell.FIND_FILTERS | FIND_PATTERNS | {
+    '-regex', '-iregex', '-lname', '-ilname', '-xtype', '-perm', '-size', '-user', '-group',
+    '-uid', '-gid', '-inum', '-links', '-samefile',
+    '-newer', '-anewer', '-cnewer', '-atime', '-ctime', '-mtime', '-amin', '-cmin', '-mmin',
+    '-printf', '-fstype', '-context', '-regextype', '-files0-from',
+    '-xattrname', '-mnewer', '-Bnewer', '-Btime', '-Bmin', '-flags',
+}
 
 
 def scratch_path(target):
@@ -69,13 +84,18 @@ def code_path(path, cwd):
     return (suffix in ('.js', '.ts') and bool(dirs & BACKEND_DIRS)) or (not suffix and 'bin' in dirs)
 
 
-def node_targets(part, cwd):
+def node_script(part):
     args = part.argv[1:]
-    inline = any(arg in ('-e', '--eval', '-p', '--print') or arg.startswith(('--eval=', '--print='))
+    if '--' in args:
+        args = args[:args.index('--')]
+    inline = any(arg in ('--eval', '--print') or arg.startswith(('--eval=', '--print='))
+                 or re.fullmatch(r'-[a-zA-Z]*[ep][a-zA-Z]*', arg)
                  for arg in args)
-    if not inline and not part.bodies:
-        return []
-    text = '\n'.join([*args, *part.bodies])
+    return '\n'.join([*args, *part.bodies]) if inline or part.bodies else ''
+
+
+def node_targets(part, cwd):
+    text = node_script(part)
     return [shell.absolute(match[1], cwd) for expression in (NODE_WRITE_PATH, NODE_OPEN_PATH)
             for match in expression.findall(text)]
 
@@ -145,9 +165,28 @@ def restore_index_only(args):
 
 def git_targets(part, cwd):
     _, subcommand, args = shell.git_parts(part.argv)
-    if subcommand in GIT_READ_COMMANDS or '--help' in args or '-h' in args:
-        return []
     root = shell.git_locations(part, cwd)[0]
+    outputs = []
+    options = iter(args)
+    for arg in options:
+        if arg == '--':
+            break
+        if arg == '--output':
+            out = next(options, '')
+        elif arg.startswith('--output='):
+            out = arg.partition('=')[2]
+        else:
+            continue
+        if out:
+            outputs.append(shell.absolute(out, root))
+            if cwd != root:
+                outputs.append(shell.absolute(out, cwd))
+    if subcommand in GIT_READ_COMMANDS or '--help' in args or '-h' in args:
+        return outputs
+    return outputs + git_worktree_targets(part, cwd, root, subcommand, args)
+
+
+def git_worktree_targets(part, cwd, root, subcommand, args):
     if subcommand == 'clean':
         if '--dry-run' in args or any(arg.startswith('-') and not arg.startswith('--') and 'n' in arg for arg in args):
             return []
@@ -214,6 +253,100 @@ def git_targets(part, cwd):
     return paths + matches
 
 
+def python_test_runner(part):
+    if not re.fullmatch(r'python[\d.]*', part.name):
+        return False
+    args = iter(part.argv[1:])
+    for arg in args:
+        if arg == '-m':
+            return next(args, None) in ('pytest', 'unittest')
+        if not arg.startswith('-') or arg in ('-', '--') or arg.startswith('-c'):
+            break  # A script's own arguments cannot select the interpreter's module.
+    return False
+
+
+def find_exec_destinations(action, argv, here, traversal, matches):
+    raw = ' '.join(argv)
+    nested = shell.Cmd(shell._unwrap(list(argv)), [], ';', raw, opaque=shell.SUBST in raw, original=list(argv))
+    cwds = [here]
+    if action in ('-execdir', '-okdir'):
+        # Relative outputs may be under any starting directory.
+        cwds.extend(root for root in traversal if root and root != here)
+    if not nested.argv or nested.opaque:
+        yield from matches
+        yield shell.absolute('.', here)
+    elif nested.name == 'git':
+        for cwd in cwds:
+            yield from git_targets(nested, cwd)
+        opts, subcommand, args = shell.git_parts(nested.argv)
+        configured = any(opt.startswith(('-c', '--config-env', '--exec-path')) for opt in opts)
+        external = any(arg in ('--output', '--ext-diff') or arg.startswith('--output=') for arg in args)
+        read_only = (not configured and not external and
+                     (shell.git_read_only(nested.argv) or subcommand in ('check-ignore', 'check-attr', 'fetch')))
+        if not read_only and (configured or any('{}' in arg for arg in nested.argv)):
+            yield from matches
+    elif nested.name == 'node':
+        for cwd in cwds:
+            yield from node_targets(nested, cwd)
+        # Inline code can write a matched path through process.argv without a literal filename.
+        if NODE_MUTATION.search(node_script(nested)):
+            yield from matches
+    elif nested.name not in TOOL_COMMANDS and not python_test_runner(nested) and not shell.simple_read_only(nested):
+        for cwd in cwds:
+            yield from shell.touched(nested, cwd, extended=True)[0]
+            yield from shell.transfer_targets(nested, cwd) or []
+        yield from matches
+        if action in ('-exec', '-ok'):
+            yield shell.absolute('.', here)
+
+
+def find_destinations(part, here):
+    """Separate find's own outputs from the inputs passed to each command."""
+    yield from shell.redirect_targets(part, here)
+    if part.opaque:
+        yield from shell.touched(part, here, extended=True)[0]
+        if '-delete' in part.argv or shell.FIND_EXEC.intersection(part.argv):
+            yield from shell.mentioned_paths(part, here)
+        return
+
+    roots, expr = shell.find_parts(part)
+    traversal = [shell.absolute(word, here) for word in roots]
+    matches = traversal + shell.mentioned_paths(part, here)
+    commands = []
+    args = iter(expr)
+    delete = False
+    for word in args:
+        if word in FIND_VALUE_FLAGS or re.fullmatch(r'-newer..', word):
+            value = next(args, None)
+            if word in FIND_PATTERNS and value:
+                matches.extend(shell.absolute(os.path.join(root, value), here) for root in traversal)
+        elif word == '-delete':
+            delete = True
+        elif word in shell.FIND_OUTPUT:
+            output = next(args, None)
+            if output:
+                yield shell.absolute(output, here)
+            if not output or (word == '-fprintf' and next(args, None) is None):
+                yield None  # An incomplete output action has no reliable destination.
+                return
+        elif word in shell.FIND_EXEC:
+            argv = []
+            for arg in args:
+                if arg == ';' or (arg == '+' and word in ('-exec', '-execdir') and argv and argv[-1] == '{}'):
+                    commands.append((word, argv))
+                    break
+                argv.append(arg)
+            else:
+                yield None
+                return
+    # A filename predicate can follow an action in the same expression.
+    for action, argv in commands:
+        yield from find_exec_destinations(action, argv, here, traversal, matches)
+    if delete:
+        yield from matches
+        yield from shell.touched(part, here, extended=True)[0]
+
+
 def shell_destinations(command, cwd, environment):
     for part, here in shell.walk(command, cwd, contextual=True):
         if part.remote:
@@ -221,6 +354,9 @@ def shell_destinations(command, cwd, environment):
         override = shell.command_assignments(part).get('AGENT_KIT_ALLOW_DIRECT_CODE',
                                                         environment.get('AGENT_KIT_ALLOW_DIRECT_CODE'))
         if override == '1':
+            continue
+        if part.name == 'find':
+            yield from find_destinations(part, here)
             continue
         if part.name == 'git':
             yield from shell.redirect_targets(part, here)
@@ -259,7 +395,7 @@ def check(e, ctx):
         paths = shell_destinations(command, cwd, environment)
     else:
         return None
-    if any(code_path(path, cwd) for path in paths):
+    if any(path is None or code_path(path, cwd) for path in paths):
         settings = config.policy().get('codex_collab') or {}
         model = settings.get('work_model', 'gpt-6.2-astra')
         return f'Route backend code edits through codex-task start --model {model}, or set AGENT_KIT_ALLOW_DIRECT_CODE=1.'
@@ -293,6 +429,9 @@ RULES = [dict(
         (command("apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: server/app.py\n*** End Patch\nPATCH"), 'block'),
         (command("git apply <<'PATCH'\ndiff --git a/server/app.py b/server/app.py\nPATCH"), 'block'),
         (command('node -e "require(\'fs\').writeFileSync(\'server/app.py\', \'content\')"'), 'block'),
+        (command('find . -name "*.py" -exec git checkout -- {} +'), 'block'),
+        (command('find . -name "*.py" -exec pytest {} + -delete'), 'block'),
+        (command('find . -name "*.mjs" -exec node --test {} + > server/out.py'), 'block'),
         (command('echo AGENT_KIT_ALLOW_DIRECT_CODE=1; echo content > /workspace/server/app.py'), 'block'),
         (command('AGENT_KIT_ALLOW_DIRECT_CODE=1 echo content > /workspace/server/app.py; '
                  'echo content > /workspace/server/app.py'), 'block'),
@@ -303,6 +442,8 @@ RULES = [dict(
         (write('/workspace/antigravity-cli/scratch/tool.cpp'), 'pass'),
         (write('/tmp/scratch.py'), 'pass'),
         (command('pytest /workspace/server/test_app.py'), 'pass'),
+        (command('find . -maxdepth 3 -name "*.test.mjs" -exec node --test {} +'), 'pass'),
+        (command(r'find tests -name "*.py" -execdir pytest {} \;'), 'pass'),
         (command('git diff -- /workspace/server/app.py'), 'pass'),
         (command('/workspace/bin/tool --help'), 'pass'),
         (command('/workspace/bin/tool /workspace/server/app.py'), 'pass'),

@@ -484,6 +484,148 @@ class PolicyPacks(Home):
         self.assertIn('work-custom', self.shell(rid, 'echo ready > main.py', 'block'))
         self.shell(rid, 'echo ready > main.py', 'pass', harness='claude')
 
+    def test_backend_find_safe_commands(self):
+        for cmd in (
+            'find . -maxdepth 3 -name "*.test.mjs" -exec node --test {} +',
+            r'find tests -name "*.test.mjs" -execdir node --test {} \;',
+            'find . -name "test_*.py" -exec pytest {} +',
+            'find . -name "*.py" -exec git diff -- {} +',
+            'find . -name "*.py" -exec cat {} +',
+            'find . -name "*.py" -exec grep -n "def " {} +',
+            "find tests -name '*.py' -exec grep -F -e + -e -delete {} +",
+            r"find tests -name '*.py' -ok grep {} + -e -delete \;",
+            r"find tests -name '*.py' -okdir grep {} + -e -delete \;",
+            r"find tests -name '*.py' -exec node -p '/test/.exec(process.argv[1])' {} \;",
+            r"""find tests -name '*.py' -exec node -p "require('fs').openSync(process.argv[1], 'r')" {} \;""",
+            "find tests -name '*.py' -exec node -p "
+            r'''"require('fs').openSync(path.resolve(process.argv[1]), 'r')" {} \;''',
+            r"""find tests -name '*.py' -exec node -p 'fs.open(path.join(dir, name), "rb", cb)' {} \;""",
+            r"""find tests -name '*.py' -exec node -p 'fs.open(path, "rb", callback)' {} \;""",
+            """find tests -name '*.py' -exec node --test -- -pe "fs.writeFileSync(path, data)" {} +""",
+            "find tests -name 'test_*.py' -exec python3 -m pytest {} +",
+            "find tests -name 'test_*.py' -exec python3 -m unittest {} +",
+            "find tests -name 'test_*.py' -exec python3 -m pytest -c pytest.ini {} +",
+            "find tests -name 'test_*.py' -exec python3 -m unittest -c {} +",
+            "find server -name '*.ts' -exec git diff -- {} +",
+            "find ui -name '*.ts' -delete",
+            "find tests -name '*.py' -exec git check-ignore -- {} +",
+            "find tests -name '*.py' -exec git check-attr text -- {} +",
+            'find tests/test_policy_packs.py -xattrname -exec -print',
+            'find tests/test_policy_packs.py -mnewer -exec -Bnewer -delete -Btime -exec -Bmin -ok -flags -fls',
+            r'find . -name "*.test.mjs" -ok node --test {} \;',
+            r'find . -name "*.mjs" -okdir env node --check {} \;',
+            'find . -name "*.mjs" -exec node runner.mjs {} +',
+            'find . -name "*.mjs" -exec node -p "process.argv[1]" {} +',
+            'find . -name "-delete" -exec node --test {} +',
+            'find . -name "*.py" -iname -delete -path -exec -neweram -fls -exec pytest {} +',
+            'find . -name "*.py" -fprint results.txt -exec pytest {} +',
+            'find . -name "*.py" -fprintf results.txt -delete -exec pytest {} +',
+            'find server/app.py -exec cat {} + -exec git diff -- {} + > results.txt',
+        ):
+            with self.subTest(cmd=cmd):
+                self.shell('PK-backend-code-via-codex', cmd, 'pass')
+
+    def test_backend_find_writes_and_incomplete_actions(self):
+        for cmd in (
+            "find server -name '*.ts' -delete",
+            r"""find server -name '*.ts' -exec node -e "require('fs').writeFileSync(process.argv[1], 'x')" {} \;""",
+            "find server -name '*.ts' -exec git restore {} +",
+            "find ui server -exec git restore {} + -iname '*.js'",
+            "find bin -name tool -delete",
+            "find server -path 'src/*.ts' -delete",
+            "find server -ipath 'src/*.js' -delete",
+            "find server -wholename 'src/*.ts' -delete",
+            "find server -iwholename 'src/*.js' -delete",
+            'find . -name "*.py" -delete',
+            'find server/app.py -delete',
+            'find . -name "*.py" -fprint server/out.py',
+            r'find . -name "*.py" -fprintf server/out.py "%p\n"',
+            'find . -name "*.py" -fls server/out.py',
+            'find . -fprint results.txt -exec pytest {} + -fprint0 server/out.py',
+            'find . -maxdepth 3 -name "*.test.mjs" -exec node --test {} + > server/out.py',
+            """find . -name "*.py" -exec sed -i '' 's/a/b/' {} +""",
+            'find . -name "*.py" -exec python3 -c "from pathlib import Path; '
+            """Path('server/app.py').write_text('x')" {} +""",
+            r"""find . -name "*.py" -exec python3 -c "import sys; open(sys.argv[1], 'w').write('x')" {} \;""",
+            """find . -name "*.mjs" -exec node -e "require('fs').writeFileSync('server/app.py', 'x')" {} +""",
+            r"""find . -name "*.mjs" -exec node -e "require('fs').writeFileSync(process.argv[1], 'x')" {} \;""",
+            r"""find . -name "*.py" -exec sh -c 'echo x > "$1"' _ {} \;""",
+            """find . -name "*.py" -exec node --test {} + -exec sed -i '' 's/a/b/' {} +""",
+            'find . -name "*.py" -exec node --test {} + -delete',
+            'find . -name "*.py" -exec git checkout -- {} +',
+            """find . -name '*.py' -exec python3 -c "open('server/app.py', 'w').write('x')" -m pytest {} +""",
+            r"""find . -name '*.mjs' -exec node -pe "require('fs').writeFileSync(process.argv[1], 'x')" {} \;""",
+            r"""find tests -name '*.py' -exec node -p "require('fs').openSync(process.argv[1], 'w')" {} \;""",
+            "find tests -name '*.py' -exec node -p "
+            r'''"require('fs').openSync(path.resolve(process.argv[1]), 'w')" {} \;''',
+            r"""find tests -name '*.py' -exec node -p "fs.openSync(path.join(dir, 'r'), flags)" {} \;""",
+            r"""find server -name '*.txt' -execdir node -e "require('fs').writeFileSync('app.ts', 'x')" \;""",
+            r'find docs server -name "*.txt" -okdir cp {} app.ts \;',
+            r'find server -name "*.txt" -execdir git restore -- app.ts \;',
+            r'find server -name "*.txt" -okdir tee app.ts \;',
+            'find . -name "*.txt" -exec git restore -- out.go {} +',
+            r'find . -name "*.txt" -execdir cp {} out.go \;',
+            """find . -name "*.txt" -exec python3 -c "open('out.py', 'w')" {} +""",
+            """find . -name "*.txt" -exec node -e "fs.writeFileSync('out.mjs', 'x')" {} +""",
+            r'find . -name "*.py" -okdir rm {} \;',
+            'find . -name "*.py" -exec',
+            'find . -name "*.py" -exec +',
+            'find . -name "*.py" -exec node --test {}',
+            'find . -type f -exec cat {}',
+            'find . -name "*.py" -exec env -i +',
+            'find . -name "*.py" -exec $(echo rm) {} +',
+            'find . -name "*.py" -exec pytest {} + -fprint',
+            'find . -name "*.py" -fprintf results.txt',
+            'find . -fprint',
+        ):
+            with self.subTest(cmd=cmd):
+                self.shell('PK-backend-code-via-codex', cmd, 'block')
+
+    def test_backend_git_outputs_and_find_options(self):
+        rid = 'PK-backend-code-via-codex'
+        for cmd in (
+            'git diff --output=server/app.py',
+            'git diff --output server/app.py',
+            'git -C server diff --output=app.ts',
+            "find . -name '*.py' -exec git diff --output=server/app.py {} +",
+            "find . -name '*.py' -exec git diff --output server/app.py {} +",
+            "find . -name '*.py' -exec git diff --output={} {} +",
+            r"find . -name '*.py' -exec git diff --output={} \;",
+            "find . -name '*.py' -exec git diff --ext-diff {} +",
+            r"find . -name '*.py' -exec git -c color.ui=false diff \;",
+            "find . -name '*.py' -exec git -ccolor.ui=false diff {} +",
+            "find . -name '*.py' -exec git --config-env=color.ui=COLOR check-ignore -- {} +",
+            "find . -name '*.py' -exec git --exec-path=tools check-attr text -- {} +",
+        ):
+            with self.subTest(cmd=cmd):
+                self.shell(rid, cmd, 'block')
+        self.check(rid, {'event': 'before_tool', 'harness': 'antigravity', 'cwd': '/workspace/project/server',
+                         'tool': {'kind': 'shell', 'command': 'git -C .. diff --output app.ts'}}, 'block')
+        self.shell(rid, 'git diff --output=changes.txt -- server/app.py', 'pass')
+        self.shell(rid, 'git diff -- --output=server/app.py', 'pass')
+
+    def test_backend_find_nested_commands(self):
+        for nested in ('env pytest', 'python -m pytest', 'python3.12 -I -m unittest',
+                       'npm test', 'npx jest', 'go test', 'cargo test', 'make',
+                       'agent-kit rules test', 'codex-task status', 'rg pattern', 'shasum', 'stat'):
+            with self.subTest(nested=nested):
+                self.shell('PK-backend-code-via-codex', f'find . -name "*.py" -exec {nested} {{}} +', 'pass')
+        for nested in ('git restore', 'git rm', 'git apply', 'git clean -f', 'git reset --hard',
+                       'env sed -i s/a/b/', 'mv src.txt', 'tee', 'perl -i', 'apply_patch', 'unknown',
+                       'node --eval "fs.unlinkSync(process.argv[1])"', 'node --print="fs.rmSync(path)"',
+                       'node --eval="fs.rename(a, b)"', 'node -p "spawnSync(cmd)"',
+                       'node -p "execSync(cmd)"', 'node -p "fs.open(path, mode)"',
+                       'node -p "fs.openSync(path, \'r+\')"', 'node -p "require(\'child_process\').exec(cmd)"',
+                       'python3 -m other -m pytest', 'python3 runner.py -m unittest'):
+            with self.subTest(nested=nested):
+                self.shell('PK-backend-code-via-codex', f'find . -name "*.py" -exec {nested} {{}} +', 'block')
+
+    def test_backend_node_inline_flags(self):
+        for flag in ('-pe', '-ep'):
+            with self.subTest(flag=flag):
+                cmd = f"node {flag} \"require('fs').writeFileSync('server/app.py', 'x')\""
+                self.shell('PK-backend-code-via-codex', cmd, 'block')
+
     def test_backend_shell_writes_in_temporary_git_repositories(self):
         import subprocess
         import tempfile
