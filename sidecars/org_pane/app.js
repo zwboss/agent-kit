@@ -3,6 +3,7 @@
   const IDLE_POLL_MS = 4000;
   const MAX_BACKOFF_MS = 30000;
   const STREAM_RETRY_MS = 1000;
+  const LEADER_TIMEOUT_MS = 10_000;
   const UNREAD_FRESH_MS = 60 * 60 * 1000;
   const PREF_KEY = 'agent-kit-org-pane:prefs:v1';
 
@@ -117,8 +118,11 @@
     detailReqSeq: 0,
     lastTriggerEl: null,
     pollTimer: 0,
+    updateTimer: 0,
     abortCtrl: null,
     streamCtrl: null,
+    isFollower: false,
+    evicted: false,
     streamQuery: '',
     renderedQuery: '',
     retryTimer: 0,
@@ -297,6 +301,81 @@
     return query.toString();
   }
 
+  const tabId = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+  let channel;
+  let leader;
+  let takeoverTimer;
+  if (!window.sidecar?.isGlobalView && typeof BroadcastChannel === 'function') {
+    try {
+      channel = new BroadcastChannel('agent-kit-org-pane:live:v1');
+      channel.onmessage = ({ data }) => receiveUpdate(data);
+    } catch {
+      // Some embedded views expose the API but disallow channels.
+    }
+  }
+
+  function claim() {
+    if (!channel) return;
+    // A focus change can follow another claim in the same millisecond.
+    const at = Math.max(Date.now(), (leader?.at ?? 0) + 1);
+    leader = { type: 'claim', tabId, window: state.window, at };
+    channel.postMessage(leader);
+  }
+
+  function shareGraph() {
+    if (leader?.tabId !== tabId || !state.graph || state.renderedQuery !== state.streamQuery) return;
+    channel.postMessage({ type: 'graph', tabId, window: state.window,
+      data: state.graph, etag: state.etag, at: Date.now() });
+  }
+
+  function scheduleTakeover(wait) {
+    clearTimeout(takeoverTimer);
+    // Stagger visible siblings so the first claim cancels the other attempts.
+    takeoverTimer = setTimeout(() => {
+      if (state.isFollower && !isHidden() && !state.evicted) startUpdates();
+    }, wait + Math.random() * 200);
+  }
+
+  function receiveUpdate(message) {
+    if (!message?.tabId || message.tabId === tabId || state.evicted || isHidden()) return;
+    if (message.type === 'claim') {
+      // Simultaneous claimants must agree even if messages arrive out of order.
+      if (leader && (leader.at > message.at ||
+          (leader.at === message.at && leader.tabId > message.tabId))) {
+        if (leader.tabId === tabId) {
+          channel.postMessage(leader);
+          shareGraph();
+        }
+        return;
+      }
+      stopUpdates();
+      leader = message;
+      state.isFollower = true;
+      scheduleTakeover(LEADER_TIMEOUT_MS);
+      setLiveState('live', '实时');
+      return;
+    }
+    if (!state.isFollower || message.tabId !== leader?.tabId) return;
+    if (message.type === 'release') {
+      scheduleTakeover(0);
+      return;
+    }
+    if (message.type !== 'heartbeat' && message.type !== 'graph') return;
+    scheduleTakeover(LEADER_TIMEOUT_MS);
+    if (message.type !== 'graph' || message.window !== state.window) return;
+
+    const conv = currentConv();
+    const localSession = session => ({ ...session, isCurrent: Boolean(conv && session.sid === conv) });
+    const seats = message.data.seats.map(seat => {
+      const sessions = (seat.sessions || []).map(localSession);
+      const primarySession = seat.primarySession && localSession(seat.primarySession);
+      return { ...seat, sessions, primarySession, isCurrent: sessions.some(s => s.isCurrent) };
+    });
+    state.streamQuery = graphQuery();
+    applyGraph({ ...message.data, seats }, message.etag);
+    setLiveState('live', '实时');
+  }
+
   function applyGraph(data, etag = data.etag) {
     state.renderedQuery = state.streamQuery;
     state.graph = data;
@@ -304,6 +383,7 @@
     state.seatById = new Map((data.seats || []).map(s => [s.id, s]));
     markCurrentSeen();
     renderAll();
+    shareGraph();
     if (state.selectedSeatId && state.seatById.has(state.selectedSeatId)) {
       fetchSeatDetail(state.selectedSeatId, { silent: true });
     }
@@ -318,6 +398,10 @@
 
   function stopUpdates() {
     stopPolling();
+    if (state.updateTimer) clearInterval(state.updateTimer);
+    state.updateTimer = 0;
+    clearTimeout(takeoverTimer);
+    state.isFollower = false;
     clearTimeout(state.retryTimer);
     state.retryTimer = 0;
     state.streamCtrl?.abort();
@@ -326,16 +410,20 @@
 
   function startUpdates() {
     stopUpdates();
-    if (isHidden()) return;
+    if (isHidden() || state.evicted) return;
     state.streamQuery = graphQuery();
     state.retryMs = STREAM_RETRY_MS;
+    state.updateTimer = setInterval(checkUpdates, channel ? 3000 : 5000);
     if (window.sidecar?.isGlobalView) fetchGraph({ force: true });
-    else openStream();
+    else {
+      claim();
+      openStream();
+    }
   }
 
   async function openStream() {
     state.retryTimer = 0;
-    if (isHidden()) return;
+    if (isHidden() || state.evicted || state.isFollower) return;
     const ctrl = new AbortController();
     state.streamCtrl = ctrl;
     const { signal } = ctrl;
@@ -372,9 +460,16 @@
         while ((end = buffer.indexOf('\n\n')) !== -1) {
           const frame = buffer.slice(0, end);
           buffer = buffer.slice(end + 2);
+          const lines = frame.split('\n');
+          if (lines.includes('event: evicted')) {
+            state.evicted = true;
+            leader = null;
+            stopUpdates();
+            setLiveState('paused', '待激活');
+            return;
+          }
           clearTimeout(timeout);
           timeout = setTimeout(reconnect, 40_000);
-          const lines = frame.split('\n');
           if (!lines.includes('event: graph')) continue;
           if (state.streamQuery !== graphQuery()) return startUpdates();
           const data = JSON.parse(lines.find(line => line.startsWith('data:')).slice(5));
@@ -1429,6 +1524,7 @@
     jumpToConversation(sid, seat.name);
   });
   function retryGraph() {
+    state.evicted = false;
     window.sidecar?.retryConnection?.();
     if (!state.graph) setLiveState('stale', '重连中');
     startUpdates();
@@ -1598,56 +1694,67 @@
     if (state.graph) renderAll();
   }
 
-  function refreshIfVisible() {
+  function refreshIfVisible(activate = false) {
     if (isHidden()) return;
     state.wasHidden = false;
+    if (activate) state.evicted = false;
+    if (state.evicted || (state.isFollower && !activate)) return;
     if (!window.sidecar?.isGlobalView) syncPrefsFromStorage();
     if (state.streamQuery !== graphQuery()) return startUpdates();
     markCurrentSeen();
-    if (window.sidecar?.isGlobalView) return fetchGraph();
-    if (!state.streamCtrl && !state.retryTimer) startUpdates();
+    if (window.sidecar?.isGlobalView) return state.updateTimer ? fetchGraph() : startUpdates();
+    if (!state.streamCtrl && !state.retryTimer) return startUpdates();
+    if (activate) claim();
+  }
+
+  function pauseUpdates() {
+    state.wasHidden = true;
+    stopUpdates();
+    if (leader?.tabId === tabId) channel.postMessage({ type: 'release', tabId });
+    leader = null;
+    setLiveState('paused', '已挂起');
   }
 
   function handleVisibility() {
-    const hidden = isHidden();
-    if (hidden && !state.wasHidden) {
-      state.wasHidden = true;
-      stopUpdates();
-      setLiveState('paused', '已挂起');
-    } else if (!hidden && state.wasHidden) {
-      refreshIfVisible();
-    }
-    if (!hidden && state.tab === 'map') scheduleEdgeDraw();
+    if (isHidden()) return pauseUpdates();
+    if (state.wasHidden) refreshIfVisible();
+    if (state.tab === 'map') scheduleEdgeDraw();
   }
 
   window.addEventListener('storage', e => {
     if (e.key === PREF_KEY) syncPrefsFromStorage();
   });
-  window.addEventListener('focus', refreshIfVisible);
+  window.addEventListener('focus', () => refreshIfVisible(true));
   window.addEventListener('pageshow', () => {
     state.pageHidden = false;
     refreshIfVisible();
   });
   window.addEventListener('resize', handleVisibility);
   document.addEventListener('visibilitychange', () => {
-    if (isHidden()) handleVisibility();
-    else refreshIfVisible();
+    if (isHidden()) pauseUpdates();
+    else refreshIfVisible(true);
   });
-  window.addEventListener('pagehide', () => {
+  function leavePage() {
     state.pageHidden = true;
-    stopUpdates();
-  });
+    pauseUpdates();
+  }
+  window.addEventListener('pagehide', leavePage);
+  window.addEventListener('beforeunload', leavePage);
   new ResizeObserver(handleVisibility).observe(document.documentElement);
   new ResizeObserver(() => {
     if (state.tab === 'map') scheduleEdgeDraw();
   }).observe($('org-canvas'));
-  // Recover from missed visibility events or a host changing the conversation in place.
-  setInterval(() => {
-    if (!isHidden() && (state.streamQuery !== graphQuery() ||
-        (!state.streamCtrl && !state.retryTimer && !state.pollTimer && !state.abortCtrl))) {
+  // Heartbeat independently of SSE (unchanged graphs may be silent for 25 seconds).
+  function checkUpdates() {
+    if (isHidden()) return pauseUpdates();
+    if (state.evicted || state.isFollower) return;
+    if (state.streamQuery !== graphQuery() ||
+        (!state.streamCtrl && !state.retryTimer && !state.pollTimer && !state.abortCtrl)) {
       refreshIfVisible();
+    } else if (leader?.tabId === tabId) {
+      channel.postMessage({ type: 'heartbeat', tabId, at: Date.now() });
     }
-  }, 5000);
+  }
 
   // Boot
   syncTabs();

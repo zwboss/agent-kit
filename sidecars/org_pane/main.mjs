@@ -18,6 +18,7 @@ const STATIC = new Map([
 ]);
 const BUSINESS = new Set(['GET /api/graph', 'GET /api/seat', 'GET /api/events', 'POST /_sidecar/get-conversation-metadata']);
 const EVENT_INTERVAL_MS = 1_500;
+const MAX_SSE_CLIENTS = 2;
 const KEEPALIVE_MS = 25_000;
 const MOCK_PRELOAD = String.raw`
 (() => {
@@ -88,6 +89,8 @@ function hostPreload() {
 
 export function createOrgPaneServer(options = {}) {
   const { standalone = false, synthetic = false, requireToken = true, env = process.env } = options;
+  const { maxEventClients: limit = MAX_SSE_CLIENTS } = options;
+  const maxEventClients = Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : MAX_SSE_CLIENTS;
   const explicitDataSource = options.store || (options.home && options.brainDir);
   const checkToken = !standalone || requireToken !== false || !explicitDataSource;
   const store = options.store ?? new OrgPaneStore(options);
@@ -154,6 +157,15 @@ export function createOrgPaneServer(options = {}) {
 
   function subscribe(response, view, graph) {
     if (response.destroyed || !server.listening) return response.end();
+    // End the oldest responses before admitting another long-lived HTTP/1.1 request.
+    while (subscribers.size >= maxEventClients) {
+      const oldest = subscribers.values().next().value;
+      unsubscribe(oldest);
+      if (!oldest.response.destroyed && !oldest.response.writableEnded) {
+        oldest.response.write('event: evicted\ndata: {"reason":"max_clients"}\n\n');
+        oldest.response.end();
+      }
+    }
     response.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'private, no-store, no-transform',
