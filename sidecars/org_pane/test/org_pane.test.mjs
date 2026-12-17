@@ -521,6 +521,48 @@ test('joint status gives pause scope, explicit errors and no false working journ
   assert.equal(findSeat(instance.graph(), ids.backend).status, 'paused');
 });
 
+test('bound sessions alone determine seat status despite unbound errors or work', t => {
+  const f = sample(t);
+  const id = 'name:sample';
+  f.writeHome('seats.json', { seats: { [id]: { bound_sessions: ['main'] } } });
+  f.writeSession('child', id);
+  const instance = store(f);
+  const seat = () => instance.seat(id).seat;
+  f.writeTranscript('main', [{ type: 'PLANNER_RESPONSE' }], now - MINUTE);
+  for (const at of [now - DAY, now]) {
+    f.writeTranscript('child', [{ type: 'ERROR_MESSAGE' }], at);
+    const view = seat();
+    assert.deepEqual(view.sessions.map(s => [s.bound, s.status]), [[true, 'waiting'], [false, 'error']]);
+    assert.equal(view.status, 'waiting');
+  }
+  const childActiveAt = now + 1000;
+  f.writeTranscript('child', [{ type: 'USER_INPUT' }], childActiveAt);
+  assert.equal(seat().sessions[1].status, 'working');
+  assert.equal(seat().status, 'waiting');
+  assert.equal(seat().lastActiveAt, iso(childActiveAt));
+
+  f.writeTranscript('main', [{ type: 'ERROR_MESSAGE' }], now);
+  assert.equal(seat().status, 'error');
+  f.writeHome('state/paused.json', { sessions: ['main'] }, now + 2000);
+  assert.equal(seat().status, 'paused');
+});
+
+test('without bindings only the latest activity reports errors and working takes priority', t => {
+  const f = sample(t);
+  const id = 'name:sample';
+  f.writeHome('seats.json', { seats: { [id]: { sessions: ['first', 'second'] } } });
+  const instance = store(f);
+  const seat = () => instance.seat(id, { currentConversationId: 'first' }).seat;
+  f.writeTranscript('first', [{ type: 'ERROR_MESSAGE' }], now - DAY);
+  f.writeTranscript('second', [{ type: 'PLANNER_RESPONSE' }], now - MINUTE);
+  assert.equal(seat().status, 'waiting');
+
+  f.writeTranscript('first', [{ type: 'ERROR_MESSAGE' }], now);
+  assert.equal(seat().status, 'error');
+  f.writeTranscript('second', [{ type: 'USER_INPUT' }], now - 1000);
+  assert.equal(seat().status, 'working');
+});
+
 test('transcript tail expands to find boundaries, stays bounded and matches the wait result', t => {
   const f = sample(t);
   const instance = store(f);

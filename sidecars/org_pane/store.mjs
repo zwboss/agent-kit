@@ -531,18 +531,25 @@ function sessionInfo(sessions) {
   sessions.sort((a, b) => Number(b.isCurrent) - Number(a.isCurrent) ||
     Number(b.bound) - Number(a.bound) || compare(b.lastActiveAt ?? '', a.lastActiveAt ?? '') ||
     compare(a.sid, b.sid));
+  // Pause details and activity timestamps still describe the full session list.
   const paused = sessions.filter(session => session.pausedScope);
   const scopes = [...new Set(paused.map(session => session.pausedScope))];
-  const allPaused = paused.length > 0 && paused.length === sessions.length;
   let pausedScope = null;
-  if (allPaused) pausedScope = scopes.length === 1 ? scopes[0] : 'all-sessions';
+  if (paused.length && paused.length === sessions.length) pausedScope = scopes.length === 1 ? scopes[0] : 'all-sessions';
   else if (paused.length) pausedScope = 'partial';
-  const status = ['working', 'error'].find(value => sessions.some(session => session.status === value)) ||
-    (allPaused ? 'paused' : sessions.length ? 'waiting' : 'unbound');
   const lastActiveAt = sessions.reduce((latest, item) =>
     item.lastActiveAt && (!latest || item.lastActiveAt > latest) ? item.lastActiveAt : latest, null);
   const lastReplyAt = sessions.reduce((latest, item) =>
     item.lastReplyAt && (!latest || item.lastReplyAt > latest) ? item.lastReplyAt : latest, null);
+
+  const boundSessions = sessions.filter(s => s.bound);
+  const statusSessions = boundSessions.length ? boundSessions : sessions;
+  const working = statusSessions.some(s => s.status === 'working');
+  const error = statusSessions.some(s => s.status === 'error' &&
+    (s.bound || !lastActiveAt || s.lastActiveAt === lastActiveAt));
+  const allPaused = statusSessions.length > 0 && statusSessions.every(s => s.pausedScope);
+  const status = working ? 'working' : error ? 'error' : allPaused ? 'paused' : sessions.length ? 'waiting' : 'unbound';
+
   const primarySession = sessions.find(item => item.canJump) ?? sessions[0] ?? null;
   const turnEnded = status === 'waiting' && (primarySession?.turnEnded ||
     sessions.some(item => item.lastActiveAt === lastActiveAt && item.turnEnded));
