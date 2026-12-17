@@ -104,8 +104,12 @@ export function createConversationClient({ env = process.env, fetch = globalThis
 
   return {
     refreshNow,
+    refreshIfStale(boundIds = []) {
+      if (inFlight || now() >= expiresAt) return refreshNow(boundIds);
+      return currentCache();
+    },
     getConversations(boundIds = []) {
-      // A host failure must not delay the panel. Its next poll sees the latest completed refresh.
+      // Seat details and MCP callers can read the last snapshot without waiting.
       if (now() >= expiresAt) refreshNow(boundIds);
       return currentCache();
     },

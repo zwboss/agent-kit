@@ -101,13 +101,14 @@ export function createOrgPaneServer(options = {}) {
   let ticker;
   let refreshing = false;
 
-  async function readConversations(refresh = false) {
+  async function readConversations({ force = false, wait = false } = {}) {
     if (!conversationClient) return;
     try {
       const ids = store.boundConversationIds?.() ?? [];
-      if (refresh) {
+      if (force || wait) {
         try {
-          const latest = await conversationClient.refreshNow?.(ids);
+          const latest = force ? await conversationClient.refreshNow?.(ids) :
+            await conversationClient.refreshIfStale?.(ids);
           if (latest instanceof Map) return latest;
         } catch {
           // Fall back to the last successful snapshot.
@@ -140,7 +141,7 @@ export function createOrgPaneServer(options = {}) {
     refreshing = true;
     try {
       const clients = [...subscribers];
-      const liveConversations = await readConversations(true);
+      const liveConversations = await readConversations({ force: true });
       for (const client of clients) {
         if (!subscribers.has(client)) continue;
         try {
@@ -188,6 +189,7 @@ export function createOrgPaneServer(options = {}) {
 
   async function route(request, response) {
     const [path, query = ''] = (request.url || '').split(/\?(.*)/s, 2);
+    if (path !== '/api/events') response.setHeader('Connection', 'close');
     if (request.method === 'GET' && (STATIC.has(path) || path === '/preload.js')) {
       let body;
       let type;
@@ -229,7 +231,8 @@ export function createOrgPaneServer(options = {}) {
       return;
     }
     const currentConversationId = params.get('conversationId') ?? '';
-    const liveConversations = await readConversations();
+    const liveConversations = await readConversations({ wait: path === '/api/graph' });
+    if (response.destroyed) return;
     if (path === '/api/seat') {
       const result = store.seat(params.get('id'), { currentConversationId, liveConversations });
       if (result) json(response, 200, result);

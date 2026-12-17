@@ -370,6 +370,7 @@ test('forced refresh shares requests, falls back to observation time and preserv
   const check = async (status, stamp) => {
     const pending = client.refreshNow([sid]);
     assert.equal(client.refreshNow([sid]), pending);
+    assert.equal(client.refreshIfStale([sid]), pending);
     await pending;
     const liveConversations = client.getConversations([sid]);
     assert.equal(liveConversations.get(sid).completedAt, stamp);
@@ -1058,7 +1059,7 @@ test('events send keepalives and server.close ends active streams and clears tim
   assert.ok(clear.mock.calls.some(call => call.arguments[0] === heartbeat.result));
 });
 
-// Run the shipped app with separate window realms, a shared storage area and controlled streams.
+// Run the shipped app with separate window realms, shared storage and controlled HTTP responses.
 function paneChannel() {
   const peers = [];
   return class BroadcastChannel {
@@ -1072,21 +1073,19 @@ function paneChannel() {
       for (const peer of peers) {
         if (peer === this) continue;
         const data = structuredClone(message);
-        queueMicrotask(() => peer.onmessage({ data }));
+        queueMicrotask(() => peer.onmessage?.({ data }));
       }
     }
   };
 }
 
 async function paneWindow(t, {
-  storage = new Map(), conversationId = '', isGlobalView = false, BroadcastChannel, clock = Date,
+  storage = new Map(), conversationId = '', isGlobalView = false, BroadcastChannel,
 } = {}) {
   const noop = () => {};
   const elements = new Map();
   const timers = new Map();
-  const intervals = new Set();
   const requests = [];
-  const streams = [];
   const listeners = {};
   const events = { addEventListener(name, fn) { listeners[name] = fn; } };
   const element = () => ({
@@ -1105,10 +1104,14 @@ async function paneWindow(t, {
   const sidecar = {
     conversationId, isGlobalView,
     fetch(path, options) {
-      requests.push({ path, ...options });
-      if (path.startsWith('/api/graph?')) return sidecar.poll ?? Response.json({ seats: [], etag: 'poll' });
-      if (sidecar.buffered) return { ok: true, body: null };
-      return new Response(new ReadableStream({ start(controller) { streams.push(controller); } }));
+      // Allow late responses even after abort to exercise the app's own stale-result guards.
+      return new Promise(resolve => {
+        const request = { path, ...options, respond(response) {
+          request.done = true;
+          resolve(response);
+        } };
+        requests.push(request);
+      });
     },
   };
   const Observer = class { observe() {} };
@@ -1116,203 +1119,182 @@ async function paneWindow(t, {
     document, window: { ...events, sidecar, innerWidth: 800, innerHeight: 600 }, location: { search: '' },
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
     ResizeObserver: Observer, MutationObserver: Observer, getComputedStyle: () => ({ color: 'rgb(0,0,0)' }),
-    requestAnimationFrame: noop, cancelAnimationFrame: noop, BroadcastChannel, Date: clock,
-    setInterval(fn) { intervals.add(fn); return fn; },
-    clearInterval: fn => intervals.delete(fn),
+    requestAnimationFrame: noop, cancelAnimationFrame: noop, BroadcastChannel,
     setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
-    clearTimeout: fn => timers.delete(fn), AbortController, TextDecoder, URLSearchParams,
+    clearTimeout: fn => timers.delete(fn), AbortController, AbortSignal, URLSearchParams,
   });
   t.after(() => listeners.pagehide());
   return {
-    document, listeners, requests, streams, sidecar, timers, intervals,
-    tick() { [...intervals].forEach(fn => fn()); },
+    document, listeners, requests, sidecar, timers,
     refresh() { elements.get('refresh-btn').listeners.click(); },
     html: () => elements.get('org-layers').innerHTML,
     label: () => elements.get('live-label').textContent,
-    async fire(ms) {
+    fire(ms) {
       const timer = [...timers].find(([, wait]) => wait === ms);
       assert.ok(timer, 'expected timer ' + ms);
       timers.delete(timer[0]);
       timer[0]();
-      await delay(0);
     },
-    async evict() {
-      const stream = streams.at(-1);
-      stream.enqueue(new TextEncoder().encode('event: evicted\ndata: {"reason":"max_clients"}\n\n'));
-      stream.close();
+    async respond(response) {
+      const req = requests.at(-1);
+      assert.ok(!req.done && !req.signal.aborted);
+      req.respond(response);
       await delay(0);
     },
     async push(...seats) {
-      const data = { seats: seats.map(seat => ({ role: 'direct', id: 'sample', name: '示例', ...seat })) };
-      const bytes = new TextEncoder().encode(': keepalive\n\nevent: graph\ndata: ' + JSON.stringify(data) + '\n\n');
-      const stream = streams.at(-1);
-      const split = bytes.indexOf(0xe7) + 1;
-      stream.enqueue(bytes.slice(0, split));
-      stream.enqueue(bytes.slice(split, -1));
-      stream.enqueue(bytes.slice(-1));
-      await delay(0);
+      if (requests.at(-1).done) this.fire([...timers.values()].find(ms => ms === 1800 || ms === 2500));
+      const etag = '"' + conversationId + '-' + requests.length + '"';
+      const data = { seats: seats.map(seat => ({ role: 'direct', id: 'sample', name: '示例', ...seat })), etag };
+      await this.respond(Response.json(data, { headers: { ETag: etag } }));
+      return etag;
     },
   };
 }
 
-test('hidden and unloading panes abort streams, polling and retry timers immediately', async t => {
-  for (const event of ['beforeunload', 'pagehide', 'visibilitychange']) {
-    function leave(pane) {
-      if (event === 'visibilitychange') pane.document.hidden = true;
-      pane.listeners[event]();
-      assert.ok(pane.requests.every(req => req.signal.aborted), event);
-      assert.equal(pane.timers.size, 0, event);
-      assert.equal(pane.intervals.size, 0, event);
-      const count = pane.requests.length;
-      pane.tick();
-      assert.equal(pane.requests.length, count);
-    }
-    const live = await paneWindow(t);
-    await live.push({ status: 'working' });
-    leave(live);
-    const retrying = await paneWindow(t);
-    retrying.sidecar.poll = new Promise(() => {});
-    retrying.streams[0].close();
-    await delay(0);
-    assert.match(retrying.requests.at(-1).path, /^\/api\/graph/);
-    assert.deepEqual([...retrying.timers.values()], [1000]);
-    leave(retrying);
-    await delay(0);
-    assert.equal(live.timers.size + retrying.timers.size, 0);
+test('sidecar uses only conditional graph GETs and keeps the live indicator and cadence on 304', async t => {
+  assert.doesNotMatch(readFileSync(new URL('../app.js', import.meta.url), 'utf8'), /\/api\/events|EventSource/);
+  const BroadcastChannel = paneChannel();
+  const pane = await paneWindow(t, { BroadcastChannel, conversationId: 'example' });
+  assert.equal(pane.requests.length, 1);
+  assert.equal(pane.requests[0].headers['If-None-Match'], undefined);
+  const active = await pane.push({ status: 'working' });
+  assert.match(pane.html(), /工作中/);
+  const html = pane.html();
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual([...pane.timers.values()], [1800]);
+    pane.fire(1800);
+    assert.equal(pane.requests.at(-1).headers['If-None-Match'], active);
+    await pane.respond(new Response(null, { status: 304, headers: { ETag: active } }));
+    assert.equal(pane.label(), '实时');
+    assert.equal(pane.html(), html);
+  }
+  assert.equal(BroadcastChannel.messages.length, 1);
+  const idle = await pane.push({ status: 'waiting' });
+  assert.deepEqual([...pane.timers.values()], [2500]);
+  pane.fire(2500);
+  assert.equal(pane.requests.at(-1).headers['If-None-Match'], idle);
+  await pane.respond(new Response(null, { status: 304 }));
+  assert.deepEqual([...pane.timers.values()], [2500]);
+  pane.refresh();
+  assert.equal(pane.requests.at(-1).headers['If-None-Match'], undefined);
+  assert.equal(pane.timers.size, 0);
+  for (const req of pane.requests) {
+    assert.equal(req.method, 'GET');
+    assert.equal(req.path, '/api/graph?window=24h&conversationId=example');
   }
 });
 
-test('eviction suppresses retries, fallback polls and claims until explicit activation', async t => {
-  const BroadcastChannel = paneChannel();
-  const pane = await paneWindow(t, { BroadcastChannel });
-  pane.streams[0].close();
-  await delay(0);
-  await pane.fire(1000);
-  assert.ok([...pane.timers.values()].includes(4000));
-  await pane.evict();
-  assert.equal(pane.label(), '待激活');
-  assert.equal(pane.requests.at(-1).signal.aborted, true);
-  const count = pane.requests.length;
-  const messages = BroadcastChannel.messages.length;
-  pane.sidecar.conversationId = 'other';
-  pane.listeners.pageshow();
-  pane.listeners.resize();
-  for (let i = 0; i < 20; i++) pane.tick();
-  assert.equal(pane.timers.size, 0);
-  assert.equal(pane.intervals.size, 0);
-  assert.equal(pane.requests.length, count);
-  assert.equal(BroadcastChannel.messages.length, messages);
-  pane.listeners.focus();
-  assert.equal(pane.requests.length, count + 1);
-  assert.equal(pane.requests.at(-1).path, '/api/events?window=24h&conversationId=other');
-  assert.equal(BroadcastChannel.messages.at(-1).type, 'claim');
-  await pane.evict();
-  pane.refresh();
-  assert.equal(pane.requests.length, count + 2);
-  await pane.evict();
-  pane.document.hidden = true;
-  pane.listeners.visibilitychange();
-  pane.document.hidden = false;
-  pane.listeners.visibilitychange();
-  assert.equal(pane.requests.length, count + 3);
-  await pane.push({ status: 'working' });
-  assert.equal(pane.label(), '实时');
+test('hide and unload cancel both pending polls and timers, and late responses stay inactive', async t => {
+  for (const event of ['beforeunload', 'pagehide', 'visibilitychange']) {
+    for (const pending of [false, true]) {
+      const pane = await paneWindow(t);
+      await pane.push({ status: 'working' });
+      if (pending) pane.fire(1800);
+      else assert.equal(pane.timers.size, 1);
+      const last = pane.requests.at(-1);
+      if (event === 'visibilitychange') pane.document.hidden = true;
+      pane.listeners[event]();
+      if (pending) assert.equal(last.signal.aborted, true, event);
+      assert.equal(pane.timers.size, 0, event);
+      const count = pane.requests.length;
+      pane.listeners.focus();
+      pane.listeners.resize();
+      if (pending) last.respond(Response.json({ seats: [] }));
+      await delay(0);
+      assert.equal(pane.label(), '已挂起');
+      assert.equal(pane.timers.size, 0);
+      assert.equal(pane.requests.length, count);
+    }
+  }
 });
 
-test('same-origin panes share one stream and localize current seats and sessions', async t => {
+test('focus, visibility and pageshow immediately revalidate the last rendered snapshot', async t => {
+  const pane = await paneWindow(t);
+  const etag = await pane.push({ status: 'waiting' });
+  for (const event of ['focus', 'visibilitychange', 'pageshow']) {
+    if (event === 'visibilitychange') {
+      pane.document.hidden = true;
+      pane.listeners.visibilitychange();
+      pane.document.hidden = false;
+    }
+    if (event === 'pageshow') pane.listeners.pagehide();
+    const count = pane.requests.length;
+    pane.listeners[event]();
+    assert.equal(pane.requests.length, count + 1);
+    assert.equal(pane.requests.at(-1).headers['If-None-Match'], etag);
+    assert.equal(pane.timers.size, 0);
+    await pane.respond(new Response(null, { status: 304 }));
+    assert.deepEqual([...pane.timers.values()], [2500]);
+    assert.equal(pane.label(), '实时');
+  }
+});
+
+test('hiding a pane also cancels an open drawer request and its next graph poll', async t => {
+  const pane = await paneWindow(t);
+  await pane.push({ status: 'waiting' });
+  pane.listeners.click({ target: { closest: selector => selector === '[data-action]' ?
+    { dataset: { action: 'detail', seatId: 'sample' } } : null } });
+  const detail = pane.requests.at(-1);
+  assert.equal(detail.path, '/api/seat?id=sample');
+  assert.equal(detail.signal.aborted, false);
+  pane.document.hidden = true;
+  pane.listeners.visibilitychange();
+  assert.equal(detail.signal.aborted, true);
+  assert.equal(pane.timers.size, 0);
+});
+
+test('passive snapshots localize sessions, defer polls and preserve unfocused replies', async t => {
   const BroadcastChannel = paneChannel();
   const storage = new Map();
   const a = await paneWindow(t, { BroadcastChannel, conversationId: 'a', storage });
   await a.push({ status: 'waiting' });
-  const b = await paneWindow(t, { BroadcastChannel, conversationId: 'b' });
-  assert.equal(a.requests[0].signal.aborted, true);
-  assert.equal(b.requests[0].signal.aborted, false);
-  assert.equal(a.label(), '实时');
-  a.document.focused = true;
-  const reply = iso(now);
-  await b.push(
-    { id: 'first', sessions: [{ sid: 'a', lastReplyAt: reply }, { sid: 'other', lastReplyAt: iso(now + 1) }] },
-    { id: 'second', isCurrent: true, sessions: [{ sid: 'b', isCurrent: true, lastReplyAt: iso(now + 2) }] },
-  );
+  const [timer] = a.timers.keys();
+  const b = await paneWindow(t, { BroadcastChannel, conversationId: 'b', storage });
+  const reply = iso(Date.now());
+  const first = { id: 'first', lastReplyAt: reply, sessions: [
+    { sid: 'a', lastReplyAt: reply }, { sid: 'other', lastReplyAt: iso(Date.now() + 1) },
+  ] };
+  const second = { id: 'second', isCurrent: true, lastReplyAt: reply,
+    sessions: [{ sid: 'b', isCurrent: true, lastReplyAt: reply }] };
+  const etag = await b.push(first, second);
   const current = pane => [...pane.html().matchAll(/class="seat-card [^"]*is-current[^"]*" data-seat-id="([^"]+)"/g)]
     .map(match => match[1]);
   assert.deepEqual(current(a), ['first']);
   assert.deepEqual(current(b), ['second']);
-  assert.deepEqual(JSON.parse([...storage.values()][0]).seenReplyAt, { first: reply });
-  assert.equal(BroadcastChannel.messages.filter(m => m.type === 'graph').length, 2);
-  a.tick();
+  assert.equal(storage.size, 0);
+  assert.match(a.html(), /unread-reply-dot/);
+  assert.equal(a.timers.has(timer), false);
+  assert.deepEqual([...a.timers.values()], [2500]);
   assert.equal(a.requests.length, 1);
+  assert.deepEqual(BroadcastChannel.messages.map(m => m.type), ['graph', 'graph']);
+  const [next] = a.timers.keys();
+  const peer = new BroadcastChannel('agent-kit-org-pane:live:v1');
+  peer.postMessage(BroadcastChannel.messages.at(-1));
+  await delay(0);
+  assert.equal(a.timers.has(next), true);
+
+  a.document.focused = true;
+  a.listeners.focus();
+  assert.equal(a.requests.at(-1).headers['If-None-Match'], etag);
+  assert.deepEqual(JSON.parse([...storage.values()][0]).seenReplyAt, { first: reply });
+  assert.match(a.html(), /unread-reply-dot/);
+  const pending = a.requests.at(-1);
+  await b.push({ status: 'working' });
+  assert.equal(pending.signal.aborted, true);
+  pending.respond(Response.json({ seats: [] }));
+  await delay(0);
+  assert.match(a.html(), /工作中/);
+  assert.deepEqual([...a.timers.values()], [1800]);
 
   b.listeners.click({ target: { closest: () => ({ dataset: { window: '7d' } }) } });
-  await b.push({ name: '其他范围', status: 'working' });
+  await b.push({ name: '其他范围', status: 'waiting' });
   assert.doesNotMatch(a.html(), /其他范围/);
-  a.listeners.focus();
-  await delay(0);
-  assert.equal(b.requests.at(-1).signal.aborted, true);
-  assert.equal(a.requests.at(-1).path, '/api/events?window=24h&conversationId=a');
-  assert.equal(a.requests.at(-1).signal.aborted, false);
-});
-
-test('simultaneous claims converge and delayed messages cannot displace a newly focused leader', async t => {
-  const BroadcastChannel = paneChannel();
-  class Clock extends Date { static now() { return now; } }
-  const panes = await Promise.all(Array.from({ length: 4 }, () => paneWindow(t, { BroadcastChannel, clock: Clock })));
-  await delay(0);
-  const active = () => panes.filter(pane => !pane.requests.at(-1).signal.aborted);
-  assert.equal(active().length, 1);
-  const previous = BroadcastChannel.messages[panes.indexOf(active()[0])];
-  const next = panes.find(pane => pane !== active()[0]);
-  next.listeners.focus();
-  await delay(0);
-  assert.equal(active().length, 1);
-  assert.equal(active()[0], next);
-  const delayed = new BroadcastChannel('agent-kit-org-pane:live:v1');
-  delayed.onmessage = () => {};
-  delayed.postMessage(previous);
-  delayed.postMessage({ type: 'release', tabId: previous.tabId });
-  await delay(0);
-  assert.equal(active().length, 1);
-  assert.equal(active()[0], next);
-  await next.push({ status: 'working' });
-  for (const pane of panes) {
-    assert.match(pane.html(), /工作中/);
-    if (pane !== next) {
-      assert.equal(pane.intervals.size, 0);
-      assert.ok([...pane.timers.values()][0] >= 10_000);
-    }
-  }
-});
-
-test('leader heartbeat postpones takeover until release or ten seconds of silence', async t => {
-  const BroadcastChannel = paneChannel();
-  const a = await paneWindow(t, { BroadcastChannel });
-  await a.push({ status: 'waiting' });
-  const b = await paneWindow(t, { BroadcastChannel });
-  const [watchdog] = a.timers.keys();
-  b.tick();
-  await delay(0);
-  assert.equal(BroadcastChannel.messages.at(-1).type, 'heartbeat');
-  assert.equal(a.timers.has(watchdog), false);
-  assert.equal(a.timers.size, 1);
-  const [timeout] = a.timers.values();
-  assert.ok(timeout >= 10_000 && timeout < 10_200);
-  await a.fire(timeout);
-  assert.equal(a.requests.length, 2);
-  assert.equal(b.requests[0].signal.aborted, true);
   a.document.hidden = true;
   a.listeners.visibilitychange();
-  assert.equal(a.requests[1].signal.aborted, true);
-  assert.equal(BroadcastChannel.messages.at(-1).type, 'release');
-  await delay(0);
-  const [takeover] = b.timers.values();
-  assert.ok(takeover < 200);
-  await b.fire(takeover);
-  assert.equal(b.requests.length, 2);
-  assert.equal(b.requests[1].signal.aborted, false);
+  b.listeners.click({ target: { closest: () => ({ dataset: { window: '24h' } }) } });
+  await b.push({ name: '隐藏时更新', status: 'waiting' });
+  assert.doesNotMatch(a.html(), /隐藏时更新/);
   assert.equal(a.timers.size, 0);
-  const global = await paneWindow(t, { BroadcastChannel, isGlobalView: true });
-  assert.match(global.requests[0].path, /^\/api\/graph/);
-  assert.equal(b.requests[1].signal.aborted, false);
 });
 
 test('background panes leave replies unread until focus or a visible return, then sync other windows', async t => {
@@ -1335,7 +1317,7 @@ test('background panes leave replies unread until focus or a visible return, the
   background.document.hidden = true;
   background.document.focused = true;
   background.listeners.focus();
-  await background.push(current(reply));
+  assert.equal(background.timers.size, 0);
   assert.equal(storage.size, 0);
   background.document.hidden = false;
   background.listeners.visibilitychange();
@@ -1401,8 +1383,9 @@ test('a host switching conversations in place cannot acknowledge the previous gr
   pane.document.focused = true;
   pane.listeners.focus();
   pane.listeners.visibilitychange();
-  assert.equal(pane.requests[0].signal.aborted, true);
-  assert.equal(pane.requests.at(-1).path, '/api/events?window=24h&conversationId=next');
+  assert.equal(pane.requests.at(-2).signal.aborted, true);
+  assert.equal(pane.requests.at(-1).path, '/api/graph?window=24h&conversationId=next');
+  assert.equal(pane.requests.at(-1).headers['If-None-Match'], undefined);
   assert.equal(storage.size, 0);
   await pane.push({ ...reply, isCurrent: false, sessions: [{ sid: 'previous', canJump: true }] });
   assert.match(pane.html(), /unread-reply-dot/);
@@ -1412,39 +1395,52 @@ test('a host switching conversations in place cannot acknowledge the previous gr
   assert.equal(JSON.parse([...storage.values()][0]).seenReplyAt.sample, reply.lastReplyAt);
 });
 
-test('app resubscribes on range changes, polls during backoff and leaves MCP on polling', async t => {
+test('a click cannot acknowledge an unfocused, hidden or mismatched graph', async t => {
+  const storage = new Map();
+  const pane = await paneWindow(t, { storage, conversationId: 'first' });
+  await pane.push({ status: 'waiting', lastReplyAt: iso(Date.now()), sessions: [{ sid: 'other', canJump: true }] });
+  const click = () => pane.listeners.click({ target: { closest: selector => selector === '[data-action]' ?
+    { dataset: { action: 'jump', seatId: 'sample' } } : null } });
+  click();
+  pane.document.focused = true;
+  pane.document.hidden = true;
+  pane.listeners.visibilitychange();
+  click();
+  pane.sidecar.conversationId = 'second';
+  pane.document.hidden = false;
+  pane.listeners.visibilitychange();
+  click();
+  assert.equal(storage.size, 0);
+  assert.match(pane.html(), /unread-reply-dot/);
+});
+
+test('range changes cancel old requests, failures back off and global views poll independently', async t => {
   const pane = await paneWindow(t, { conversationId: 'example' });
-  const first = pane.requests[0];
-  assert.equal(first.path, '/api/events?window=24h&conversationId=example');
-  assert.equal(first.headers.Accept, 'text/event-stream');
   await pane.push({ status: 'working' });
-  assert.match(pane.html(), /工作中/);
+  pane.fire(1800);
   for (const window of ['7d', 'open']) {
     const previous = pane.requests.at(-1);
     pane.listeners.click({ target: { closest: () => ({ dataset: { window } }) } });
     assert.equal(previous.signal.aborted, true);
-    assert.equal(pane.requests.at(-1).path, '/api/events?window=' + window + '&conversationId=example');
-    await pane.push({ status: 'waiting' });
+    assert.equal(pane.requests.at(-1).path, '/api/graph?window=' + window + '&conversationId=example');
+    assert.equal(pane.requests.at(-1).headers['If-None-Match'], undefined);
   }
-  pane.streams.at(-1).close();
-  await delay(0);
-  assert.equal(pane.requests.at(-1).path, '/api/graph?window=open&conversationId=example');
-  assert.equal(pane.label(), '轮询中');
-  pane.sidecar.buffered = true;
-  await pane.fire(1000);
-  pane.sidecar.buffered = false;
-  await pane.fire(2000);
+  for (const wait of [3600, 7200, 14400, 15000, 15000]) {
+    await pane.respond(Response.json({}, { status: 503 }));
+    assert.equal(pane.label(), '重连中');
+    assert.deepEqual([...pane.timers.values()], [wait]);
+    pane.fire(wait);
+  }
   await pane.push({ status: 'working' });
   assert.equal(pane.label(), '实时');
-  assert.match(pane.html(), /工作中/);
-  pane.document.hidden = true;
-  pane.listeners.visibilitychange();
-  assert.equal(pane.requests.at(-1).signal.aborted, true);
-  const global = await paneWindow(t, { isGlobalView: true });
-  await delay(0);
-  await global.fire(4000);
+  assert.deepEqual([...pane.timers.values()], [1800]);
+  const BroadcastChannel = paneChannel();
+  const global = await paneWindow(t, { BroadcastChannel, isGlobalView: true });
+  const etag = await global.push({ status: 'waiting' });
+  assert.equal(BroadcastChannel.messages.length, 0);
+  global.fire(2500);
   assert.deepEqual(global.requests.map(r => r.path), ['/api/graph?window=24h', '/api/graph?window=24h']);
-  assert.equal(global.requests[1].headers['If-None-Match'], 'poll');
+  assert.equal(global.requests[1].headers['If-None-Match'], etag);
 });
 
 test('host graph and seat share ConversationService refreshes, supplements and the two-second cache', async t => {
@@ -1502,9 +1498,10 @@ test('host graph and seat share ConversationService refreshes, supplements and t
   };
   const graph = () => read('/api/graph');
   const seat = id => read('/api/seat?id=' + encodeURIComponent(id));
-  await Promise.all([graph(), seat(supplemented), graph()]);
-  const firstGraph = await eventually(graph, result => findSeat(result, listed).status === 'working');
+  const [firstGraph, , concurrent] = await Promise.all([graph(), seat(supplemented), graph()]);
+  assert.equal(firstGraph.etag, concurrent.etag);
   const listedSeat = findSeat(firstGraph, listed);
+  assert.equal(listedSeat.status, 'working');
   assert.equal(listedSeat.name, 'First title token=[redacted]');
   assert.equal(listedSeat.lastActiveAt, iso(now));
   const detail = (await seat(supplemented)).seat;
@@ -1533,7 +1530,12 @@ test('host graph and seat share ConversationService refreshes, supplements and t
   assert.equal((await graph()).etag, firstGraph.etag);
   assert.equal(listCalls().length, 1);
   clock += 1;
-  const refreshed = await eventually(graph, result => findSeat(result, listed).name === title);
+  const conditional = await fetch(url + '/api/graph', { headers: {
+    'X-Sidecar-Token': env.ANTIGRAVITY_SIDECAR_UI_TOKEN, 'If-None-Match': firstGraph.etag,
+  } });
+  assert.equal(conditional.status, 200);
+  const refreshed = await conditional.json();
+  assert.equal(findSeat(refreshed, listed).name, title);
   assert.equal(findSeat(refreshed, listed).status, 'waiting');
   assert.equal(findSeat(refreshed, supplemented).name, 'Fetched separately');
   assert.notEqual(refreshed.etag, firstGraph.etag);
@@ -1542,10 +1544,8 @@ test('host graph and seat share ConversationService refreshes, supplements and t
 
   clock += 2_000;
   listFails = true;
-  await eventually(async () => {
-    assert.equal((await graph()).etag, refreshed.etag);
-    return listCalls().length;
-  }, count => count === 3);
+  assert.equal((await graph()).etag, refreshed.etag);
+  assert.equal(listCalls().length, 3);
   assert.equal((await seat(listed)).seat.name, title);
   assert.equal(getCalls().length, 20);
   assert.deepEqual(imageOfTree(f.root), before);
@@ -1660,11 +1660,13 @@ test('a stalled ConversationService body times out while graph and seat return d
     return response.json();
   };
   const graph = () => read('/api/graph');
-  const [initial, detail] = await Promise.all([
-    graph(), read('/api/seat?id=' + encodeURIComponent(seatId)), requestStarted,
-  ]);
+  const pendingGraph = graph();
+  await requestStarted;
+  const detail = await read('/api/seat?id=' + encodeURIComponent(seatId));
   assert.equal(abortedAt, 0);
   assert.equal(detail.seat.name, 'Sample seat');
+  const initial = await pendingGraph;
+  assert.equal(findSeat(initial, seatId).name, 'Sample seat');
   assert.equal(findSeat(initial, seatId).primarySession.canJump, true);
   assert.equal(callCount, 1);
   await requestAborted;
@@ -1675,7 +1677,7 @@ test('a stalled ConversationService body times out while graph and seat return d
   assert.equal(callCount, 1);
   stalled = false;
   clockOffset += 2_000;
-  await eventually(graph, result => findSeat(result, seatId).name === 'Recovered title');
+  assert.equal(findSeat(await graph(), seatId).name, 'Recovered title');
   assert.equal(callCount, 2);
 });
 
@@ -1733,6 +1735,37 @@ test('metadata supports exactly 16 KiB and rejects larger fixed-length or chunke
   assert.equal(chunked, 413);
 });
 
+test('graph bursts drain a six-socket keep-alive pool after both 200 and 304', { timeout: 5000 }, async t => {
+  const server = createOrgPaneServer({ standalone: true, requireToken: false, store: store(sample(t)), env: {} });
+  const path = await listen(t, server) + '/api/graph?window=24h';
+  const agent = new Agent({ keepAlive: true, maxSockets: 6 });
+  t.after(() => agent.destroy());
+  const sockets = new Set();
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
+  async function poll(etag) {
+    const headers = etag ? { 'If-None-Match': etag } : {};
+    const req = request(path, { agent, headers });
+    req.end();
+    const [res] = await once(req, 'response');
+    res.resume();
+    await once(res, 'end');
+    assert.equal(res.statusCode, etag ? 304 : 200);
+    assert.equal(res.httpVersion, '1.1');
+    return res.headers.etag;
+  }
+  let validator;
+  for (let i = 0; i < 2; i++) {
+    const tags = await Promise.all(Array.from({ length: 12 }, () => poll(validator)));
+    validator = tags[0];
+    assert.ok(validator && tags.every(tag => tag === validator));
+    await eventually(() => sockets.size, count => count === 0);
+    assert.deepEqual(Object.keys(agent.freeSockets), []);
+  }
+});
+
 test('conditional graph supports 304 without body and query-based unchanged responses', async t => {
   const f = sample(t);
   const url = await serve(t, { standalone: true, requireToken: false, store: store(f) });
@@ -1741,8 +1774,12 @@ test('conditional graph supports 304 without body and query-based unchanged resp
   const graph = await response.json();
   const etag = response.headers.get('etag');
   assert.equal(graph.etag, etag);
+  assert.equal(response.headers.get('connection'), 'close');
   const hit = await fetch(path, { headers: { 'If-None-Match': '"other", W/' + etag } });
   assert.equal(hit.status, 304);
+  assert.equal(hit.headers.get('etag'), etag);
+  assert.equal(hit.headers.get('cache-control'), 'private, no-cache');
+  assert.equal(hit.headers.get('connection'), 'close');
   assert.equal(await hit.text(), '');
   const query = await fetch(path + '&etag=' + encodeURIComponent(etag));
   assert.deepEqual(await query.json(), { unchanged: true, etag });
