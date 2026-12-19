@@ -1273,11 +1273,14 @@ def first_ci_notice(s):
 
 
 def on_turn_stop(e, s, ctx):
+    if e.get('harness') == 'antigravity' and s.get('turn_start') and 'prompt' in s:
+        # Stop can repeat the previous human's lastUserInput after an external wakeup.
+        e['prompt'] = s['prompt'] or ''
     pats = config.policy().get('patterns', {})
     reply = e.get('reply', '')
     if reply and pats.get('retraction') and re.search(pats['retraction'], reply, re.I) and \
             session.once(s, f"retract:{s.get('turn_start')}"):
-        store.audit(govern.record_error, 'retraction', ctx['seat'], ctx['project'], said=s.get('prompt', '')[:200],
+        store.audit(govern.record_error, 'retraction', ctx['seat'], ctx['project'], said=(s.get('prompt') or '')[:200],
                     context=reply[:400], session=ctx['session'])
     domain = ctx.get('domain')
     catalog = rules.all_rules(domains=(domain,) if domain else ())

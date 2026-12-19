@@ -1,9 +1,10 @@
+import json
 import re
 import shlex
 import subprocess
 
 from helpers import Home
-from agentkit import builtin, config, govern, hook as hook_core, memory, rules, seats, session
+from agentkit import builtin, config, dispatch, govern, hook as hook_core, memory, rules, seats, session, store
 
 
 GUIDE = 'AK-norm-landing-guide'
@@ -96,6 +97,79 @@ class NormLanding(Home):
         self.assertIn('窗口记忆', prompt('worker'))
         self.assertIn('--kind rule --target global --wakeup', prompt('lead'))
         self.assertIn('若用户已在本窗口拍板确认，可附上用户原话以便总控免二次确认直接落地', prompt('lead'))
+
+    def test_rule_landed_distinguishes_default_and_explicit_empty_prompts(self):
+        event = {'prompt': PROMPT, 'reply': 'OK'}
+        self.assertTrue(builtin.rule_landed(event, {}))
+        self.assertTrue(builtin.rule_landed(event, {'state': {}}))
+        self.assertTrue(builtin.rule_landed(event, {'state': {'turn_start': 0.0, 'prompt': ''}}))
+        self.assertTrue(builtin.rule_landed({}, {'state': {'turn_start': 0.0, 'prompt': PROMPT}}))
+        self.assertIsNone(builtin.rule_landed(event, {'state': {'turn_start': 1.0, 'prompt': ''}}))
+        self.assertIsNone(builtin.rule_landed(event, {'state': {'prompt': ''}}))
+        self.assertIsNone(builtin.rule_landed(event, {'state': {'prompt': None}}))
+
+    def test_reply_language_handles_none_prompt(self):
+        config.set_config(language='zh')
+        event = {'reply': 'The requested changes have been implemented and verified successfully.'}
+        self.assertTrue(builtin.reply_language(event, {'state': {'prompt': None}}))
+
+    def test_turn_stop_logs_retraction_with_none_prompt(self):
+        state = session.load('worker')
+        state.update(turn_start=1.0, prompt=None)
+        ctx = dict(state=state, seat=WORK, session='worker', project=str(self.project), tier=1)
+        event = dict(harness='antigravity', event='turn_stop', prompt=PROMPT, reply='I was wrong.')
+        self.assertEqual(hook_core.on_turn_stop(event, state, ctx)['block'], [])
+        error, = store.read_json(store.path(*govern.ERRORS))['items']
+        self.assertEqual((error['source'], error['said']), ('retraction', ''))
+
+    def test_antigravity_stop_uses_current_prompt_after_external_wakeup(self):
+        seats.set_governance(CONTROL)
+        seats.admit(CONTROL, session_id='control')
+
+        def hook(event, **kwargs):
+            return self.run_hook('antigravity', dict(hookEventName=event, conversationId='control',
+                                                     cwd=str(self.project), lastUserInput=PROMPT, **kwargs))
+
+        hook('PreInvocation', invocationNum=0)
+        path = self.home() / 'rules' / 'observe.py'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "from pathlib import Path\n"
+            "def observe(e, ctx):\n"
+            "    Path(__file__).with_suffix('.txt').write_text(e['prompt'])\n"
+            "RULES = [dict(id='observe', on=['turn_stop'], check=observe)]\n")
+        hook('PostToolUse', toolCall={'name': 'write_to_file', 'args': {'TargetFile': str(path)}})
+        self.assertTrue(session.load('control')['touched_rule'])
+        self.assertEqual(hook('Stop'), ('{}', '', 0))
+        self.assertEqual(path.with_suffix('.txt').read_text(), PROMPT)
+
+        dispatch.record_external_wakeup('control', 'Check the inbox')
+        hook('PreInvocation', invocationNum=0)
+        state = session.load('control')
+        self.assertGreater(state['turn_start'], 0)
+        self.assertEqual(state['prompt'], '')
+        self.assertFalse(state['touched_rule'])
+        self.assertEqual(hook('Stop'), ('{}', '', 0))
+        self.assertEqual(path.with_suffix('.txt').read_text(), '')
+
+    def test_antigravity_stop_blocks_unlanded_human_request(self):
+        seats.set_governance(CONTROL)
+        for first in (None, 'SessionStart', 'PreInvocation'):
+            with self.subTest(first=first):
+                sid = first or 'direct'
+                transcript = self.tmp / f'{sid}.jsonl'
+                payload = dict(conversationId=sid, cwd=str(self.project), lastUserInput=PROMPT,
+                               transcriptPath=str(transcript))
+                if first:
+                    self.run_hook('antigravity', dict(payload, hookEventName=first, invocationNum=0))
+                state = session.load(sid)
+                self.assertEqual(state['turn_start'] > 0, first == 'PreInvocation')
+                self.assertEqual(state['prompt'], PROMPT if first == 'PreInvocation' else '')
+                transcript.write_text('{"type":"PLANNER_RESPONSE","content":"OK"}\n')
+                out, _, _ = self.run_hook('antigravity', dict(payload, hookEventName='Stop'))
+                result = json.loads(out)
+                self.assertEqual(result.get('decision'), 'continue')
+                self.assertIn(f'[{LANDED}]', result['reason'])
 
     def test_stop_requires_work_proposal_even_after_a_durable_write(self):
         result = {'prompt': PROMPT, 'reply': 'OK'}

@@ -1573,7 +1573,9 @@ def rule_landed(e, ctx):
     # even when the user replied with a short affirmative without explicit norm-landing keywords.
     if _edited_norms(st) and not st.get('touched_rule') and not HOOK_INFEASIBLE.search(reply):
         return t('rule.rule-landed-hook-first')
-    said = st.get('prompt') or e.get('prompt') or ''
+    # An unstarted session has an empty default prompt, even if Stop carries human input.
+    has_turn_prompt = 'prompt' in st and (bool(st.get('prompt')) or bool(st.get('turn_start')) or 'turn_start' not in st)
+    said = (st['prompt'] if has_turn_prompt else (e.get('prompt') or '')) or ''
     said = re.sub(r'<[a-z-]+[^>]*>.*?</[a-z-]+>', ' ', said, flags=re.S)
     if not said.strip() or said.lstrip().startswith('<'):
         return None
@@ -1610,7 +1612,7 @@ def reply_language(e, ctx):
     """In a Chinese setting, the final reply is Chinese (notes written while working may be in any language)."""
     if config.language() != 'zh':
         return None
-    said = (ctx.get('state') or {}).get('prompt', '')
+    said = (ctx.get('state') or {}).get('prompt') or ''
     if re.search(r'用英文|英文(?:写|回复|回答|版)|翻译成英文|\bin English\b|\bEnglish (?:version|reply|answer)\b', said, re.I):
         return None  # the user asked for English in this message
     if english(e.get('reply', '')):
