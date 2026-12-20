@@ -187,6 +187,12 @@ change agent-kit's own state through its commands, record standing instructions,
 
 These three reply checks remind once per turn at Tier 0 and send the reply back once per turn at Tier 1 or higher.
 
+Set `"language": "zh"` or `"language": "en"` in your `policy.json` to choose the language of hook messages.
+With `zh`, `AK-reply-language` also checks final replies for English unless you request English that turn.
+An omitted, empty (`""`), or `"auto"` policy value defers to `config.json`. If neither file selects `zh` or
+`en`, the first nonempty value of `LC_ALL`, `LC_MESSAGES`, and `LANG` selects Chinese when it starts with
+`zh` and English otherwise. Invalid policy values and language settings in packs trigger a warning and are ignored.
+
 `AK-diagram-as-image` checks Claude Code's `Artifact` before publishing, including calls that omit the action.
 It blocks once per file per turn and asks you to send the diagram directly as PNG or SVG with `SendUserFile`.
 It looks for a case-insensitive `patterns.diagram_words` regex match in the title or filename

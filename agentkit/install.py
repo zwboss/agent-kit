@@ -16,7 +16,7 @@ At most two questions:
                 no leaves memory to the harnesses and keeps agent-kit to rules, to-dos and norms.
   2. daily    — the time of the daily check (installs a scheduled job), or no schedule.
 Everything else starts from a default and grows from what the user asks for and corrects later. A profile's
-config.json may answer both ("init": {"manage": true, "daily": "07:50"}); the language follows the system
+config.json may answer both ("init": {"manage": true, "daily": "07:50"}); the language defaults to the system
 locale. `--dry-run` and `--plan` write nothing.
 """
 import hashlib

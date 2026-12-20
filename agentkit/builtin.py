@@ -1595,17 +1595,91 @@ def rule_landed(e, ctx):
         return t('rule.rule-landed', word=word)
 
 
-def cjk_share(text):
-    text = clean_reply(text)
-    text = re.sub(r'https?://\S+|[\w./~-]*/[\w./~-]+', ' ', text)
-    text = re.sub(r'\w+(?:[-_.]\w+)+', ' ', text)  # identifiers: snake_case, kebab-case, file.ext
-    return len(re.findall(r'[一-鿿]', text)), len(re.findall(r'[A-Za-z]', text))
+REPLY_TOOLS = frozenset('git gh npm npx yarn pnpm pip pip3 pytest uv poetry cargo kubectl docker podman agent-kit'.split())
+REPORT_WORDS = frozenset('is are was were been because that there shows the'.split())
+
+
+def command_reports_result(cmd):
+    """Distinguish unquoted prose from data passed to a command."""
+    if cmd.name in ('echo', 'printf'):
+        return False
+    status_list = False
+    for i, arg in enumerate(cmd.argv[1:], 1):
+        if arg.startswith('-'):
+            status_list = arg in ('--include', '--exclude', '--status', '--filter')
+            continue
+        if any(getattr(arg, 'quoted', ())) or cmd.argv[i - 1] in ('-c', '-e'):
+            continue
+        # A filter can take several status names, as in --include passed failed.
+        if COMMAND_RESULT.match(arg):
+            if status_list:
+                continue
+            return True
+        status_list = False
+        if arg.lower() in REPORT_WORDS:
+            return True
+    return False
+
+
+def reply_command_line(line):
+    """Recognize shell syntax without requiring the tools to be installed on the hook host."""
+    line = line.strip()
+    # A report about a command can start with its name. A standalone "." is a path.
+    if re.search(r'\w[.!?]$', line):
+        return False
+    line, prompt = COMMAND_PREFIX.subn('', line, count=1)
+    assignment = re.match(r'[A-Za-z_]\w*=', line)
+    if not (prompt or assignment or re.match(r'(?:[a-z][\w.+-]*\s|[.~]*/)', line)):
+        return False
+    commands = shell.commands(line, descend=False)
+    if not commands or any(command_reports_result(c) for c in commands):
+        return False
+    if prompt or assignment or any(c.sep in ('|', '|&', '&&', '||') or c.redirects for c in commands):
+        return True
+    cmd = commands[0]
+    if not cmd.argv:
+        return False
+    if '/' in cmd.argv[0] or cmd.name in ('echo', 'printf') or shell.command_assignments(cmd):
+        return True
+    if any(re.match(r'--?[a-zA-Z]', arg) for arg in cmd.argv[1:]):
+        return True
+    if cmd.name in ('make', 'go'):
+        return len(cmd.argv) <= 6 and cmd.argv[1:2] != ['sure']
+    if cmd.name == 'cd':
+        return len(cmd.argv) <= 4
+    return cmd.name in REPLY_TOOLS or cmd.name in shell.SHELLS or bool(shell.INTERPRETERS.fullmatch(cmd.name))
+
+
+def language_prose(text):
+    text = '\n'.join(body for kind, body in reply_blocks(text or '') if kind in ('prose', 'item'))
+    text = re.sub(r'(?<!`)(`+)(?!`).+?\1(?!`)', ' ', text, flags=re.S)
+    text = '\n'.join(line for line in text.replace('\\\n', ' ').splitlines() if not reply_command_line(line))
+    # Keep link labels and sentence punctuation outside the destination.
+    text = re.sub(r'\]\((?:[^()\n]|\([^()\n]*\))*\)|https?://[^\s)。，！？]*[^\s)。，！？.!?]', ' ', text)
+    # Single-token names such as __getattr__ must not turn into prose when removing emphasis.
+    text = re.sub(r'\b(_{1,2})[A-Za-z]\w*\1\b', ' ', text, flags=re.ASCII)
+    text = re.sub(r'(?<!\w)(_{1,3})(?=\S)([^_\n]+?)(?<=\S)\1(?!\w)', r'\2', text)
+    text = re.sub(r'\b_[A-Za-z]\w*\b', ' ', text, flags=re.ASCII)
+    # ASCII boundaries keep Chinese prose next to a path or identifier in the count.
+    text = re.sub(r'(?<![\w./~-])[\w./~-]*/[\w./~-]*[\w/~-]', ' ', text, flags=re.ASCII)
+    return re.sub(r'\b\w+(?:[-_.]\w+)+\b|\b[a-z][a-z0-9]*[A-Z]\w*\b', ' ', text, flags=re.ASCII)
 
 
 def english(text):
     """Mostly English once code, commands and paths are taken out (a short "OK" is not)."""
-    cjk, latin = cjk_share(text)
-    return latin > 40 and cjk * 4 < latin
+    prose = language_prose(text)
+    cjk = len(re.findall(r'[一-鿿]', prose))
+    latin = len(re.findall(r'[A-Za-z]', prose))
+    if latin < 14 or cjk * 4 >= latin:
+        return False
+    if latin > 40:
+        return True
+    # Short English status reports can have little prose left after removing paths and identifiers.
+    words = re.findall(r'(?<![-A-Za-z0-9])[A-Za-z]+', prose)
+    sentence = re.search(r"""[.!?][*_'”’"」』\])]*(?:\s|$)""", prose)
+    if sentence:
+        return len(words) >= 3
+    return not cjk and len(words) >= 5
 
 
 def reply_language(e, ctx):

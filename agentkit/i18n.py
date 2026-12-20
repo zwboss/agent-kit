@@ -1,4 +1,4 @@
-"""Messages in the user's language (config "language": zh | en | auto from the locale)."""
+"""Messages use the first explicit zh or en in policy.json or config.json, then the locale."""
 
 M = {
     # rules

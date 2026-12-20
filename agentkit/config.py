@@ -13,6 +13,8 @@ from . import store, wildcards
 
 DEFAULT_POLICY = store.REPO / 'policy' / 'default.json'
 PACKS = store.REPO / 'policy' / 'packs'
+LANGUAGE_VALUES = ('', 'auto', 'zh', 'en')
+EXPLICIT_LANGUAGES = ('zh', 'en')
 AUTO_APPROVE_READONLY_VERIFY = 'auto_approve_readonly_verify'
 RULE_ACTIONS = ('block', 'remind', 'trial', 'off')
 SCOPE_LISTS = ('seats', 'except_seats', 'tags', 'except_tags')
@@ -34,12 +36,25 @@ def set_config(**values):
         c.update(values)
 
 
+def _policy_file():
+    return Path(PREVIEW['dir']) / 'policy.json' if PREVIEW.get('dir') else store.path('policy.json')
+
+
+def _policy_language():
+    """Read without policy() or translated warnings. Formatting a warning calls language() itself."""
+    user, _ = _read_user_policy(_policy_file())
+    return user.get('language')
+
+
 def language():
-    lang = config().get('language') or 'auto'
-    if lang == 'auto':
-        env = os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES') or os.environ.get('LANG') or ''
-        lang = 'zh' if env.lower().startswith('zh') else 'en'
-    return lang
+    lang = _policy_language()
+    if type(lang) is str and lang in EXPLICIT_LANGUAGES:
+        return lang
+    lang = config().get('language')
+    if type(lang) is str and lang in EXPLICIT_LANGUAGES:
+        return lang
+    env = os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES') or os.environ.get('LANG') or ''
+    return 'zh' if env.lower().startswith('zh') else 'en'
 
 
 def _merge(base, extra, *, top_level=True):
@@ -265,12 +280,13 @@ def pack_dirs(names, warnings=None):
 def policy():
     """Default policy, then each enabled pack, then the user's policy.json; later wins, rule lists add up."""
     from .i18n import t
-    user_file = Path(PREVIEW['dir']) / 'policy.json' if PREVIEW.get('dir') else store.path('policy.json')
+    user_file = _policy_file()
     try:
-        mtime = user_file.stat().st_mtime_ns
+        st = user_file.stat()
+        version = (st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
     except OSError:
-        mtime = None
-    key = (str(user_file), mtime)
+        version = None
+    key = (str(user_file), version, bool(PREVIEW.get('dir')))
     if _cache.get('key') == key:
         return _cache['value']
     defaults = default_policy()
@@ -283,6 +299,10 @@ def policy():
     override_ids = set()
     user = user_policy(user_file, warnings)
     validate_workflow_fields(user, warnings)
+    lang = user.get('language', '')
+    if type(lang) is not str or lang not in LANGUAGE_VALUES:
+        warnings.append(t('policy.bad-override', key='language', field='language', expected='one of "", auto, zh, en'))
+        del user['language']
     option = AUTO_APPROVE_READONLY_VERIFY
     if option in user and type(user[option]) is not bool:
         warnings.append(t('policy.bad-override', key=option, field=option, expected='bool'))
@@ -291,9 +311,10 @@ def policy():
         settings = directory / 'settings.json'
         try:
             values = decode_policy(settings.read_text())
-            if option in values:
-                warnings.append(t('policy.user-only', pack=directory.name, key=option))
-                del values[option]
+            for user_only in (option, 'language'):
+                if user_only in values:
+                    warnings.append(t('policy.user-only', pack=directory.name, key=user_only))
+                    del values[user_only]
             for field, expected in container_types.items():
                 if field in values and not isinstance(values[field], expected):
                     warnings.append(t('policy.bad-pack-field', pack=directory.name,
@@ -327,17 +348,23 @@ def decode_policy(text):
     return value
 
 
-def user_policy(f, warnings):
-    """policy.json; while it does not parse (a write in progress, a typo), the last committed version, so
-    strict mode or the governance seat never switch off by accident."""
+def _read_user_policy(f):
+    """Keep live safeguards on a read error, but never import them into a profile preview."""
     try:
-        return decode_policy(f.read_text())
+        return decode_policy(f.read_text()), None
     except FileNotFoundError:
-        return {}
+        return {}, None
     except (OSError, ValueError) as exc:
+        return ({} if PREVIEW.get('dir') else committed_policy()), exc
+
+
+def user_policy(f, warnings):
+    user, error = _read_user_policy(f)
+    if error is not None:
         from .i18n import t
-        warnings.append(t('policy.load-fallback', err=str(exc)[:200]))
-    return committed_policy()
+        key = 'policy.bad-json' if PREVIEW.get('dir') else 'policy.load-fallback'
+        warnings.append(t(key, err=str(error)[:200]))
+    return user
 
 
 def committed_policy():
