@@ -3,6 +3,7 @@
 import collections
 import curses
 import json
+import os
 import re
 import sys
 import time
@@ -121,6 +122,12 @@ def run(compact):
 def panel(win, compact):
     setup(win)
     reader = desk.Reader(compact)
+    # Inactive sidebars must be ready for their own window when revealed.
+    home = (
+        desk.tm("display-message", "-p", "-t", os.environ["TMUX_PANE"], "#{window_id}")
+        if compact
+        else None
+    )
     selected = None
     watch = False
     show_flows = False
@@ -141,7 +148,11 @@ def panel(win, compact):
             if not watch or r["status"] in ("running", "confirm", "error")
         ]
         ids = [r["id"] for r in rows]
-        current = next((r["id"] for r in rows if r.get("active")), None)
+
+        def highlighted(row):
+            return row.get("window") == home if compact else row.get("active")
+
+        current = next((r["id"] for r in rows if highlighted(r)), None)
         if selected not in ids or current != active:
             selected = current
             active = current
@@ -184,7 +195,7 @@ def panel(win, compact):
                 badge = desk.META[r["status"]]["badge"]
                 left = f"{r['branch']}{badge} {r['name']}"
                 right = (
-                    ("#" + r["index"] + ("*" if r.get("active") else ""))
+                    ("#" + r["index"] + ("*" if highlighted(r) else ""))
                     if "index" in r
                     else ("App" if r.get("sid") else "未绑定")
                 )
@@ -296,7 +307,7 @@ def panel(win, compact):
                 and not show_flows
                 and (isinstance(key, int) or key in ("\r", "\n", " "))
             ):
-                desk.focus(rows[key if isinstance(key, int) else i])
+                desk.focus(rows[key if isinstance(key, int) else i], reader)
                 if not compact:
                     return
                 selected = None

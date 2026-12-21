@@ -352,8 +352,18 @@ def tab_lines(rows, width):
         if len(result) == 4 and used + disp_width(text) > width - 12:
             line += "#[range=right,bold] [协作图]#[norange,default]"
             break
-        style = ",bg=colour24,fg=white,bold" if row.get("active") else ""
-        line += f"#[range=user|{tab_id(row)}{style}]{text}#[norange,default]"
+        # Let tmux resolve the highlight during its normal window switch. Rewriting
+        # status-format for each selection also repaints the entire terminal.
+        style = ""
+        target = "user|" + tab_id(row)
+        wid = row.get("window", "")
+        if re.fullmatch(r"@\d+", wid) and number and number.isdecimal():
+            target = "window|" + number
+            active = "#{==:#{window_id}," + wid + "}"
+            style = (
+                f",bg=#{{?{active},colour24,colour112}},fg=#{{?{active},white,black}}"
+            )
+        line += f"#[range={target}{style}]{text}#[norange,default]"
         used += disp_width(text)
     if used + 12 < width and len(result) < 4:
         line += "#[align=right,range=right,bg=colour24,fg=white,bold] [协作图] #[norange,default]"
@@ -388,7 +398,7 @@ def snapshot():
     for row in rows:
         wid = row.get("window")
         badge = META[row["status"]]["badge"]
-        if wid and badges[wid] != badge:
+        if wid and "sid" not in row and badges[wid] != badge:
             tm("set-option", "-w", "-t", wid, "@badge", badge, ok=True)
     path = STATE / "drafts.json"
     drafts = json.loads(path.read_text()) if path.exists() else []
@@ -465,15 +475,41 @@ def select(p):
     tm("select-pane", "-t", p["pane_id"], ";", "select-window", "-t", p["window_id"])
 
 
-def focus(row):
+def show_app_window(wid):
+    # A detached window exists before curses has painted its panes. Keep the
+    # current window visible until the new one has a frame, even on a slow disk.
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        rendered = tm(
+            "list-panes",
+            "-t",
+            wid,
+            "-F",
+            "#{?@agent_kit_org_sidebar,#{C:协作图},#{C:Enter 发送}}",
+        ).splitlines()
+        if rendered and all(line.isdigit() and int(line) for line in rendered):
+            if len(rendered) == 1:
+                break
+            # Wait for the sidebar snapshot to include the new tab too.
+            try:
+                seats = json.loads((STATE / "view.json").read_text())["seats"]
+            except (OSError, ValueError, KeyError):
+                seats = []
+            if any(r.get("window") == wid for r in seats):
+                break
+        time.sleep(0.02)
+    tm("select-window", "-t", wid)
+
+
+def focus(row, reader=None):
     key = target_of(row)
     if key.startswith("@"):
         return select(pick(key, mains()))
     with lock("create.lock"):
-        seat = app_seat(key)
         for p in mains():
             if p["@app_sid"] == key:
                 return select(p)
+        seat = app_seat(key) if reader is not None else row
         name = re.sub(r"[^\w .·（）()-]", "_", seat["name"])[:32] or "App"
         wid = tm(
             "new-window",
@@ -491,9 +527,36 @@ def focus(row):
             "view",
             key,
         )
-        tm("set-option", "-w", "-t", wid, "@app_sid", key)
-        sync()
-        tm("select-window", "-t", wid)
+        # Configure only this new window in one tmux transaction. Running
+        # separate set-option calls can repaint the previously visible window.
+        args = ["set-option", "-w", "-t", wid, "@app_sid", key]
+        width = int(tm("display-message", "-p", "-t", wid, "#{window_width}"))
+        if width >= 92 and not (STATE / "hidden").exists():
+            args += [
+                ";",
+                "split-window",
+                "-fhd",
+                "-b",
+                "-l",
+                "34",
+                "-t",
+                wid,
+                'exec "$AP_BIN" sidebar',
+                ";",
+                "set-option",
+                "-p",
+                "-t",
+                wid + ".{left}",
+                "@agent_kit_org_sidebar",
+                "1",
+            ]
+        tm(*args)
+        notify()
+        # This sidebar may own the snapshot lock. Publish before waiting on
+        # another pane to display it, or the owner would wait on itself.
+        if reader is not None and reader.compact:
+            reader.get(True)
+        show_app_window(wid)
 
 
 def popup(action, target=""):

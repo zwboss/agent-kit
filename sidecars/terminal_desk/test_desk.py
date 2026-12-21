@@ -108,7 +108,13 @@ class DeskTests(unittest.TestCase):
         content = "".join(lines)
         self.assertNotIn("#(", content)
         for row in rows:
-            self.assertEqual(content.count("range=user|" + desk.tab_id(row)), 1)
+            self.assertIn("range=window|" + row["index"] + ",", content)
+        rows[1]["active"] = True
+        self.assertEqual(lines, desk.tab_lines(rows, 145))
+        rows[1].pop("window")
+        self.assertIn(
+            "range=user|" + desk.tab_id(rows[1]), "".join(desk.tab_lines(rows, 145))
+        )
         overflow = desk.tab_lines(rows, 45)
         self.assertEqual(len(overflow), 5)
         self.assertIn("协作图", overflow[-1])
@@ -118,6 +124,17 @@ class DeskTests(unittest.TestCase):
         rows = desk.compose([pane(0)], {})
         desk.update_tabs(rows, 145)
         self.assertEqual(tm.call_args.args[-2:], ("status", "on"))
+
+    @patch.object(desk.time, "sleep")
+    @patch.object(desk, "tm")
+    def test_switch_waits_for_chat(self, tm, sleep):
+        tm.side_effect = ["0", "28", ""]
+        desk.show_app_window("@2")
+        self.assertEqual(
+            [c.args[0] for c in tm.call_args_list],
+            ["list-panes", "list-panes", "select-window"],
+        )
+        sleep.assert_called_once()
 
     def test_input_width(self):
         self.assertEqual(graph.wrap_input("中a文", 2, 4), (["中a", "文"], (1, 0)))
