@@ -7,7 +7,7 @@ bin="$HOME/.local/bin"
 apps="$HOME/Applications"
 mkdir -p "$bin" "$dest" "$apps"
 for tool in tmux node agy codex; do
-    command -v "$tool" >/dev/null || echo "未找到 $tool，对应功能需要单独安装" >&2
+    command -v "$tool" >/dev/null || echo "未找到 ${tool}，对应功能需要单独安装" >&2
 done
 for name in agy-desk codex-desk; do
     for file in "$bin/$name" "$apps/$name.command"; do

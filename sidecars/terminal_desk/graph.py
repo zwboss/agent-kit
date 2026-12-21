@@ -3,8 +3,11 @@
 import collections
 import curses
 import json
+import re
+import sys
 import time
 import unicodedata
+from datetime import datetime
 
 import desk
 
@@ -303,6 +306,17 @@ def panel(win, compact):
             until = time.time() + 4
 
 
+def local_time(value):
+    try:
+        return (
+            datetime.fromisoformat(str(value).replace("Z", "+00:00"))  # noqa: FURB162 - Python 3.9
+            .astimezone()
+            .strftime("%Y-%m-%d %H:%M:%S")
+        )
+    except (ValueError, OverflowError, OSError):
+        return str(value or "")[:19]
+
+
 def transcript(path, width):
     # Bound work even for long-running conversations. Never display tool payloads.
     with path.open("rb") as f:
@@ -327,11 +341,13 @@ def transcript(path, width):
             rows.extend(
                 [
                     "",
-                    label
-                    + "  "
-                    + str(step.get("created_at", ""))[:19].replace("T", " "),
+                    label + "  " + local_time(step.get("created_at")),
                 ]
             )
+            if label == "Antigravity":
+                body = re.sub(
+                    r"\[([^\]\n]+)\]\((?:file|conversation)://[^)\n]+\)", r"\1", body
+                )
             for paragraph in body.strip().splitlines():
                 part = []
                 size = 0
@@ -347,6 +363,28 @@ def transcript(path, width):
         return rows or ["暂无可展示的对话记录"]
 
 
+def wrap_input(text, pos, width):
+    lines = [""]
+    y = x = 0
+    cursor = (0, 0)
+    for i, ch in enumerate(text):
+        size = disp_width(ch)
+        if ch != "\n" and x + size > width:
+            lines.append("")
+            y += 1
+            x = 0
+        if i == pos:
+            cursor = y, x
+        if ch != "\n":
+            lines[-1] += ch
+            x += size
+        if x == width or ch == "\n":
+            lines.append("")
+            y += 1
+            x = 0
+    return lines, (y, x) if pos == len(text) else cursor
+
+
 def view(sid):
     seat = desk.app_seat(sid)
     root = desk.HOME / ".gemini/antigravity/brain"
@@ -356,9 +394,16 @@ def view(sid):
 
     def reader(win):
         setup(win)
-        offset = 0
+        curses.curs_set(1)
+        if hasattr(curses, "set_escdelay"):
+            curses.set_escdelay(40)
+        curses.nonl()
+        offset = pos = 0
         stamp = None
-        hint = "↑↓ 翻阅   Enter 派发任务   q 关闭视图"
+        text = notice = ""
+        # Install explicit sequences because ncurses otherwise treats pasted Enter as submit.
+        sys.stdout.write("\x1b[?2004h")
+        sys.stdout.flush()
         while True:
             h, w = win.getmaxyx()
             try:
@@ -369,7 +414,11 @@ def view(sid):
             except OSError:
                 lines = ["本地暂未生成此会话的记录"]
                 stamp = None
-            cap = max(1, h - 3)
+            parts, (cy, cx) = wrap_input(text, pos, max(2, w - 6))
+            count = min(len(parts), max(1, min(h // 3, 6)))
+            start = min(max(0, cy - count + 1), len(parts) - count)
+            edge = h - count - 3
+            cap = max(1, edge - 1)
             offset = max(0, min(offset, len(lines) - cap))
             end = len(lines) - offset
             win.erase()
@@ -377,7 +426,7 @@ def view(sid):
                 win,
                 0,
                 0,
-                pad_text(" App · " + seat["name"], w),
+                pad_text(" Antigravity · " + seat["name"], w),
                 color(6) | curses.A_BOLD,
             )
             for y, line in enumerate(lines[max(0, end - cap) : end], 1):
@@ -386,27 +435,124 @@ def view(sid):
                     y,
                     2,
                     line,
-                    color(3) if line.startswith(("你  ", "Antigravity  ")) else 0,
+                    color(3) | curses.A_BOLD
+                    if line.startswith(("你  ", "Antigravity  "))
+                    else 0,
                 )
-            put(win, h - 1, 1, hint, curses.A_DIM)
+            for y in (edge, h - 2):
+                put(win, y, 0, "─" * w, curses.A_DIM)
+            put(win, edge + 1, 0, " >", color(3) | curses.A_BOLD)
+            if not text:
+                put(win, edge + 1, 3, "发给 " + seat["name"], curses.A_DIM)
+            for i, line in enumerate(parts[start : start + count]):
+                put(win, edge + 1 + i, 3, line)
+            put(
+                win,
+                h - 1,
+                1,
+                notice or "Enter 发送   Ctrl+J 换行   PgUp/PgDn 翻阅   Esc 关闭",
+                color(2) if notice else curses.A_DIM,
+            )
+            win.move(max(0, min(h - 1, edge + 1 + cy - start)), min(w - 1, 3 + cx))
             win.refresh()
-            k = win.getch()
-            if k in (27, ord("q")):
-                return
-            if k in (10, 13, ord("d")):
-                try:
-                    desk.popup("draft", sid)
-                except RuntimeError:
-                    hint = "请先连接到此终端"
-            if k == curses.KEY_MOUSE:
-                offset -= 3 * (mouse()[1] or 0)
-            if k == curses.KEY_END:
+            try:
+                key = win.get_wch()
+            except curses.error:
+                continue
+            if key == "\x1b":
+                seq = ""
+                win.timeout(40)
+                for _ in range(5):
+                    try:
+                        seq += win.get_wch()
+                    except (TypeError, curses.error):
+                        break
+                win.timeout(350)
+                if seq == "[200~":
+                    paste = []
+                    win.timeout(3000)
+                    while True:
+                        try:
+                            char = win.get_wch()
+                        except curses.error:
+                            notice = "粘贴中断，请重试"
+                            paste = []
+                            break
+                        if not isinstance(char, str):
+                            continue
+                        paste.append(char)
+                        if char == "~" and "".join(paste[-6:]) == "\x1b[201~":
+                            break
+                    win.timeout(350)
+                    if not paste:
+                        continue
+                    raw = "".join(paste[:-6]).replace("\r\n", "\n").replace("\r", "\n")
+                    added = "".join(
+                        c if c.isprintable() or c == "\n" else " " for c in raw
+                    )
+                    text = text[:pos] + added + text[pos:]
+                    pos += len(added)
+                    notice = ""
+                elif not seq and not text:
+                    return
+                continue
+            if key == curses.KEY_MOUSE:
+                x, wheel = mouse()
+                if x is None:
+                    offset -= 3 * (wheel or 0)
+            elif key == curses.KEY_PPAGE:
+                offset += cap
+            elif key == curses.KEY_NPAGE:
+                offset -= cap
+            elif key == curses.KEY_UP:
+                offset += 1
+            elif key == curses.KEY_DOWN:
+                offset -= 1
+            elif key in (curses.KEY_LEFT, "\x02"):
+                pos = max(0, pos - 1)
+            elif key in (curses.KEY_RIGHT, "\x06"):
+                pos = min(len(text), pos + 1)
+            elif key in (curses.KEY_HOME, "\x01"):
+                pos = 0
+            elif key in (curses.KEY_END, "\x05"):
+                pos = len(text)
                 offset = 0
-            offset += {
-                curses.KEY_PPAGE: cap,
-                curses.KEY_NPAGE: -cap,
-                curses.KEY_UP: 1,
-                curses.KEY_DOWN: -1,
-            }.get(k, 0)
+            elif key == "\x15":
+                text = ""
+                pos = 0
+                notice = ""
+            elif key in (curses.KEY_BACKSPACE, "\x7f", "\b") and pos:
+                text = text[: pos - 1] + text[pos:]
+                pos -= 1
+            elif key == curses.KEY_DC:
+                text = text[:pos] + text[pos + 1 :]
+            elif key in ("\r", curses.KEY_ENTER):
+                if not text.strip():
+                    continue
+                if text.lstrip().startswith("/"):
+                    notice = "此处连接 App 原会话，原生斜杠命令请在 CLI 窗口使用"
+                    continue
+                try:
+                    put(win, h - 1, 1, pad_text("正在发送…", w - 2), color(3))
+                    win.refresh()
+                    desk.send_app(sid, seat, text.strip())
+                except (OSError, RuntimeError, ValueError) as exc:
+                    notice = str(exc)
+                else:
+                    text = ""
+                    pos = offset = 0
+                    notice = "已发送"
+            elif isinstance(key, str) and (
+                key.isprintable() or key in ("\n", "\r", "\t")
+            ):
+                text = (
+                    text[:pos] + key.replace("\r", "\n").replace("\t", " ") + text[pos:]
+                )
+                pos += 1
+                notice = ""
 
-    curses.wrapper(reader)
+    try:
+        curses.wrapper(reader)
+    finally:
+        sys.stdout.write("\x1b[?2004l")
+        sys.stdout.flush()

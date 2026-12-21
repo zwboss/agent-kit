@@ -4,6 +4,7 @@
 import argparse
 import collections
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -190,6 +191,16 @@ def sync(cleanup_only=False):
                 )
                 if width and width != "34":
                     tm("resize-pane", "-t", side[0]["pane_id"], "-x", "34", ok=True)
+        if (
+            AGY
+            and not cleanup_only
+            and grouped
+            and all(
+                int(ps[0]["window_width"]) < 92 or (STATE / "hidden").exists()
+                for ps in grouped.values()
+            )
+        ):
+            snapshot()
         notify()
 
 
@@ -311,11 +322,68 @@ def compose(ps, app):
     return tree(rows)
 
 
+def tab_id(row):
+    return "d" + hashlib.sha256(row["id"].encode()).hexdigest()[:14]
+
+
+def tab_lines(rows, width):
+    from graph import clip_text, disp_width
+
+    result = []
+    line = "#[bold] [agy-desk] #[default]"
+    used = 12
+    for row in rows:
+        # Literal data only. Neither names nor message text can become a tmux format.
+        name = clean(row["name"]).replace("#", "＃").replace(";", "；")
+        number = row.get("index")
+        prefix = number + ":" if number is not None else ""
+        text = (
+            " "
+            + prefix
+            + clip_text(name, min(22, max(6, width - 20)))
+            + " "
+            + META[row["status"]]["badge"]
+            + " "
+        )
+        if len(result) < 4 and used + disp_width(text) > width - 1:
+            result.append(line)
+            line = ""
+            used = 0
+        if len(result) == 4 and used + disp_width(text) > width - 12:
+            line += "#[range=right,bold] [协作图]#[norange,default]"
+            break
+        style = ",bg=colour24,fg=white,bold" if row.get("active") else ""
+        line += f"#[range=user|{tab_id(row)}{style}]{text}#[norange,default]"
+        used += disp_width(text)
+    if used + 12 < width and len(result) < 4:
+        line += "#[align=right,range=right,bg=colour24,fg=white,bold] [协作图] #[norange,default]"
+    return result + [line]
+
+
+def update_tabs(rows, width):
+    lines = tab_lines(rows, width)
+    if getattr(update_tabs, "previous", None) == lines:
+        return
+    args = []
+    for index, line in enumerate(lines):
+        args += ["set-option", "-g", f"status-format[{index}]", line, ";"]
+    tm(
+        *args,
+        "set-option",
+        "-g",
+        "status",
+        "on" if len(lines) == 1 else str(len(lines)),
+    )
+    update_tabs.previous = lines
+
+
 def snapshot():
     span = period()
     app = desktop(span)
     ps = mains(True)
     rows = compose(ps, app)
+    if AGY and ps:
+        update_tabs(rows, min(int(p["window_width"]) for p in ps))
     badges = {p["window_id"]: p["@badge"] for p in ps}
     for row in rows:
         wid = row.get("window")
@@ -464,11 +532,6 @@ def menu(ps):
 
 def app_draft(sid):
     seat = app_seat(sid)
-    sys.path.insert(0, str(KIT))
-    try:
-        from agentkit.wake_drivers import antigravity as api
-    except ImportError:
-        raise ValueError("本机插件未提供会话发送接口，请在 App 内发送")
     name = clean(seat["name"])
     msg = input("给 App「" + name + "」的消息：").strip()
     if (
@@ -476,6 +539,16 @@ def app_draft(sid):
         or input("确认发给「" + name + "」？输入 y 发送：").strip().lower() != "y"
     ):
         return
+    send_app(sid, seat, msg)
+
+
+def send_app(sid, seat, msg):
+    if str(KIT) not in sys.path:
+        sys.path.insert(0, str(KIT))
+    try:
+        from agentkit.wake_drivers import antigravity as api
+    except ImportError:
+        raise ValueError("本机插件未提供会话发送接口，请在 App 内发送")
     if app_seat(sid)["id"] != seat["id"]:
         raise ValueError("绑定已变化，已取消")
     hub, conv, err = api.resolve(sid)
@@ -606,6 +679,15 @@ def main():
             print("还没有启动 " + SESSION)
         return
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if act == "tab" and AGY and opt.target:
+        matches = [
+            r
+            for r in compose(mains(True), desktop(period()))
+            if tab_id(r) == opt.target
+        ]
+        if len(matches) == 1:
+            return focus(matches[0])
+        raise ValueError("窗口已变化，请刷新")
     if act == "sync":
         return sync()
     if act == "cleanup":

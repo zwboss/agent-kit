@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import desk
 import graph
@@ -98,6 +98,55 @@ class DeskTests(unittest.TestCase):
             a["prompt"] = "1"
             with self.assertRaises(ValueError):
                 desk.draft("@0")
+
+    def test_status_ranges(self):
+        rows = desk.compose([pane(i) for i in range(20)], {})
+        rows[1]["name"] = "#(example);"
+        lines = desk.tab_lines(rows, 145)
+        self.assertGreater(len(lines), 1)
+        self.assertLessEqual(len(lines), 5)
+        content = "".join(lines)
+        self.assertNotIn("#(", content)
+        for row in rows:
+            self.assertEqual(content.count("range=user|" + desk.tab_id(row)), 1)
+        overflow = desk.tab_lines(rows, 45)
+        self.assertEqual(len(overflow), 5)
+        self.assertIn("协作图", overflow[-1])
+
+    @patch.object(desk, "tm")
+    def test_single_status_line(self, tm):
+        rows = desk.compose([pane(0)], {})
+        desk.update_tabs(rows, 145)
+        self.assertEqual(tm.call_args.args[-2:], ("status", "on"))
+
+    def test_input_width(self):
+        self.assertEqual(graph.wrap_input("中a文", 2, 4), (["中a", "文"], (1, 0)))
+        self.assertEqual(graph.wrap_input("q\n中文", 4, 8), (["q", "中文"], (1, 4)))
+
+    @patch.object(desk, "notify")
+    @patch.object(desk, "app_seat")
+    def test_app_send(self, lookup, notify):
+        api = Mock()
+        api.resolve.return_value = (1, True, "")
+        seat = {"id": "example"}
+        drivers = Mock(antigravity=api)
+        with (
+            patch.dict("sys.modules", {"agentkit.wake_drivers": drivers}),
+            patch("sys.path", []),
+        ):
+            lookup.return_value = {"id": "other"}
+            with self.assertRaises(ValueError):
+                desk.send_app("fixture", seat, "test")
+            api.resolve.assert_not_called()
+            lookup.return_value = seat
+            api.conversation_state.return_value = "busy"
+            with self.assertRaises(ValueError):
+                desk.send_app("fixture", seat, "test")
+            api.send.assert_not_called()
+            api.conversation_state.return_value = "idle"
+            desk.send_app("fixture", seat, "test")
+            api.send.assert_called_once_with(1, "fixture", "test")
+            notify.assert_called_once()
 
     def test_viewer(self):
         with tempfile.TemporaryDirectory() as d:
