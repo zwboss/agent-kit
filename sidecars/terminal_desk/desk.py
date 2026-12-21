@@ -40,6 +40,20 @@ os.environ.update(
     AP_STATE=str(STATE),
     AP_BIN=BIN,
 )
+
+
+def interactive_colors(env):
+    """Do not leak a non-interactive runner's color settings into a new tmux server."""
+    if env.get("CODEX_CI") == "1" or env.get("TERM") == "dumb":
+        env.pop("CODEX_CI", None)
+        env.pop("NO_COLOR", None)
+        if not env.get("COLORTERM"):
+            env["COLORTERM"] = "truecolor"
+        if not env.get("TERM") or env["TERM"] == "dumb":
+            env["TERM"] = "xterm-256color"
+
+
+interactive_colors(os.environ)
 for key in list(os.environ):
     if key.startswith(
         ("AGENT_KIT_", "ANTIGRAVITY_", "CODEX_THREAD_", "CODEX_INTERNAL_")

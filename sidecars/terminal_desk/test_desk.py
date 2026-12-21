@@ -26,6 +26,16 @@ def pane(index, parent="", sid=""):
 
 
 class DeskTests(unittest.TestCase):
+    def test_runner_colors(self):
+        env = {"TERM": "dumb", "CODEX_CI": "1", "NO_COLOR": "1", "COLORTERM": ""}
+        desk.interactive_colors(env)
+        self.assertEqual(env, {"TERM": "xterm-256color", "COLORTERM": "truecolor"})
+
+    def test_preserve_terminal_preference(self):
+        env = {"TERM": "xterm-256color", "NO_COLOR": "1"}
+        desk.interactive_colors(env)
+        self.assertEqual(env["NO_COLOR"], "1")
+
     def test_tree(self):
         rows = desk.compose([pane(1, "@0"), pane(0), pane(2, "@0"), pane(3, "@2")], {})
         self.assertEqual(
