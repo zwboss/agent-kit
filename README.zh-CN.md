@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+[在 macOS 终端中使用 Antigravity 和 Codex 窗口协作图](sidecars/terminal_desk/README.md)
+
 让你的 agent **说一次就记住，犯一次就不再犯**。Claude Code、Codex、Antigravity 都能用，共用一份记忆。
 
 - **从一条规范长出来。** 我说过一次的要求，你犯过一次的错，都要变成以后不用我再提的东西。能交给程序把关的就交给程序，只有靠判断的才写成文字。其余的规范、规则、记忆，都从你的要求和纠正里长出来。

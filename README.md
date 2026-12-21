@@ -2,6 +2,8 @@
 
 [中文](README.zh-CN.md)
 
+[Local terminal desks for Antigravity and Codex on macOS](sidecars/terminal_desk/README.md)
+
 Make your coding agent **remember what you told it once, and not repeat a mistake twice**, in Claude Code,
 Codex and Antigravity, with one shared memory.
 
