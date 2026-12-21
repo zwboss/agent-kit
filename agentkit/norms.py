@@ -14,7 +14,7 @@ import os
 import re
 from pathlib import Path
 
-from . import config, store, wildcards
+from . import config, i18n, store, wildcards
 from .i18n import t
 
 BEGIN = '<!-- agent-kit:begin — generated from ~/.agent-kit/norms.md; edit that file, not this block -->'
@@ -252,12 +252,24 @@ def items(path):
 
 
 def phrase(rule):
-    from . import i18n
     return t(rule.norm) if rule.norm in i18n.M else rule.norm
+
+
+def phrases(rule):
+    """Match norms written in any language, even after the display language changes."""
+    if not rule.norm:
+        return ()
+    if rule.norm in i18n.M:
+        return tuple(p for p in i18n.M[rule.norm] if isinstance(p, str) and p)
+    return (rule.norm,)
 
 
 def squash(text):
     return re.sub(r'[\s`*_，,。.；;：:“”"\'（）()]+', '', text).lower()
+
+
+def _flat_phrases(rule):
+    return [s for s in (squash(p) for p in phrases(rule)) if s]
 
 
 def orphans(project_root=None, rule_list=None):
@@ -265,18 +277,20 @@ def orphans(project_root=None, rule_list=None):
     from . import rules as rules_mod
     texts = [squash(text) for f in [global_file()] + project_files(project_root) for _, text, _ in items(f)]
     rs = rule_list if rule_list is not None else rules_mod.all_rules()
-    return [r for r in rs if r.norm and r.source != 'builtin' and not any(squash(phrase(r)) in x for x in texts)]
+    return [r for r in rs if r.norm and r.source != 'builtin'
+            and not any(p in text for p in _flat_phrases(r) for text in texts)]
 
 
 def coverage(project_root=None, rule_list=None):
     """Each norm item with the strength it actually has: block | remind | trial | external | text."""
     from . import rules as rules_mod
-    rs = [r for r in (rule_list if rule_list is not None else rules_mod.all_rules()) if r.norm and r.action != 'off']
+    rs = rule_list if rule_list is not None else rules_mod.all_rules()
+    patterns = [(r, _flat_phrases(r)) for r in rs if r.norm and r.action != 'off']
     rows = []
     for f in [global_file()] + project_files(project_root):
         for n, text, external in items(f):
             flat = squash(text)
-            live = [r for r in rs if squash(phrase(r)) and squash(phrase(r)) in flat]
+            live = [r for r, options in patterns if any(p in flat for p in options)]
             if live:
                 force = max((r.action for r in live), key=lambda a: STRENGTH.get(a, 0))
             else:

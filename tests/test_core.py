@@ -2398,6 +2398,37 @@ class Core(Home):
         norms.global_file().write_text(install.seed_norm())
         self.assertEqual([r.id for r in norms.orphans()], ['no-force'])
 
+    def test_norms_match_either_language_but_display_the_current_one(self):
+        from agentkit import i18n, norms, rules
+        seed = next(r for r in rules.builtin() if r.id == 'AK-rule-landed')
+        custom = rules.Rule('custom', [], None, source='policy', norm='norms.seed')
+        for language, current, other in (('zh', 0, 1), ('en', 1, 0)):
+            with self.subTest(language=language):
+                self.policy(language=language)
+                norms.global_file().write_text('# Norms\n\n' + i18n.M['norms.seed'][other] + '\n')
+                for rule in (seed, custom):
+                    self.assertEqual(norms.phrase(rule), i18n.M[rule.norm][current])
+                    self.assertEqual(norms.phrases(rule), i18n.M[rule.norm])
+                rows = norms.coverage(rule_list=[seed, custom])
+                self.assertEqual([(r['force'], r['rules']) for r in rows], [('block', [seed.id, custom.id])])
+                self.assertEqual(norms.orphans(rule_list=[seed, custom]), [])
+
+    def test_norms_missing_and_empty_phrases_never_match(self):
+        from agentkit import i18n, norms, rules
+        self.policy(language='en')
+        norms.global_file().write_text('- Keep replies short.\n')
+        rs = [
+            rules.Rule(key, [], None, source='policy', norm=phrase)
+            for key, phrase in (('empty', ''), ('punctuation', ' ，。 * '), ('unknown', 'missing.key'),
+                                ('missing', 'norm.seed-phrase'))]
+        empty, punctuation, unknown, missing = rs
+        self.assertEqual(norms.phrases(empty), ())
+        self.assertEqual(norms.phrases(unknown), ('missing.key',))
+        with mock.patch.dict(i18n.M, {'missing.key': ('', 'Keep replies short', None)}):
+            self.assertEqual(norms.phrases(unknown), ('Keep replies short',))
+        self.assertEqual(norms.coverage(rule_list=rs)[0]['force'], 'text')
+        self.assertEqual(norms.orphans(rule_list=rs), [punctuation, unknown, missing])
+
     def test_norms_render_and_checks(self):
         self.start()
         from agentkit import norms
@@ -3771,6 +3802,11 @@ class Core(Home):
                 ('set -o pipefail; pytest tests | tail -1', 0),
                 ('pytest tests > log 2>&1; tail -1 log', 0),
                 # words in a message are not a test run
+                ('python3 -c "print(\'all pytest done\')" | head', 0),
+                ('node -e "console.log(\'run pytest now\')" | head', 0),
+                ('perl -e "print \'run pytest now\'" | head', 0),
+                ('python3 send.py -c dev "please run pytest later" | head', 0),
+                ('python3 -c "print(1)" -- "run pytest tomorrow" | head', 0),
                 ('some-tool send r1 "the build host is free now: go on and run pytest and the unittest suite there" 2>&1 | tail -3', 0),
                 ('some-tool send r1 "请接着跑 pytest，结果告诉我" | tail -3', 0)):
             _, err, code = self.bash(cmd)
@@ -3840,11 +3876,172 @@ class Core(Home):
                 self.assertIn('AK-test-exit', err)
                 self.assertNotIn('itself failed', err)
 
+    def test_test_exit_unittest_help_and_option_values(self):
+        self.start()
+        for args, want in (
+                ('--help', 0),
+                ('discover --help', 0),
+                ('-c --help', 0),
+                ('-c code --help', 0),
+                ('--catch -h', 0),
+                ('discover -s tests -p test*.py -t . --help', 0),
+                ('-k --help', 2),
+                ('-ck -h', 2),
+                ('discover -p --help', 2),
+                ('discover --pattern -h', 2),
+                ('discover -s --help', 2),
+                ('discover --start-directory -h', 2),
+                ('discover -t --help', 2),
+                ('discover --top-level-directory -h', 2),
+                ('--version', 2),
+                ('-V', 2)):
+            with self.subTest(args=args):
+                _, err, code = self.bash(f'python3 -m unittest {args} | head')
+                self.assertEqual(code, want, err)
+                if want:
+                    self.assertIn('AK-test-exit', err)
+
+    def test_test_exit_allows_help_and_version_queries(self):
+        self.start()
+        for cmd in (
+                'pytest --help | head',
+                'pytest -h | tail',
+                'pytest --version | head',
+                'pytest -V | head',
+                'pytest -c foo.ini --help | head',
+                'pytest -cfoo.ini --help | head',
+                'pytest -qc foo.ini --help | head',
+                'pytest --color yes --help | head',
+                'pytest -qksmoke --help | head',
+                'pytest --help -- -e | head',
+                'env -S "pytest -k xargs --help" | head',
+                'env TOOL=tools/xargs pytest --help | head',
+                'env -u xargs pytest --help | head',
+                'env --unset xargs pytest --help | head',
+                'env -C ./xargs pytest --help | head',
+                'env --chdir ./xargs pytest --help | head',
+                'python3 -m pytest --help | head',
+                'python3 -m pytest -c pytest.ini --help | head',
+                'python3 -m pytest -V | head',
+                'python3 .venv/bin/pytest -c foo.ini --help | head',
+                'python3 .venv/bin/pytest -V | head',
+                'pytest-3.12 -c foo.ini --help | head',
+                'python3 -V -m pytest | head',
+                'python3 -uh -m pytest | head',
+                'python3 -h -m pytest -c foo.ini | head',
+                'python3 -h -m pytest -c foo.ini --co | head',
+                'python3 --help -m pytest -c foo.ini | head',
+                'python3 --version -m unittest | head',
+                'python3 -uWignore -Xdev -m pytest --help | head',
+                'python3.12 -W ignore -X dev -m pytest --version | head',
+                'python3 --check-hash-based-pycs always -m pytest -h | head',
+                'ctest --help | head',
+                'ctest -R smoke --version | head'):
+            with self.subTest(cmd=cmd):
+                _, err, code = self.bash(cmd)
+                self.assertEqual(code, 0, err)
+
+    def test_test_exit_blocks_runs_with_help_as_data_or_with_execution_options(self):
+        self.start()
+        for cmd in (
+                'pytest -q | head',
+                'pytest -- --help | head',
+                'pytest -k --help | head',
+                'python3 .venv/bin/pytest -k --help | head',
+                'pytest-3 -k --help | head',
+                'pytest-3.12 -k --help | head',
+                'pytest -k -V | head',
+                'pytest -c --help | head',
+                'pytest -qc --help | head',
+                'python3 -m pytest -c --help | head',
+                'pytest -qk --help | head',
+                'pytest --color --version | head',
+                'python -m pytest -qk -h | head',
+                'python3 -uW --help -m pytest | head',
+                'python3 -X --version -m pytest | head',
+                'python3 --check-hash-based-pycs -h -m pytest | head',
+                'python3 -c "pytest.main([\'--help\'])" | head',
+                'python3 -c "print(1)" -m pytest --help | head',
+                'python3 -uc "print(1)" -m pytest --help | head',
+                'python3 -h -c "print(1)" -m pytest | head',
+                'python3 -uh -c "pytest" | head',
+                'python3 --help -ue code -m pytest | head',
+                'python3 -m runner pytest --help | head',
+                'python3 runner.py pytest --help | head',
+                './pytest-env/bin/uv run python3 -X --help -m unittest | head',
+                './pytest/bin/uv run ctest --build-and-test src build --test-command runner --help | head',
+                './pytest/bin/podman run --rm -h ci image pytest | head',
+                'python3 ./pytest/bin/runner.py pytest --help | head',
+                'podman run --rm -h ci image pytest | head',
+                'uv run python3 -X --help -m unittest | head',
+                'uv run ctest --build-and-test src build --test-command runner --help | head',
+                'bash -c "pytest" --help | head',
+                'ssh host "pytest" --help | head',
+                'xargs pytest --help | head',
+                'env MODE=ci xargs -n 1 pytest --version | head',
+                'env -u pytest xargs pytest --help | head',
+                'env -u xargs xargs pytest --help | head',
+                'env -C ./xargs -S "xargs pytest" --help | head',
+                'env -S "xargs -n 1 pytest" --help | head',
+                'xargs env -S "python3 -u -m pytest --help" | head',
+                'env --split-string="xargs pytest --help" | head',
+                'ctest -V | head',
+                'ctest -R --help | head',
+                'ctest -S script.cmake --help | head',
+                'ctest --help -Sscript.cmake | head',
+                'ctest --script=script.cmake -h | head',
+                'ctest --build-and-test src build --test-command runner --help | head',
+                'pytest --help | head && pytest -q | tail'):
+            with self.subTest(cmd=cmd):
+                _, err, code = self.bash(cmd)
+                self.assertEqual(code, 2, err)
+                self.assertIn('AK-test-exit', err)
+
+    def test_test_exit_help_with_configured_tool(self):
+        self.policy(test_tools='check_suite')
+        self.start()
+        for cmd, want in (
+                ('check_suite.py --help 2>&1 | head -n 20', 0),
+                ('./scripts/check_suite.py --help 2>&1 | head -n 20', 0),
+                ('python3 check_suite.py --help 2>&1 | head -n 20', 0),
+                ('python3 -u check_suite.py -h | head', 0),
+                ('python3 -m check_suite --help | head', 0),
+                ('env MODE=ci check_suite.py --version | head', 0),
+                ('check_suite.py --config settings --help | head', 0),
+                ('python3 check_suite.py | head -n 20', 2),
+                ('python3 -W --help check_suite.py | head', 2),
+                ('python3 -c "x" check_suite.py --help | head', 2),
+                ('python3 -m check_suite -e code --help | head', 2),
+                ('python3 check_suite.py -c code --help | head', 2),
+                ('check_suite.py -c code --help | head', 2),
+                ('check_suite.py -e code --help | head', 2),
+                ('check_suite.py -V | head', 2),
+                ('check_suite.py -- -h | head', 2),
+                ('check_suite.py -- --version | head', 2),
+                ('check_suite.py --help -e code | head', 2),
+                ('check_suite.py -ce code --help | head', 2),
+                ('check_suite.py -ccode --version | head', 2),
+                ('check_suite.py -ecode --help | head', 2),
+                ('check_suite.py --eval code --help | head', 2),
+                ('check_suite.py --eval=code --help | head', 2),
+                ('check_suite.py --command code -h | head', 2)):
+            with self.subTest(cmd=cmd):
+                _, err, code = self.bash(cmd)
+                self.assertEqual(code, want, err)
+                if want:
+                    self.assertIn('AK-test-exit', err)
+
     def test_test_exit_pytest_alias_when_configured(self):
         self.policy(test_tools=r'py\.test')
         self.start()
-        for tool in ('py.test', 'python3 -m py.test', 'python3 -uB -m py.test'):
+        self.assertEqual(self.bash('python3 .venv/bin/py.test -c foo.ini -V | head')[2], 0)
+        self.assertEqual(self.bash('python3 .venv/bin/py.test -k --help | head')[2], 2)
+        for tool in ('py.test', 'python3 -m py.test', 'python3 -uB -m py.test', 'py.test-3'):
             self.assertEqual(self.bash(tool + ' --co | head')[2], 0)
+            self.assertEqual(self.bash(tool + ' --help | head')[2], 0)
+            self.assertEqual(self.bash(tool + ' -c foo.ini -V | head')[2], 0)
+            self.assertEqual(self.bash(tool + ' -k -V | head')[2], 2)
+            self.assertEqual(self.bash(tool + ' -qk --help | head')[2], 2)
             _, err, code = self.bash(tool + ' | head')
             self.assertEqual(code, 2, err)
             self.assertIn('AK-test-exit', err)

@@ -143,67 +143,143 @@ PYTEST_VALUE_OPTIONS = {
     '--log-auto-indent',
 }
 PYTEST_VALUE_SHORT = {opt[1] for opt in PYTEST_VALUE_OPTIONS if len(opt) == 2}
+PYTEST_NAME = re.compile(r'py\.?test(?:-\d+(?:\.\d+)*)?')
+UNITTEST_VALUE_OPTIONS = {'-k', '-s', '--start-directory', '-p', '--pattern', '-t', '--top-level-directory'}
+UNITTEST_VALUE_SHORT = {opt[1] for opt in UNITTEST_VALUE_OPTIONS if len(opt) == 2}
+UNITTEST_HELP_OPTIONS = {'--help', '-h'}
+HELP_OPTIONS = UNITTEST_HELP_OPTIONS | {'--version'}
+PYTEST_HELP_OPTIONS = HELP_OPTIONS | {'-V'}
 
 
-def _python_module_args(args):
-    """Return the module and its arguments only for an interpreter invocation with -m."""
+def _python_test_args(args):
+    """Return interpreter help, the -m module (if any), and the remaining arguments."""
+    query = False
     options = iter(args)
     for arg in options:
         if arg == '--check-hash-based-pycs':
             next(options, None)
-        elif arg in ('--help', '--help-env', '--help-xoptions', '--help-all', '--version'):
+        elif arg in ('--help-env', '--help-xoptions', '--help-all'):
             continue
+        elif arg in HELP_OPTIONS:
+            query = True  # keep parsing to distinguish interpreter -c from pytest -c
         elif len(arg) >= 2 and arg.startswith('-') and not arg.startswith('--'):
             for j, flag in enumerate(arg[1:], 1):
                 if flag == 'm':
                     module = arg[j + 1:] or next(options, '')
-                    return module, list(options)
+                    return query, module, list(options)
                 if flag in 'WX':
                     if j == len(arg) - 1:
                         next(options, None)
                     break
-                if flag not in 'uBEIOPRsSvqxdibhV':
-                    return '', []
+                if flag in 'hV':
+                    query = True
+                elif flag not in 'uBEIOPRsSvqxdib':
+                    return False, None, []  # inline code or unknown interpreter option
+        elif arg.startswith('--'):
+            return False, None, []
         else:
-            return '', []
-    return '', []
+            return query, None, [arg, *options]  # script and its arguments
+    return query, None, []
 
 
-def _is_test_listing(producer):
-    name, args = producer.name, producer.argv[1:]
-    if '--' in args:
-        args = args[:args.index('--')]
+def _before_separator(producer):
+    args = producer.argv[1:]
+    return args[:args.index('--')] if '--' in args else args
+
+
+def _has_inline_option(args):
+    return any(a.partition('=')[0] in ('--eval', '--command') or re.match(r'-(?!-).*?[ce]', a) for a in args)
+
+
+def _wrapped_by_xargs(producer):
+    """The shell parser unwraps xargs and can expand env -S into several argv entries."""
+    if producer.original == producer.argv:
+        return False
+    pending = list(reversed(producer.original))
+    in_env = False
+    while pending:
+        if len(pending) == len(producer.argv) and pending[::-1] == producer.argv:
+            break  # only inspect the prefix, even when a wrapper argument repeats the tool name
+        arg = pending.pop()
+        if not arg.startswith('-') and '=' not in arg:
+            name = os.path.basename(arg)
+            if name == 'xargs':
+                return True
+            in_env = name == 'env'
+        elif not in_env:
+            continue
+        elif arg in ('-u', '--unset', '-C', '--chdir') and pending:
+            pending.pop()
+        elif arg in ('-S', '--split-string') and pending:
+            pending.extend(reversed(shell.words(pending.pop())))
+        elif arg.startswith(('-S', '--split-string=')):
+            split = arg[2:] if arg.startswith('-S') else arg.partition('=')[2]
+            pending.extend(reversed(shell.words(split)))
+    return False
+
+
+def _test_options(name, args):
+    """Options eligible for a query, excluding values and executable CTest invocations."""
     if name == 'ctest':
-        values = CTEST_VALUE_OPTIONS
+        values, short = CTEST_VALUE_OPTIONS, ()
+    elif name == 'unittest':
+        values, short = UNITTEST_VALUE_OPTIONS, UNITTEST_VALUE_SHORT
     else:
-        if re.fullmatch(r'python(?:3(?:\.\d+)?)?', name):
-            name, args = _python_module_args(args)
-        if name not in ('pytest', 'py.test'):
-            return False
-        values = PYTEST_VALUE_OPTIONS
-
-    # A later CTest script or build option can still run commands after -N.
-    listing = False
+        values, short = PYTEST_VALUE_OPTIONS, PYTEST_VALUE_SHORT
+    flags = set()
     options = enumerate(args)
     for i, arg in options:
         if arg in values:
             next(options, None)
-        elif name == 'ctest':
+            continue
+        if name == 'ctest':
+            # A later script or build option can still run commands after -N or --help.
             if arg.startswith('-S') or arg.partition('=')[0] in CTEST_EXECUTION_OPTIONS:
-                return False
+                return set()
             if arg in ('-j', '--parallel') and i + 1 < len(args) and not args[i + 1].startswith('-'):
                 next(options, None)
-            elif arg in ('-N', '--show-only') or arg.startswith('--show-only='):
-                listing = True
-        elif arg in ('--collect-only', '--co'):
-            listing = True
         elif len(arg) > 2 and arg.startswith('-') and not arg.startswith('--'):
             for j, flag in enumerate(arg[1:], 1):
-                if flag in PYTEST_VALUE_SHORT:
+                if flag in short:
                     if j == len(arg) - 1:
                         next(options, None)
                     break
-    return listing
+        flags.add(arg)
+    return flags
+
+
+def _is_test_listing(producer):
+    name, args = producer.name, _before_separator(producer)
+    if name == 'ctest':
+        flags = _test_options(name, args)
+        return any(a in ('-N', '--show-only') or a.startswith('--show-only=') for a in flags)
+    if re.fullmatch(r'python(?:3(?:\.\d+)?)?', name):
+        _, name, args = _python_test_args(args)
+    return bool(name and PYTEST_NAME.fullmatch(name) and _test_options(name, args) & {'--collect-only', '--co'})
+
+
+def _is_help_invocation(producer, tools):
+    name, args = producer.name, _before_separator(producer)
+    if name in RUNS_TEXT or _wrapped_by_xargs(producer):
+        return False
+    query = False
+    if re.fullmatch(r'python(?:3(?:\.\d+)?)?', name):
+        query, name, args = _python_test_args(args)
+        if name is None:
+            if not args:
+                return query
+            name, *args = args
+    name = os.path.basename(name)
+    if PYTEST_NAME.fullmatch(name):
+        return query or bool(_test_options(name, args) & PYTEST_HELP_OPTIONS)
+    if name == 'unittest':
+        return query or bool(_test_options(name, args) & UNITTEST_HELP_OPTIONS)
+    if name == 'ctest':
+        return query or bool(_test_options(name, args) & HELP_OPTIONS)
+    # A tool named only in a wrapper's arguments does not own its help flags.
+    if _has_inline_option(args):
+        return False
+    return query or bool(tools.search(name) and HELP_OPTIONS.intersection(args))
 
 
 def test_exit(e, ctx):
@@ -217,7 +293,7 @@ def test_exit(e, ctx):
         words = producer.argv
         if producer.name not in RUNS_TEXT:  # a message handed to a command names a tool without running it
             words = [a for a in words if re.fullmatch(r'[\x21-\x7e]+', a)]
-        if tools.search(' '.join(words)) and not _is_test_listing(producer):
+        if tools.search(' '.join(words)) and not (_is_test_listing(producer) or _is_help_invocation(producer, tools)):
             return t('rule.test-exit')
 
 
@@ -1758,6 +1834,7 @@ RULES = [
     Rule('AK-test-exit', ['before_tool'], test_exit, fields=F(
         reversible='yes, but a failing test reads as passing', evidence='test | tail hides the exit code', detect='test command piped into a filter'),
         examples=[(sh('pytest -q | tail -5'), 'block'), (sh('set -o pipefail; pytest | tail'), 'pass'),
+                  (sh('pytest --help | head'), 'pass'), (sh('pytest -k --help | head'), 'block'),
                   (sh('pytest > log 2>&1; echo $?; tail log'), 'pass'), (sh('grep pytest setup.cfg | head'), 'pass'),
                   (sh('tail pytest.log | grep FAIL'), 'pass'), (sh('ctest --test-dir build -N | grep foo'), 'pass'),
                   (sh('pytest --collect-only | grep foo'), 'pass'), (sh('ctest --test-dir build | grep foo'), 'block')]),
