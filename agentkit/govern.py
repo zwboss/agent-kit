@@ -543,6 +543,7 @@ def push(seat, text):
 
 def record_error(source, seat, project, said='', context='', key='', *, session=''):
     """A mistake signal. Returns the error id. Repeats of a landed mistake open an escalation."""
+    said, context = redact.clean(said, 600), redact.clean(context, 800)  # errors.json is kept in git
     origin = seats.domain(seat, session)
     with store.update_json(store.path(*ERRORS)) as d:
         d.setdefault('next', 1)
@@ -553,11 +554,16 @@ def record_error(source, seat, project, said='', context='', key='', *, session=
                         it['at'][:10] == store.today() and it['status'] == 'open'):
                     it['count'] = it.get('count', 1) + 1
                     return it['id']
+        elif source == 'correction' and session and said:
+            for it in d['items']:
+                if (it.get('status') == 'open' and it.get('source') == source and it.get('seat') == seat
+                        and it.get('domain', '') == origin and it.get('session') == session and it.get('said') == said):
+                    it['count'] = it.get('count', 1) + 1
+                    return it['id']
         eid = f"E-{d['next']:04d}"
         d['next'] += 1
         landed = [it for it in d['items'] if key and it.get('key') == key and it['status'] == 'landed']
-        said, context = redact.clean(said, 600), redact.clean(context, 800)  # errors.json is kept in git
-        d['items'].append(dict(id=eid, source=source, seat=seat, project=project, key=key, said=said,
+        d['items'].append(dict(id=eid, source=source, seat=seat, project=project, session=session, key=key, said=said,
                                context=context, at=store.now(), status='open', count=1, domain=origin))
     if landed:
         add('escalate', t('error.escalate', key=key, n=len(landed) + 1, layer=landed[-1].get('landed_as', '')),

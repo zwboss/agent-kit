@@ -1,9 +1,9 @@
 """Antigravity: camelCase JSON in, JSON out. Differences the core works around:
 - PostToolUse must answer {} and cannot reach the model, so feedback after a write is held and given at
   the next PreInvocation (before the next model call).
-- There is no user-prompt event: PreInvocation carries lastUserInput and invocationNum; the first invocation
-  of an execution (invocationNum 0) or a changed lastUserInput starts a user turn, unless a Stop check just
-  sent the agent back (that continuation belongs to the same turn). Later invocations are steps.
+- There is no user-prompt event: PreInvocation carries lastUserInput and invocationNum. Invocation 0 may
+  repeat stale input after a wakeup or continue a turn after a Stop check. USER_INPUT steps distinguish
+  a repeated human request from a background wakeup.
 - Stop does not carry the reply text; it is read from the transcript when possible (fail-open).
 - There is no compaction event: a CHECKPOINT step in the transcript is taken as one (`checkpoint`), and the
   core also gives the base picture again every few turns."""
@@ -80,19 +80,45 @@ def is_external_message_step(step):
     return '[Message]' in content and 'PreInvocation hook:' not in content
 
 
+def _steps(lines):
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            yield d
+
+
+def user_input_tail(transcript):
+    """Return (latest user step id, tail contains only other steps) from the same read."""
+    has_steps = False
+    for step in _steps(reversed(tail_lines(transcript, 200_000))):
+        kind = step.get('type')
+        if not isinstance(kind, str) or not kind.strip():
+            continue
+        if kind.upper() == 'USER_INPUT':
+            # Indices can restart. Keep zero and disambiguate reused indices by creation time.
+            idx, alt_idx, created = (str(step[k]).strip() if step.get(k) is not None else ''
+                                     for k in ('step_index', 'stepIndex', 'created_at'))
+            idx = idx or alt_idx
+            return (f'{idx}:{created}' if idx and created else idx or created), False
+        has_steps = True
+    return '', has_steps
+
+
+def last_user_input_step(transcript):
+    """The latest USER_INPUT step id, or '' when it cannot be established."""
+    return user_input_tail(transcript)[0]
+
+
 def last_external_message(transcript):
     """If the latest input boundary in `transcript` is an External Agent `[Message]` step (not `USER_INPUT`),
     return (step_id, cleaned_content); otherwise return ('', '')."""
     last_kind = ''
     last_id = ''
     last_text = ''
-    for line in tail_lines(transcript, 200_000):
-        try:
-            d = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(d, dict):
-            continue
+    for d in _steps(tail_lines(transcript, 200_000)):
         stype = str(d.get('type') or '').upper()
         if stype == 'USER_INPUT':
             last_kind, last_id, last_text = 'user', str(d.get('step_index', '')), ''
@@ -111,11 +137,7 @@ def last_external_message(transcript):
 def last_reply(transcript):
     """Best effort: the last assistant/model text in the transcript. Unknown shapes give ''."""
     text = ''
-    for line in tail_lines(transcript):
-        try:
-            d = json.loads(line)
-        except ValueError:
-            continue
+    for d in _steps(tail_lines(transcript)):
         if str(d.get('type') or '').upper() == 'USER_INPUT' or is_external_message_step(d):
             text = ''  # a new user input or external wakeup: earlier replies are not this turn's
             continue
@@ -130,13 +152,7 @@ def last_reply(transcript):
 def last_checkpoint(transcript):
     """Index of the last CHECKPOINT step (a compacted history) in the transcript tail, or ''."""
     last = ''
-    for line in tail_lines(transcript, 400_000):
-        if 'CHECKPOINT' not in line:
-            continue
-        try:
-            d = json.loads(line)
-        except ValueError:
-            continue
+    for d in _steps(line for line in tail_lines(transcript, 400_000) if 'CHECKPOINT' in line):
         if 'CHECKPOINT' in str(d.get('type', '')).upper():
             last = str(d.get('step_index', '')) or 'x'
     return last

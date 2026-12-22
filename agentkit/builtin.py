@@ -1760,6 +1760,8 @@ def english(text):
 
 def reply_language(e, ctx):
     """In a Chinese setting, the final reply is Chinese (notes written while working may be in any language)."""
+    if e.get('is_subagent') or ctx.get('is_subagent'):
+        return None
     if config.language() != 'zh':
         return None
     said = (ctx.get('state') or {}).get('prompt') or ''

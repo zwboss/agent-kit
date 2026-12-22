@@ -1754,6 +1754,48 @@ class Core(Home):
             self.assertEqual(config.extra_match(paths[1], 'ephemeral_paths'), not case_insensitive)
             self.assertTrue(config.extra_match(paths[2], 'ephemeral_paths'))
 
+    def test_correction_deduplication_uses_open_error_and_cleaned_text(self):
+        from agentkit import govern, seats, store
+
+        self.policy(inbox_error_sources=['correction'])
+        args = dict(source='correction', seat=self.me(), project='', session='s1', said='Wrong. ' * 100)
+        first = govern.record_error(**args)
+        self.assertEqual(govern.record_error(**args, context='more detail'), first)
+        self.assertEqual(govern.record_error(**dict(args, said=args['said'][:600])), first)
+        error, = store.read_json(store.path(*govern.ERRORS))['items']
+        self.assertEqual((error['session'], error['count']), ('s1', 3))
+        self.assertEqual([it['ref'] for it in govern.inbox()['items'] if it['kind'] == 'error'], [first])
+        for change in (dict(session='s2'), dict(seat='name:other'), dict(said='Different')):
+            self.assertNotEqual(govern.record_error(**dict(args, **change)), first)
+        with mock.patch.object(seats, 'domain', return_value='other'):
+            self.assertNotEqual(govern.record_error(**args), first)
+        govern.land_error(first, 'reason:resolved')
+        self.assertNotEqual(govern.record_error(**args), first)
+
+    def test_correction_deduplication_masks_values_and_stops_after_landing(self):
+        from agentkit import govern, store
+
+        args = dict(source='correction', seat=self.me(), project='', session='s1')
+        first = govern.record_error(**args, said='Wrong token=example-one')
+        self.assertEqual(govern.record_error(**args, said='Wrong token=example-two'), first)
+        govern.land_error(first, 'norm:check')
+        second = govern.record_error(**args, said='Wrong token=example-three')
+        self.assertNotEqual(first, second)
+        entries = store.read_json(store.path(*govern.ERRORS))['items']
+        self.assertEqual([(e['said'], e['status'], e['count']) for e in entries],
+                         [('Wrong token=[redacted]', 'landed', 2), ('Wrong token=[redacted]', 'open', 1)])
+
+    def test_correction_deduplication_preserves_unscoped_and_keyed_behavior(self):
+        from agentkit import govern
+
+        args = dict(source='correction', seat=self.me(), project='', session='s1', said='Wrong.')
+        for change in (dict(session=''), dict(said=''), dict(source='reported')):
+            values = dict(args, **change)
+            self.assertNotEqual(govern.record_error(**values), govern.record_error(**values))
+        first = govern.record_error(**args, key='one')
+        self.assertEqual(govern.record_error(**dict(args, session='s2'), key='one'), first)
+        self.assertNotEqual(govern.record_error(**args, key='two'), first)
+
     def test_inbox_error_sources_defaults_empty_and_invalid_settings(self):
         from agentkit import config, govern
         for source in ('reported', 'revert', 'retraction'):

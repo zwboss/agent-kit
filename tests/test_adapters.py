@@ -768,6 +768,187 @@ class Adapters(Home):
                     if harness != 'claude':
                         self.assertNotIn('AskUserQuestion', message)
 
+    def test_antigravity_last_user_input_step(self):
+        from agentkit.adapters.antigravity import last_user_input_step
+
+        tr = self.tmp / 'transcript.jsonl'
+        for path in ('', tr, self.tmp):
+            self.assertEqual(last_user_input_step(path), '')
+        for text in ('', 'broken\n[]\nnull\n', '{"type":"GENERIC"}\n'):
+            tr.write_text(text)
+            self.assertEqual(last_user_input_step(tr), '')
+        for fields, expected in (
+                (dict(step_index=0, stepIndex=1, created_at='first'), '0:first'),
+                (dict(stepIndex=0, created_at='second'), '0:second'),
+                (dict(step_index=0), '0'),
+                (dict(step_index=2), '2'),
+                (dict(step_index='', stepIndex=0), '0'),
+                (dict(step_index=None, stepIndex='4'), '4'),
+                (dict(created_at='later'), 'later'),
+                (dict(), '')):
+            with tr.open('a') as f:
+                f.write(json.dumps(dict(type='USER_INPUT', **fields)) + '\n')
+                f.write('{"type":"PLANNER_RESPONSE"}\nbroken\n')
+            self.assertEqual(last_user_input_step(tr), expected)
+
+    def test_antigravity_repeated_text_with_new_step_is_user_input(self):
+        from agentkit import journal, session, store
+
+        tr = self.tmp / 'transcript.jsonl'
+        payload = dict(conversationId='repeat', cwd=str(self.project), transcriptPath=str(tr),
+                       lastUserInput='Check the build', invocationNum=0)
+        for fields, expected in ((dict(step_index=0), '0'), (dict(step_index=1), '1'),
+                                 (dict(step_index=1, created_at='first'), '1:first'),
+                                 (dict(step_index=1, created_at='second'), '1:second')):
+            with tr.open('a') as f:
+                f.write(json.dumps(dict(type='USER_INPUT', content=payload['lastUserInput'], **fields)) + '\n')
+            self.run_hook('antigravity', dict(payload, hookEventName='PreInvocation'))
+            state = session.load('repeat')
+            self.assertEqual(state['prompt'], payload['lastUserInput'])
+            self.assertEqual(state['last_user_input_step'], expected)
+            self.assertEqual(self.run_hook('antigravity', dict(payload, hookEventName='Stop')), ('{}', '', 0))
+        self.assertEqual([r['auto'] for r in journal.records(store.today())], [False] * 4)
+
+    def test_antigravity_refreshes_provisional_user_step_during_human_turn(self):
+        from agentkit import session
+
+        for sid, initial, middle, latest in (('upgrade', 1, 2, 2), ('empty', None, 0, 4)):
+            with self.subTest(sid=sid):
+                tr = self.tmp / f'{sid}.jsonl'
+                tr.touch()
+                payload = dict(hookEventName='PreInvocation', conversationId=sid, cwd=str(self.project),
+                               lastUserInput='Check the build', invocationNum=0, transcriptPath=str(tr))
+
+                def append(index):
+                    with tr.open('a') as f:
+                        f.write(json.dumps(dict(type='USER_INPUT', step_index=index)) + '\n')
+
+                if initial is not None:
+                    state = session.load(sid)
+                    state.update(sid=sid, last_user_input=payload['lastUserInput'])
+                    session.save(sid, state)
+                    append(initial)
+                self.run_hook('antigravity', payload)
+                state = session.load(sid)
+                self.assertFalse(state['j']['auto'])
+                self.assertTrue(state['user_step_unconfirmed'])
+                self.assertEqual(state['last_user_input_step'], '' if initial is None else str(initial))
+                append(middle)
+                self.run_hook('antigravity', dict(payload, invocationNum=1))
+                self.assertEqual(session.load(sid)['last_user_input_step'], str(middle))
+                if latest != middle:
+                    append(latest)
+                self.run_hook('antigravity', dict(payload, hookEventName='Stop'))
+                self.assertEqual(session.load(sid)['last_user_input_step'], str(latest))
+                self.assertNotIn('user_step_unconfirmed', session.load(sid))
+                self.run_hook('antigravity', payload)
+                self.assertTrue(session.load(sid)['j']['auto'])
+
+    def test_antigravity_first_external_wakeup_seeds_user_step_without_replaying(self):
+        from agentkit import dispatch, govern, session, store
+
+        history = '{"type":"USER_INPUT","step_index":0}\n'
+        for sid in ('initial', 'step', 'stop'):
+            with self.subTest(flush=sid):
+                tr = self.tmp / f'{sid}.jsonl'
+                tr.write_text(history if sid == 'initial' else '')
+                payload = dict(hookEventName='PreInvocation', conversationId=sid, cwd=str(self.project),
+                               lastUserInput='不对。把这个落成规范。', invocationNum=0, transcriptPath=str(tr))
+                dispatch.record_external_wakeup(sid, 'Check the inbox')
+                out, _, _ = self.run_hook('antigravity', payload)
+                self.assertNotIn('AK-norm-landing-guide', out)
+                if sid != 'initial':
+                    tr.write_text(history)
+                if sid == 'step':
+                    self.run_hook('antigravity', dict(payload, invocationNum=1))
+                state = session.load(sid)
+                if sid != 'stop':
+                    self.assertEqual(state['last_user_input_step'], '0')
+                self.assertEqual((state['prompt'], state['j']['auto'], state['j']['prompt']), ('', True, 'Check the inbox'))
+                stop = dict(payload, hookEventName='Stop')
+                self.assertEqual(self.run_hook('antigravity', stop), ('{}', '', 0))
+                self.assertEqual(session.load(sid)['last_user_input_step'], '0')
+                out, _, _ = self.run_hook('antigravity', payload)
+                self.assertNotIn('AK-norm-landing-guide', out)
+                state = session.load(sid)
+                self.assertEqual((state['prompt'], state['j']['auto'], state['j']['prompt']), ('', True, ''))
+                self.assertEqual(self.run_hook('antigravity', stop), ('{}', '', 0))
+        self.assertFalse(store.read_json(store.path(*govern.ERRORS), {}).get('items'))
+
+    def test_antigravity_latest_input_takes_precedence_over_pending_marker(self):
+        from agentkit import dispatch, session
+
+        user = dict(type='USER_INPUT', content='Check the build')
+        message = dict(type='SYSTEM_MESSAGE', content='[Message] content=Check the inbox')
+        for sid, tail, auto in (('human', (message, user), False), ('external', (user, message), True)):
+            with self.subTest(latest=sid):
+                tr = self.tmp / f'{sid}.jsonl'
+                tr.write_text('{"type":"USER_INPUT","step_index":0}\n')
+                payload = dict(hookEventName='PreInvocation', conversationId=sid, cwd=str(self.project),
+                               lastUserInput='Check the build', invocationNum=0, transcriptPath=str(tr))
+                self.run_hook('antigravity', payload)
+                self.run_hook('antigravity', dict(payload, hookEventName='Stop'))
+                dispatch.record_external_wakeup(sid, 'Check the inbox')
+                with tr.open('a') as f:
+                    for index, step in enumerate(tail, 1):
+                        f.write(json.dumps(dict(step, step_index=index)) + '\n')
+                self.run_hook('antigravity', payload)
+                state = session.load(sid)
+                self.assertEqual(state['prompt'], '' if auto else payload['lastUserInput'])
+                self.assertEqual(state['j']['auto'], auto)
+                self.assertEqual(state['j']['prompt'], 'Check the inbox' if auto else payload['lastUserInput'])
+                self.assertEqual(state['last_external_step' if auto else 'last_user_input_step'], '2')
+                self.assertIsNone(dispatch.consume_external_wakeup(sid))
+
+    def test_antigravity_wakeup_requires_readable_steps(self):
+        from agentkit import session
+
+        tr = self.tmp / 'transcript.jsonl'
+        invalid = self.tmp / 'invalid.jsonl'
+        tr.write_text('{"type":"USER_INPUT","step_index":0}\n')
+        for sid, path, content in (
+                ('no-path', '', None), ('missing', self.tmp / 'missing', None), ('directory', self.tmp, None),
+                ('empty', invalid, ''), ('broken', invalid, 'broken\n[]\n{}\n'),
+                ('no-id', invalid, '{"type":"USER_INPUT"}\n')):
+            with self.subTest(case=sid):
+                if content is not None:
+                    path.write_text(content)
+                payload = dict(hookEventName='PreInvocation', conversationId=sid, cwd=str(self.project),
+                               lastUserInput='Check the build', invocationNum=0, transcriptPath=str(tr))
+                self.run_hook('antigravity', payload)
+                self.run_hook('antigravity', dict(payload, transcriptPath=str(path)))
+                state = session.load(sid)
+                self.assertEqual(state['prompt'], payload['lastUserInput'])
+                self.assertFalse(state['j']['auto'])
+                self.assertEqual(len(state['prompts']), 2)
+
+    def test_antigravity_user_step_backfill_after_transcript_flush(self):
+        from agentkit import session
+
+        for event in ('PreInvocation', 'Stop'):
+            with self.subTest(event=event):
+                tr = self.tmp / f'{event}.jsonl'
+                payload = dict(hookEventName='PreInvocation', conversationId=event, cwd=str(self.project),
+                               lastUserInput='Check the build', invocationNum=0, transcriptPath=str(tr))
+                self.run_hook('antigravity', payload)
+                tr.write_text('{"type":"USER_INPUT","step_index":0}\n')
+                self.run_hook('antigravity', dict(payload, hookEventName=event, invocationNum=1))
+                self.assertEqual(session.load(event)['last_user_input_step'], '0')
+                self.run_hook('antigravity', payload)
+                self.assertTrue(session.load(event)['j']['auto'])
+
+                payload['lastUserInput'] = 'Check again'
+                self.run_hook('antigravity', payload)
+                self.assertEqual(session.load(event)['last_user_input_step'], '')
+                self.run_hook('antigravity', dict(payload, invocationNum=1))
+                self.assertEqual(session.load(event)['last_user_input_step'], '')
+                with tr.open('a') as f:
+                    f.write('{"type":"USER_INPUT","step_index":2}\n')
+                self.run_hook('antigravity', dict(payload, hookEventName=event, invocationNum=2))
+                self.assertEqual(session.load(event)['last_user_input_step'], '2')
+                self.run_hook('antigravity', payload)
+                self.assertTrue(session.load(event)['j']['auto'])
+
     def test_antigravity_checkpoint_counts_as_compaction(self):
         tr = self.tmp / 'transcript_full.jsonl'
         tr.write_text(json.dumps({'step_index': '1', 'type': 'USER_INPUT', 'content': 'hi'}) + '\n')

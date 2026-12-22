@@ -32,7 +32,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import activity, adapters, builtin, ci, config, govern, journal, memory, norms, onboarding, rules, seats, session, store, todo
+from . import activity, adapters, builtin, ci, config, govern, journal, memory, norms, onboarding, redact, rules, seats, session, store, todo
 from .i18n import scope_policy_lines, t
 
 NO_COMPACT_EVENT = ('antigravity',)
@@ -1272,9 +1272,54 @@ def first_ci_notice(s):
     return True
 
 
+def backfill_user_input_step(e, s, ctx=None):
+    """Refresh the user step and recognize a delayed repeat without restarting the turn."""
+    if e.get('harness') != 'antigravity' or not e.get('transcript'):
+        return
+    pending = s.get('bg_wakeup_pending_step')
+    if pending:
+        # Stop may already carry the next request. Leave its step for its own invocation.
+        if e.get('prompt') and e['prompt'] != s.get('last_user_input', ''):
+            s.pop('bg_wakeup_pending_step', None)
+            return
+    elif s.get('last_user_input_step') and not (s.get('prompt') and s.get('user_step_unconfirmed')):
+        # A confirmed turn (including a Stop continuation) must not absorb a later input.
+        return
+    from .adapters import antigravity as agy_ad
+    step = agy_ad.last_user_input_step(e['transcript'])
+    if not step or step == pending:
+        return
+    if not pending and step in (s.get('stale_user_input_step'), s.get('last_user_input_step')):
+        return
+    s['last_user_input_step'] = step
+    s.pop('stale_user_input_step', None)
+    if not pending:
+        return  # An external wakeup can learn the historical step without replaying it.
+
+    # A new USER_INPUT arrived after invocation 0. Keep any work already in the journal.
+    s.pop('bg_wakeup_pending_step', None)
+    restored = s.get('last_user_input', '')
+    session.remember_prompt(s, restored)
+    if ctx is None:
+        return
+    flags = prompt_flags(s, ctx, restored)
+    auto = flags is None
+    j_prompt = '' if auto else restored
+    if s.get('j'):
+        j = s['j']
+        j['auto'] = auto
+        j['prompt'] = redact.clean(j_prompt, journal.PROMPT)
+        j['flags'] = list(dict.fromkeys(j.get('flags', []) + (flags or [])))
+    else:
+        jot(journal.start, s, ctx, j_prompt, flags or [], auto=auto)
+
+
 def on_turn_stop(e, s, ctx):
+    backfill_user_input_step(e, s, ctx)
+    if s.get('last_user_input_step'):
+        s.pop('user_step_unconfirmed', None)
     if e.get('harness') == 'antigravity' and s.get('turn_start') and 'prompt' in s:
-        # Stop can repeat the previous human's lastUserInput after an external wakeup.
+        # Stop can repeat the previous human's lastUserInput after a wakeup.
         e['prompt'] = s['prompt'] or ''
     pats = config.policy().get('patterns', {})
     reply = e.get('reply', '')
@@ -1318,6 +1363,12 @@ def on_turn_stop(e, s, ctx):
     s['continuing_at'] = time.time() if out else 0.0
     for rule, _ in out:
         jot(journal.blocked, s, ctx, rule, at_stop=True)
+    # A delayed external delivery must not restart a continuation after a Stop block.
+    if e.get('harness') == 'antigravity' and e.get('transcript'):
+        from .adapters import antigravity as agy_ad
+        ext_step_id, _ = agy_ad.last_external_message(e['transcript'])
+        if ext_step_id:
+            s['last_external_step'] = ext_step_id
     if not out:  # the turn ends here (sent back, it goes on and ends later)
         was_question = bool(s.get('question_in_flight'))
         has_bg_wait = bool(s.get('background_wait'))
@@ -1334,11 +1385,6 @@ def on_turn_stop(e, s, ctx):
             except OSError:
                 pass
         allow_self_todo = bool(has_reply and not was_question and not has_bg_wait and not has_err)
-        if e.get('harness') == 'antigravity' and e.get('transcript'):
-            from .adapters import antigravity as agy_ad
-            ext_step_id, _ = agy_ad.last_external_message(e.get('transcript', ''))
-            if ext_step_id:
-                s['last_external_step'] = ext_step_id
         s['question_in_flight'] = False
         s['last_turn_end'] = time.time()
         jot(journal.close, s, 'done', reply)
@@ -1362,9 +1408,11 @@ def on_turn_stop(e, s, ctx):
 
 
 def on_pre_invocation(e, s, ctx):
-    """Antigravity: a new user turn, an External Agent wakeup, or the next step of the same turn.
+    """Antigravity: a new user turn, an external or background wakeup, or the next step of the same turn.
     A continuation after a stop check counts once (within 15s); stale `continuing` never swallows
     a new user turn or External Agent `agentapi send-message` wakeup."""
+    from .adapters import antigravity as agy_ad
+
     continuing = bool(s.get('continuing'))
     cont_at = float(s.get('continuing_at') or 0.0)
     s['continuing'] = False
@@ -1384,15 +1432,25 @@ def on_pre_invocation(e, s, ctx):
     ext_step_id, ext_tr_text = '', ''
     if inv0 and (not prompt_changed or not had_prev_prompt):
         from . import dispatch
-        from .adapters import antigravity as agy_ad
         ext_marker = dispatch.consume_external_wakeup(s.get('sid', ''))
         ext_step_id, ext_tr_text = agy_ad.last_external_message(e.get('transcript', ''))
     is_new_ext_step = bool(ext_step_id and ext_step_id != s.get('last_external_step', ''))
-    is_ext_wakeup = bool(inv0 and (not prompt_changed or not had_prev_prompt) and (ext_marker or is_new_ext_step))
-    new = prompt_changed or (inv0 and (not continuing or is_ext_wakeup))
+    prev_user_step = s.get('last_user_input_step', '')
+    user_step_id, only_other_steps = '', False
+    if (inv0 or prompt_changed) and e.get('transcript'):
+        user_step_id, only_other_steps = agy_ad.user_input_tail(e['transcript'])
+    is_new_user_step = bool(user_step_id and prev_user_step and user_step_id != prev_user_step)
+    is_ext_wakeup = bool(inv0 and (not prompt_changed or not had_prev_prompt)
+                         and (is_new_ext_step or (ext_marker and not is_new_user_step)))
+    new = prompt_changed or (inv0 and (not continuing or is_ext_wakeup or is_new_user_step))
     if new:
         s['last_user_input'] = raw_prompt
+        s.pop('bg_wakeup_pending_step', None)
+        s.pop('user_step_unconfirmed', None)
         if is_ext_wakeup:
+            if not prev_user_step and user_step_id:
+                s['last_user_input_step'] = user_step_id
+            s.pop('stale_user_input_step', None)
             if ext_step_id:
                 s['last_external_step'] = ext_step_id
             ext_label = (ext_marker.get('trigger') if ext_marker else '') or ext_tr_text
@@ -1403,10 +1461,26 @@ def on_pre_invocation(e, s, ctx):
                 or str(ext_label or '').startswith('【空闲待办接力】')
             )
             e['prompt'] = ''
+        else:
+            is_bg_wakeup = (inv0 and not prompt_changed and had_prev_prompt and prev_user_step
+                            and (user_step_id == prev_user_step or only_other_steps))
+            if is_bg_wakeup:
+                s['bg_wakeup_pending_step'] = prev_user_step
+                e['prompt'] = ''  # keep both last_user_input fields for subsequent wakeups
+            else:
+                if inv0 and not is_new_user_step:
+                    s['user_step_unconfirmed'] = True
+                if prompt_changed and prev_user_step and not is_new_user_step:
+                    # Even the next step may still see the previous turn while the transcript flushes.
+                    s['stale_user_input_step'] = prev_user_step
+                    s['last_user_input_step'] = ''
+                else:
+                    s['last_user_input_step'] = user_step_id
+                    s.pop('stale_user_input_step', None)
         e['event'] = 'user_turn'
         return on_user_turn(e, s, ctx)
+    backfill_user_input_step(e, s, ctx)
     if e.get('transcript') and (s.get('external_wakeup_cli') or not s.get('last_external_step')):
-        from .adapters import antigravity as agy_ad
         step_ext_id, _ = agy_ad.last_external_message(e.get('transcript', ''))
         if step_ext_id:
             s['last_external_step'] = step_ext_id

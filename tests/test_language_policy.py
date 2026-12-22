@@ -172,6 +172,59 @@ class LanguagePolicy(Home):
                     self.assertEqual(config.policy_warnings(), [
                         i18n.t('policy.user-only', pack='sample', key='language')])
 
+    def test_reply_language_exempts_subagents_only(self):
+        self.policy(language='zh')
+        event = dict(reply='The requested changes have been implemented and verified successfully.')
+        self.assertTrue(builtin.reply_language(event, {}))
+        self.assertIsNone(builtin.reply_language(dict(event, is_subagent=True), {}))
+        self.assertIsNone(builtin.reply_language(event, dict(is_subagent=True)))
+
+    def test_antigravity_stop_language_for_parent_and_subagents(self):
+        self.policy(language='zh')
+        seats.set_governance('name:control')
+        seats.admit('name:control', session_id='control')
+        tr = self.tmp / 'transcript.jsonl'
+        tr.write_text('{"type":"PLANNER_RESPONSE","content":"All requested checks have passed successfully."}\n')
+        payload = dict(hookEventName='Stop', cwd=str(self.project), transcriptPath=str(tr))
+        for child in (dict(conversationId='child', rootConversationId='control'),
+                      dict(conversationId='worker', isSubagent=True)):
+            with self.subTest(child=child):
+                self.assertEqual(self.run_hook('antigravity', dict(payload, **child)), ('{}', '', 0))
+        out, _, _ = self.run_hook('antigravity', dict(payload, conversationId='control', rootConversationId='control'))
+        self.assertIn('[AK-reply-language]', json.loads(out)['reason'])
+
+    def test_background_wakeup_does_not_inherit_request_for_english(self):
+        self.policy(language='zh')
+        seats.set_governance('name:control')
+        seats.admit('name:control', session_id='control')
+        tr = self.tmp / 'transcript.jsonl'
+        tr.write_text('{"type":"USER_INPUT","step_index":0,"content":"reply in English"}\n')
+        payload = dict(conversationId='control', cwd=str(self.project), lastUserInput='reply in English',
+                       transcriptPath=str(tr), invocationNum=0)
+        for auto in (False, True):
+            self.run_hook('antigravity', dict(payload, hookEventName='PreInvocation'))
+            with tr.open('a') as f:
+                f.write('{"type":"PLANNER_RESPONSE","content":"All requested checks have passed successfully."}\n')
+            out, _, _ = self.run_hook('antigravity', dict(payload, hookEventName='Stop'))
+            if auto:
+                self.assertIn('[AK-reply-language]', json.loads(out)['reason'])
+            else:
+                self.assertEqual(out, '{}')
+        blocked = session.load('control')
+        self.assertTrue(blocked['continuing'])
+        with tr.open('a') as f:
+            f.write('{"type":"USER_INPUT","step_index":3,"content":"reply in English"}\n')
+        self.run_hook('antigravity', dict(payload, hookEventName='PreInvocation'))
+        state = session.load('control')
+        self.assertNotEqual(state['turn_start'], blocked['turn_start'])
+        self.assertEqual((state['prompt'], state['last_user_input_step']), ('reply in English', '3'))
+        self.assertNotIn('bg_wakeup_pending_step', state)
+        self.assertFalse(state['j']['auto'])
+        self.assertEqual(state['stop_blocked'], [])
+        with tr.open('a') as f:
+            f.write('{"type":"PLANNER_RESPONSE","content":"All requested checks have passed successfully."}\n')
+        self.assertEqual(self.run_hook('antigravity', dict(payload, hookEventName='Stop')), ('{}', '', 0))
+
     def test_external_wakeup_does_not_inherit_request_for_english(self):
         self.policy(language='zh')
         seats.set_governance('name:control')
@@ -185,12 +238,46 @@ class LanguagePolicy(Home):
         self.assertGreater(state['turn_start'], 0)
         self.assertEqual(state['prompt'], '')
         reply = 'The requested changes have been implemented and verified successfully.'
-        transcript.write_text(json.dumps(dict(type='PLANNER_RESPONSE', content=reply)) + '\n')
+        transcript.write_text('{"type":"SYSTEM_MESSAGE","step_index":7,"content":"[Message] content=Check the inbox"}\n'
+                              + json.dumps(dict(type='PLANNER_RESPONSE', content=reply)) + '\n')
         out, _, _ = self.run_hook('antigravity', dict(payload, hookEventName='Stop'))
         result = json.loads(out)
         self.assertEqual(result.get('decision'), 'continue')
         self.assertIn('[AK-reply-language]', result['reason'])
         self.assertIn('请用中文重写', result['reason'])
+        blocked = session.load('control')
+        self.assertEqual(blocked['last_external_step'], '7')
+        self.run_hook('antigravity', dict(payload, hookEventName='PreInvocation', invocationNum=0))
+        continued = session.load('control')
+        self.assertEqual(continued['turn_start'], state['turn_start'])
+        self.assertEqual(continued['stop_blocked'], ['AK-reply-language'])
+        self.assertEqual(continued['j']['prompt'], 'Check the inbox')
+
+    def test_desktop_second_external_message_flushed_at_blocked_stop(self):
+        self.policy(language='zh')
+        seats.set_governance('name:control')
+        seats.admit('name:control', session_id='control')
+        tr = self.tmp / 'transcript.jsonl'
+        tr.write_text('{"type":"SYSTEM_MESSAGE","step_index":2,"content":"[Message] content=First"}\n')
+        payload = dict(hookEventName='PreInvocation', conversationId='control', cwd=str(self.project),
+                       lastUserInput='Check the build', invocationNum=0, transcriptPath=str(tr))
+        stop = dict(payload, hookEventName='Stop')
+        self.run_hook('antigravity', payload)
+        self.assertEqual(self.run_hook('antigravity', stop), ('{}', '', 0))
+        dispatch.record_external_wakeup('control', 'Second')
+        self.run_hook('antigravity', payload)
+        state = session.load('control')
+        self.assertFalse(state['external_wakeup_cli'])
+        self.assertEqual((state['last_external_step'], state['j']['prompt']), ('2', 'Second'))
+        with tr.open('a') as f:
+            f.write('{"type":"SYSTEM_MESSAGE","step_index":7,"content":"[Message] content=Second"}\n'
+                    '{"type":"PLANNER_RESPONSE","content":"All requested checks have passed successfully."}\n')
+        self.assertIn('[AK-reply-language]', self.run_hook('antigravity', stop)[0])
+        self.assertEqual(session.load('control')['last_external_step'], '7')
+        self.run_hook('antigravity', payload)
+        continued = session.load('control')
+        self.assertEqual(continued['turn_start'], state['turn_start'])
+        self.assertEqual(continued['stop_blocked'], ['AK-reply-language'])
 
     def test_technical_replies_and_explicit_english_requests(self):
         self.policy(language='zh')
