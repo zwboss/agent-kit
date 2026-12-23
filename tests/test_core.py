@@ -4449,6 +4449,329 @@ class Core(Home):
                         f'[[ "$(printf x > {cmd_path})" > y ]]'):
             self.assertEqual(writes(command), [str(target.resolve())], command)
 
+    def test_substitution_directories_and_seat_scope(self):
+        from agentkit import seats, shell
+        work, outside = self.project.resolve(), self.other('outside').resolve()
+        temp = Path('/tmp').resolve()
+        self.policy(governance_seat='control', scope_temp=[])
+        seats.admit('name:work', scope_=[str(work)])
+        self.start(cwd=outside, seat_env='work')
+        write = """python3 -c 'open("a","w")'"""
+        sub = f'$({write})'
+        cd = f'cd {shlex.quote(str(work))}'
+        hosts = (
+            f'X={sub}', f'export X={sub}', f'X=`{write}`', f'echo {sub}', f'echo hi > {sub}', sub,
+            f'echo $(( {sub} ))', f'(( {sub} ))', f'[[ -n {sub} ]]', f'cat <({write})', f'echo hi > >({write})',
+            f'echo $(echo {sub})', f'bash -c "echo {sub}"', 'bash -c ' + shlex.quote(f'X={sub}'),
+            f'echo $(bash -c {shlex.quote(write)})',
+            f'echo $(cd /tmp && pwd) && {write}', f'echo $(cd /tmp && pwd) {sub}',
+        )
+        uncertain = (
+            f'{cd} || X={sub}', f'{cd} | X={sub}', f'{cd} & X={sub}',
+            f'if true; then {cd}; fi; X={sub}', f'while true; do {cd}; done; X={sub}',
+            f'for x in a; do {cd}; done; X={sub}', f'case x in x) {cd};; esac; X={sub}',
+            f'cd "$UNRESOLVED_DIR" && X={sub}', f'{cd} || echo $(bash -c {shlex.quote(write)})',
+        )
+        cases = [(f'{cd} && {host}', outside, work, True) for host in hosts]
+        cases += [
+            (f'cd {shlex.quote(str(outside))} && X={sub}', work, outside, True),
+            (f'X={sub} && {cd}', outside, outside, True),
+            (f'bash -c {shlex.quote("X=" + sub)} && {cd}', outside, outside, True),
+            (f'{cd} && echo $(cd /tmp && {write}) && pwd', outside, temp, True),
+            (f'{cd} && echo $(cd /tmp && echo {sub})', outside, temp, True),
+            (f'{cd} && X={sub} && cd /tmp', outside, work, True),
+            (f'cd "$UNRESOLVED_DIR" && X={sub}', work, None, False),
+        ]
+        cases += [(cmd, outside, None, False) for cmd in uncertain]
+        for contextual in (False, True):
+            self.policy(delete_extra=[str(self.other('shared'))] if contextual else [])
+            for cmd, cwd, expected, known in cases:
+                with self.subTest(contextual=contextual, command=cmd, cwd=cwd):
+                    walked = shell.walk(cmd, str(cwd), contextual=contextual)
+                    writers = [(here, c.cwd_known) for c, here in walked if c.name == 'python3']
+                    self.assertEqual([flag for _, flag in writers], [known])
+                    if known:
+                        self.assertEqual(writers[0][0], str(expected))
+                    _, err, code = self.bash(cmd, cwd=cwd)
+                    self.assertEqual(code, 0 if expected == work else 2, err)
+                    if expected != work:
+                        self.assertIn('AK-seat-scope', err)
+                        if known:
+                            self.assertIn(str(expected), err)
+            for target, want in (('file.txt', 2), (work / 'file.txt', 0), (outside / 'file.txt', 2)):
+                cmd = f'{cd} || echo $(touch {shlex.quote(str(target))})'
+                with self.subTest(contextual=contextual, command=cmd):
+                    _, err, code = self.bash(cmd, cwd=outside)
+                    self.assertEqual(code, want, err)
+                    if want:
+                        self.assertIn('AK-seat-scope', err)
+            _, err, code = self.bash(f'ssh host {shlex.quote("echo " + sub)}', cwd=outside)
+            self.assertEqual(code, 0, err)
+            _, err, code = self.bash(f'ssh host "echo {sub}"', cwd=outside)
+            self.assertEqual(code, 2, err)
+            self.assertIn('AK-seat-scope', err)
+
+    def test_substitution_tokens_and_sibling_frames(self):
+        from agentkit import shell
+        tokens, bodies, heredocs = shell._lex('echo $(one)`two` > $(three); [[ $(four) ]]')
+        self.assertEqual([t.substitutions for t in tokens if t.substitutions],
+                         [('one', 'two'), ('three',), ('four',)])
+        self.assertEqual(bodies, ['one', 'two', 'three', 'four'])
+        self.assertEqual(heredocs, {})
+        cwd, temp = str(self.project.resolve()), str(Path('/tmp').resolve())
+        for contextual in (False, True):
+            cmd = 'echo $(pwd); cd /tmp && echo $(cd / && echo $(pwd))$(pwd) && pwd'
+            walked = shell.walk(cmd, cwd, contextual=contextual)
+            dirs = [(here, c.cwd_known) for c, here in walked if c.name == 'pwd']
+            self.assertEqual(dirs, [(temp, True), (cwd, True), ('/', True), (temp, True)])
+        # Adding a substitution cannot make a pipeline's cd affect the outer shell.
+        for contextual in (False, True):
+            for cmd in ('cd /tmp | echo $(pwd); pwd', 'true | cd /tmp; echo $(pwd); pwd',
+                        'cd /tmp |& echo $(pwd); pwd', 'cd /tmp & echo $(pwd); pwd'):
+                walked = shell.walk(cmd, cwd, contextual=contextual)
+                self.assertEqual([(here, c.cwd_known) for c, here in walked if c.name == 'pwd'],
+                                 [(cwd, False), (cwd, False)], cmd)
+        # A host's command prefix is applied only after its arguments expand.
+        pwd = shell.commands('X=outer echo $(pwd)')[-1]
+        self.assertEqual(shell.command_assignments(pwd), {})
+
+    def test_substitution_inherits_entry_variables_and_remote_context(self):
+        from agentkit import shell
+        for contextual in (False, True):
+            with self.subTest(contextual=contextual):
+                command = ('X=before; X=$(echo "$X"); X=after; '
+                           'env bash -c "echo $(echo $X)" $(X=inner; echo $X) $(echo $X)')
+                walked = shell.walk(command, str(self.project), contextual=contextual)
+                echoes = [(c.argv[1], c.cwd_known) for c, _ in walked if c.name == 'echo' and not c.opaque]
+                self.assertEqual(echoes, [('before', True), ('after', True), ('inner', True), ('after', True)])
+                remote = shell.walk("ssh host 'echo $(pwd)'", str(self.project), contextual=contextual)
+                self.assertEqual([(c.remote, c.cwd_known) for c, _ in remote if c.name == 'pwd'], [('host', False)])
+
+    def substitution_scope_modes(self):
+        from agentkit import seats
+        self.policy(governance_seat='control', scope_temp=[])
+        seats.admit('name:work', scope_=[str(self.project)])
+        self.start(seat_env='work')
+        for contextual in (False, True):
+            self.policy(delete_extra=[str(self.other('shared'))] if contextual else [])
+            yield contextual
+
+    def check_substitution_scope(self, command, cwd, allowed):
+        _, err, code = self.bash(command, cwd=cwd)
+        self.assertEqual(code, 0 if allowed else 2, err)
+        if not allowed:
+            self.assertIn('AK-seat-scope', err)
+
+    def test_substitution_forward_directory_flow(self):
+        from agentkit import shell
+        work, outside = self.project.resolve(), self.other('outside').resolve()
+        cd, write = f'cd {shlex.quote(str(work))}', 'X=$(touch marker)'
+        uncertain = (
+            f'test -f opt-in && {cd}; {write}', f'test -f opt-in && {cd}\n{write}',
+            f'test -f opt-in && {cd} && echo ok; {write}', f'test -f opt-in && {cd} && (true); {write}',
+            f'test -f opt-in && {cd}; ({write})', f'false || {cd} && {write}',
+            f'{cd} || {write}', f'{cd} | {write}', f'true | {cd} && {write}', f'{cd} & {write}',
+            f'if true; then {cd}; fi; {write}', f'if true; then {write}; {cd}; fi',
+            f'{cd} && if true; then {write}; else {cd}; fi', f'cd $(pwd) && {write}',
+        )
+        known = (
+            f'test -f opt-in && {cd} && {write}', f'{cd} && {write}; echo ok | cat',
+            f'{cd} && {write}; other_command || true', f'{cd} && {write}; if true; then :; fi',
+            f'{cd} && {write}; if true; then cd /tmp; fi', f'{cd} && {write}; cd /tmp | cat',
+            f'{cd} && (test -f opt-in && cd /tmp); {write}', f'if true; then :; fi; {cd} && {write}',
+            f'{cd} && PWD=/tmp {write}', f'{cd} && cd $(touch marker)',
+        )
+        for contextual in self.substitution_scope_modes():
+            for cwd in (outside, work):
+                for cmd in uncertain + known:
+                    with self.subTest(contextual=contextual, command=cmd, cwd=cwd):
+                        walked = shell.walk(cmd, str(cwd), contextual=contextual)
+                        writers = [(here, c.cwd_known) for c, here in walked if c.name == 'touch']
+                        self.assertEqual([flag for _, flag in writers], [cmd in known])
+                        if cmd in known:
+                            self.assertEqual(writers[0][0], str(work))
+                        self.check_substitution_scope(cmd, cwd, cmd in known)
+
+    def test_substitution_assignment_order(self):
+        from agentkit import builtin, shell
+        work, outside = self.project.resolve(), self.other('outside dir').resolve()
+        old, new = shlex.quote(str(work)), shlex.quote(str(outside))
+        sub = '$(touch "$D/a")'
+        for contextual in self.substitution_scope_modes():
+            for cmd, directory in (
+                    (f'D={old}\nD={new} X={sub}', outside),
+                    (f'D={old}; E={new} D="$E" X={sub}', outside),
+                    (f'D={new}; D={old} X={sub}', work),
+                    (f'D={old}; D={new} echo {sub}', work),
+                    (f'D={old}; export D={new} X={sub}', work),
+                    (f'D={new}; D={old} echo {sub}', outside),
+                    (f'D={new}; export D={old} X={sub}', outside)):
+                with self.subTest(contextual=contextual, command=cmd):
+                    walked = shell.walk(cmd, str(work), contextual=contextual)
+                    self.assertEqual([c.argv[1] for c, _ in walked if c.name == 'touch'], [str(directory / 'a')])
+                    guarded = [str(outside / 'a')]
+                    self.assertEqual(builtin.shell_touches(cmd, guarded, str(work)), guarded if directory == outside else [])
+                    self.check_substitution_scope(cmd, work, directory == work)
+            cmd = f'D={old}; A=$(echo "$D") D={new} B=$(echo "$D") D=$(echo "$D") C=$(echo "$D")'
+            walked = shell.walk(cmd, str(work), contextual=contextual)
+            self.assertEqual([c.argv[1] for c, _ in walked if c.name == 'echo'],
+                             [str(work), str(outside), str(outside), '$D'])
+
+    def test_substitution_conditional_and_pipeline_assignments(self):
+        from agentkit import builtin, shell
+        work, outside = self.project.resolve(), self.other('outside').resolve()
+        inside, old = shlex.quote(str(work)), shlex.quote(str(outside))
+        target, wrong = str(outside / 'a'), str(work / 'a')
+        for contextual in self.substitution_scope_modes():
+            for statement in (
+                    f'if false; then D={inside}; fi', f'if true; then :; elif true; then D={inside}; fi',
+                    f'if true; then :; else export D={inside}; fi', f'while false; do D={inside}; done',
+                    f'until true; do D={inside}; done', f'for i in a; do D={inside}; done',
+                    f'case x in y) D={inside};; esac', f'false && D={inside}', f'true || D={inside}',
+                    f'false && {{ :; D={inside}; }}', f'echo hi | {{ :; D={inside}; }}',
+                    f'{{ :; D={inside}; }} | cat', f'(echo hi) | D={inside}', f'echo hi | D={inside}',
+                    f'echo hi |& export D={inside}', f'D={inside} | cat'):
+                cmd = f'D={old}; {statement}; X=$(touch "$D/a")'
+                with self.subTest(contextual=contextual, command=cmd):
+                    walked = shell.walk(cmd, str(outside), contextual=contextual)
+                    writer, = [c for c, _ in walked if c.name == 'touch']
+                    self.assertIn(writer.argv[1], (target, '$D/a'))
+                    hits = builtin.shell_touches(cmd, [target, wrong], str(outside))
+                    self.assertNotIn(wrong, hits)
+                    if '|' in statement and '||' not in statement and '{' not in statement:
+                        self.assertEqual(hits, [target])
+                    self.check_substitution_scope(cmd, outside, False)
+            for prefix in (f'D={inside};', f'D={old}; false && D={old}; D={inside};'):
+                self.check_substitution_scope(prefix + ' X=$(touch "$D/a")', outside, True)
+            # Neither possible binding can be assumed, even in a writable cwd.
+            self.check_substitution_scope(f'D={inside}; true && D={old}; X=$(touch "$D/a")', work, False)
+            self.check_substitution_scope(f'D={inside}; for D in {old}; do :; done; X=$(touch "$D/a")', work, False)
+            for mode, allowed in (('r', True), ('w', False)):
+                cmd = f"""cd {inside} && PY=python3; $PY -c 'open("{target}", "{mode}")'"""
+                self.check_substitution_scope(cmd, work, allowed)
+
+    def test_substitution_background_lists(self):
+        from agentkit import builtin, shell
+        work, outside = self.project.resolve(), self.other('outside').resolve()
+        inside, old = shlex.quote(str(work)), shlex.quote(str(outside))
+        guarded = [str(outside / 'marker')]
+        for contextual in self.substitution_scope_modes():
+            for background in (f'cd {inside} && echo ok', f'cd {inside} && (echo ok)',
+                               f'cd {inside} && (echo ok) > report', f'cd {inside} && (echo ok) 2> report',
+                               f'cd {inside} && echo ok | cat', f'cd {inside} || echo failed',
+                               f'cd {inside} &&\necho ok', f'cd {inside} && echo $(pwd)'):
+                cmd = f'{background} & X=$(touch marker)'
+                with self.subTest(contextual=contextual, command=cmd):
+                    walked = shell.walk(cmd, str(outside), contextual=contextual)
+                    self.assertEqual([here for c, here in walked if c.name == 'touch' or
+                                      (c.original and c.original[0].startswith('X='))], [str(outside)] * 2)
+                    self.assertEqual(builtin.shell_touches(cmd, guarded, str(outside)), guarded)
+                    self.check_substitution_scope(cmd, outside, False)
+            for background in (f'D={inside}', f'D={inside} && echo ok', f'D={inside} && (echo ok)',
+                               f'if true; then D={inside}; fi'):
+                cmd = f'D={old}; {background} & X=$(touch "$D/marker")'
+                with self.subTest(contextual=contextual, command=cmd):
+                    self.assertEqual(builtin.shell_touches(cmd, guarded, str(work)), guarded)
+                    self.check_substitution_scope(cmd, work, False)
+            cmd = f'cd {inside} && (touch child) & X=$(touch marker)'
+            walked = shell.walk(cmd, str(outside), contextual=contextual)
+            self.assertEqual([(c.argv[1], here) for c, here in walked if c.name == 'touch'],
+                             [('child', str(work)), ('marker', str(outside))])
+
+    def test_substitution_python_imports_and_script_arguments(self):
+        from agentkit import shell
+        work = self.project.resolve()
+        log = work / 'log.txt'
+        read = 'import sys; print(open(sys.argv[1]).read())'
+        write = 'import sys; open(sys.argv[1], "w").write("x")'
+        for contextual in self.substitution_scope_modes():
+            for source, expected in (
+                    ('from subprocess import run; run(["touch","marker"])', None),
+                    ('import subprocess as sp; sp.call(["touch","marker"])', None),
+                    ('from os import system as run; run("touch marker")', None),
+                    ('from os import popen; popen("touch marker")', None),
+                    ('import os as o; o.execvp("tool", ["tool"])', None),
+                    ('from os import spawnv; spawnv(0, "tool", ["tool"])', None),
+                    ('from builtins import eval as evaluate; evaluate("call()")', None),
+                    ('exec("call()")', None), ('__import__("tool")', None),
+                    ('from importlib import import_module as load; load("tool")', None),
+                    ('from os import remove; remove("marker")', None),
+                    ('from shutil import copy as cp; cp("a", "marker")', None),
+                    ('from pathlib import Path as P; P("marker").touch()', None),
+                    (f'from pathlib import Path as P; P("{log}").write_text("ok")', [str(log)]),
+                    (f'from os import system, remove; remove("{log}")', [str(log)]),
+                    (f'import shutil as s; s.copy("a", "{log}")', [str(log)]),
+                    (f'from shutil import copy as cp; cp("a", "{log}")', [str(log)])):
+                cmd = f'cd /missing || X=$(python3 -c {shlex.quote(source)})'
+                with self.subTest(contextual=contextual, command=cmd):
+                    self.assertEqual(shell.python_absolute_targets(source), expected)
+                    self.check_substitution_scope(cmd, work, expected is not None)
+            for source, arg in ((read, './input.txt'), (write, './out.txt')):
+                for flag in ('-c ', '-c', '-uc '):
+                    cmd = f'cd /missing || X=$(python3 {flag}{shlex.quote(source)} {arg})'
+                    with self.subTest(contextual=contextual, command=cmd):
+                        walked = shell.walk(cmd, str(work), contextual=contextual)
+                        python, = [c for c, _ in walked if c.name == 'python3']
+                        self.assertEqual(shell.python_code(python), source)
+                        self.check_substitution_scope(cmd, work, source == read)
+
+    def test_substitution_unknown_write_targets_and_literal_scripts(self):
+        from agentkit import shell
+        work = self.project.resolve()
+        log = work / 'log.txt'
+        for contextual in self.substitution_scope_modes():
+            for script, allowed in (
+                    ('echo $(cat ./input.txt)', True), ('echo $(pwd)', True),
+                    ('printf "%s" $(pwd)', True), ('cat $(echo ./input.txt)', True),
+                    ('echo $(touch marker)', False), ('echo $(pwd) > ./out.txt', False),
+                    (f'echo $(pwd) > "{log}"', True), ('echo hi > "./report-$(date +%s).log"', False),
+                    ('touch "./report-$(date +%s).log"', False), ('echo hi > "out-$(date +%s)"', False),
+                    (f'touch "{work}/report-$(date +%s).log"', False), (f'touch "{log}"', True),
+                    (f"""python3 -c 'open("{log}","w"); open("marker","w")'""", False),
+                    (f"""python3 -c 'open("{log}","w"); open(target,"w")'""", False),
+                    (f"""python3 -c 'open("{log}","w"); open(path(),"w")'""", False),
+                    (f"""python3 -c 'open("{log}","w"); Path("{log}").rename("marker")'""", False),
+                    (f"""python3 -c 'open("{log}","w",encoding="utf8").write("ok")'""", True),
+                    (f"""python3 -c 'with open("{log}","w") as f: f.write("ok")'""", True),
+                    (f"""python3 -c 'open("{work.parent}/outside","w")'""", False),
+                    (f"""python3 -c 'open("{log}","w"); open("{work}/a","w")'""", True),
+                    ("""python3 -c 'print("ok")'""", True),
+                    ("bash -c 'cat ./input.txt'", True), ('eval "cat ./input.txt"', True),
+                    ("bash -c 'touch ./out.txt'", False), ('eval "touch ./out.txt"', False),
+                    ("bash -c 'cat ./input.txt' > ./out.txt", False)):
+                cmd = f'cd {work}/missing || X=$({script})'
+                with self.subTest(contextual=contextual, command=cmd):
+                    walked = shell.walk(cmd, str(work), contextual=contextual)
+                    self.assertFalse(walked[2][0].cwd_known)
+                    self.check_substitution_scope(cmd, work, allowed)
+
+    def test_substitution_deep_shell_commands_checked_once(self):
+        from agentkit import builtin, shell
+        outside = self.other('outside').resolve()
+        script = """bash -c 'echo $(bash -c "touch marker")'"""
+        for contextual in self.substitution_scope_modes():
+            for extra in range(3):
+                cmd = 'X=$(' + 'echo $(' * extra + script + ')' * (extra + 1)
+                push = cmd.replace('touch marker', 'git push')
+                with self.subTest(contextual=contextual, command=cmd):
+                    self.assertTrue(shell.pushes(push))
+                    pushed = shell.walk(push, str(outside), contextual=contextual)
+                    self.assertEqual(sum(shell.is_push(c) for c, _ in pushed), 1)
+                    walked = shell.walk(cmd, str(outside), contextual=contextual)
+                    self.assertEqual([here for c, here in walked if c.name == 'touch'], [str(outside)])
+                    guarded = [str(outside / 'marker')]
+                    self.assertEqual(builtin.shell_touches(cmd, guarded, str(outside)), guarded)
+                    self.check_substitution_scope(cmd, outside, False)
+                    self.check_substitution_scope(cmd, self.project, True)
+            for tail in ('echo $(touch marker)', 'bash -c "touch marker"', 'eval "touch marker"'):
+                cmd = 'X=$(' + 'echo $(' * 5 + tail + ')' * 6
+                with self.subTest(contextual=contextual, command=cmd):
+                    host = shell.walk(cmd, str(self.project), contextual=contextual)[-1][0]
+                    self.assertTrue(host.opaque and host.incomplete)
+                    self.assertFalse(host.parsed_script)
+                    self.check_substitution_scope(cmd, self.project, False)
+                    self.check_substitution_scope('cd /missing || ' + cmd, self.project, False)
+
     def test_scope_uses_shell_words_and_real_redirections(self):
         from agentkit import seats
         self.start()

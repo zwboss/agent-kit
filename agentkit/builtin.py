@@ -908,7 +908,7 @@ def scope_targets(c, here, *, extended=False):
     """(where a command certainly writes, the paths it names and may write), as the scope check sees it.
     agent-kit and agy-ask write only their own state, ssh only through a redirection here; codex-task writes
     where a work run is pointed (a read-only run, a review or a Gemini run writes nothing)."""
-    if extended and c.parsed_script and c.original[0] == c.argv[0]:
+    if c.parsed_script and c.original[0] == c.argv[0] and (extended or (c.frame and c.frame.in_substitution)):
         return shell.redirect_targets(c, here), []  # the script's commands are checked in their own shell
     if c.name in ('agent-kit', 'agy-ask', 'ssh') or c.name in (config.policy().get('remote_commands') or []):
         return shell.redirect_targets(c, here), []  # ssh and the like run their words over there; here only a redirection writes
@@ -1015,8 +1015,23 @@ def seat_scope(e, ctx):
         extended = bool(delete_roots) or extra_path_policies()
         session_artifacts = bool(_antigravity_session_ids(ctx))
         for c, here in shell.walk(tl.get('command', ''), shell_cwd(e), contextual=extended):
-            if c.remote or shell.simple_read_only(c, extra_reads()):
+            if c.remote:
                 continue  # a path on another machine is not in this machine's scope
+            if c.incomplete:
+                return t('rule.seat-scope-unknown')
+            if shell.simple_read_only(c, extra_reads()):
+                continue
+            if c.uncertain_expansion:
+                return t('rule.seat-scope-unknown')
+            # An uncertain host directory is only an estimate. Absolute targets
+            # remain checkable, but a substitution cannot rely on that estimate.
+            if not c.cwd_known and c.frame and c.frame.in_substitution:
+                if any(shell.SUBST in target for _, target in c.redirects):
+                    return t('rule.seat-scope-unknown')
+                if (any(shell.SUBST in word for word in c.argv) and
+                        not (c.name in shell.READ_COMMANDS and shell.read_only_arguments(c))):
+                    return t('rule.seat-scope-unknown')
+                here = shell.ShellPath(here, None, cwd_known=False)
             can_artifact = session_artifacts and _shell_allows_artifact_file(c, here)
             # Preserve directory syntax per operand before absolute() drops trailing slashes.
             dir_marked = set()
@@ -1035,6 +1050,8 @@ def seat_scope(e, ctx):
                 named = []
                 outside += [p for path in deletes for p in (path, *shell.glob_paths(path))
                             if not shell_writable(p) and not removable(p)]
+            if any(not getattr(path, 'cwd_known', True) for path in sure + named):
+                return t('rule.seat-scope-unknown')
             outside += [p for path in sure for p in (path, *shell.glob_paths(path)) if p and not shell_writable(p)]
             outside += [p for path in named for p in (path, *shell.glob_paths(path))
                         if p and not shell_writable(p) and not scoped(p, inputs)]

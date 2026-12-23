@@ -26,8 +26,13 @@ DATA_READERS = {'cat', 'tee'}  # a here-document they are given is text they cop
 
 class ShellFrame:
     """A shell's directory and variables are inherited at entry."""
-    def __init__(self, parent=None, caller=None, unknown=False):
+    def __init__(self, parent=None, caller=None, unknown=False, substitution=False, assignment=None):
         self.parent, self.caller, self.unknown = parent, caller, unknown
+        self.substitution = substitution
+        self.assignment = assignment
+        self.background_cd = False
+        outer = caller.frame if caller else parent
+        self.in_substitution = substitution or bool(outer and outer.in_substitution)
 
 
 class Cmd:
@@ -41,6 +46,10 @@ class Cmd:
         self.cwd_known = True
         self.frame = None
         self.parsed_script = False
+        self.incomplete = False
+        self.conditional = False
+        self.in_pipeline = False
+        self.uncertain_expansion = False
 
     def code_text_without_bodies(self):
         return self.raw.removesuffix(' ' + ' '.join(self.bodies)) if self.bodies else self.raw
@@ -94,10 +103,11 @@ class ShellWord(str):
 
 class ShellPath(str):
     """A literal path and its optional shell expansion pattern."""
-    def __new__(cls, text, pattern, entry=None):
+    def __new__(cls, text, pattern, entry=None, *, cwd_known=True):
         path = super().__new__(cls, text)
         path.pattern = pattern
         path.entry = entry if entry is not None else text
+        path.cwd_known = cwd_known and getattr(text, 'cwd_known', True)
         return path
 
 
@@ -106,6 +116,7 @@ class Token(NamedTuple):
     start: int
     end: int
     operator: bool = False
+    substitutions: tuple = ()
 
 
 def _parenthesized(text, start):
@@ -141,8 +152,9 @@ def _substitution(text, i, quote):
     return None
 
 
-def _word(text, i, substitutions, *, delimiter=False):
+def _word(text, i, *, delimiter=False):
     value, quoted, start, quote, process = [], [], i, '', False
+    substitutions = []
 
     def add(part, protected):
         value.append(part)
@@ -182,7 +194,8 @@ def _word(text, i, substitutions, *, delimiter=False):
     if quote or i == start:
         raise ValueError('unclosed quote')
     decoded = ''.join(value)
-    return Token(ShellWord(decoded, tuple(quoted), process=process and decoded == SUBST), start, i)
+    word = ShellWord(decoded, tuple(quoted), process=process and decoded == SUBST)
+    return Token(word, start, i, substitutions=tuple(substitutions))
 
 
 def _arithmetic_substitutions(text, substitutions):
@@ -201,14 +214,15 @@ def _arithmetic_substitutions(text, substitutions):
         i = end
 
 
-def _expression(text, i, substitutions):
+def _expression(text, i):
     """A conditional or arithmetic command at the start of a simple command."""
+    substitutions = []
     if text.startswith('((', i):
         group = _parenthesized(text, i)
         if group and group[1].startswith('(') and group[1].endswith(')'):
             end, body = group
             _arithmetic_substitutions(body, substitutions)
-            return Token('((', i, end)
+            return Token('((', i, end, substitutions=tuple(substitutions))
     elif text.startswith('[[', i) and text[i + 2:i + 3] in (' ', '\t', '\n', '\r'):
         pos = i + 2
         while pos < len(text):
@@ -219,9 +233,10 @@ def _expression(text, i, substitutions):
             if text[pos] in ' \t\n\r' or (text[pos] in '();<>|&' and text[pos:pos + 2] not in ('<(', '>(')):
                 pos += 1
                 continue
-            part = _word(text, pos, substitutions)
+            part = _word(text, pos)
+            substitutions.extend(part.substitutions)
             if text[pos:part.end] == ']]':
-                return Token('[[', i, part.end)
+                return Token('[[', i, part.end, substitutions=tuple(substitutions))
             pos = part.end
         raise ValueError('unclosed conditional')
     return None
@@ -245,12 +260,13 @@ def _lex(text):
         op = OPERATOR.match(text, i)
         previous = tokens[-1] if tokens else None
         delimiter = previous and previous.operator and previous.value in HEREDOC_OPS
-        token = _expression(text, i, substitutions) if command_start and not redirect_operand else None
+        token = _expression(text, i) if command_start and not redirect_operand else None
         if token is None:
             if op and (delimiter or text[i:i + 2] not in ('<(', '>(')):
                 token = Token(op[0], i, op.end(), True)
             else:
-                token = _word(text, i, substitutions, delimiter=delimiter)
+                token = _word(text, i, delimiter=delimiter)
+        substitutions.extend(token.substitutions)
         if token.operator:
             redirect_operand = token.value in REDIRECTS
             if not redirect_operand:
@@ -349,17 +365,107 @@ def shell_script_arg(c):
     return c.argv[index] if index is not None else None
 
 
+DIRECTORY_COMMANDS = {'cd', 'pushd', 'popd'}
+CONTROL_START = {'if', 'while', 'until', 'for', 'case'}
+
+
+def _control_words(c):
+    for word in c.original:
+        if word not in KEYWORDS and word not in CONTROL_START:
+            break
+        yield word
+
+
+def _background_lists(parent, steps, flows):
+    """An ampersand backgrounds a complete AND-OR list, including child groups."""
+    start, blocks, result = 0, [], []
+    for c, sep in steps:
+        if isinstance(c, Cmd):
+            for word in _control_words(c):
+                if word in CONTROL_START or word == '{':
+                    blocks.append(start)
+                    start = len(result)
+                elif word in ('fi', 'done', 'esac', '}') and blocks:
+                    start = blocks.pop()
+        result.append((c, sep))
+        if sep == '&':
+            child = ShellFrame(parent=parent)
+            child.background_cd = isinstance(c, Cmd) and c.name in DIRECTORY_COMMANDS
+            flows[child] = result[start:]
+            for item, _ in flows[child]:
+                if isinstance(item, ShellFrame):
+                    item.parent = child
+                else:
+                    item.frame = child
+            result[start:] = [(child, '&')]
+        if sep not in ('&&', '||', '|', '|&') and sep not in REDIRECTS:
+            start = len(result)
+    flows[parent] = result
+
+
+def _directory_flow(steps):
+    """Mark uncertain entries within one shell. A parenthesized group is one step in its parent."""
+    # A branch or loop can take another path through the entire construct.
+    # Locate the first such construct that can change this shell's directory.
+    blocks, braces = [], []
+    uncertain_from = len(steps)
+    previous = ''
+    for index, (c, sep) in enumerate(steps):
+        if isinstance(c, ShellFrame):
+            previous = sep
+            continue
+        for keyword in _control_words(c):
+            if keyword in CONTROL_START:
+                blocks.append(index)
+            elif keyword in ('fi', 'done', 'esac') and blocks:
+                blocks.pop()
+            elif keyword == '{':
+                braces.append((index, previous in ('&&', '||', '|', '|&')))
+            elif keyword == '}' and braces:
+                start, _ = braces.pop()
+                if sep in ('|', '|&'):
+                    for member, _ in steps[start:index]:
+                        if isinstance(member, Cmd):
+                            member.conditional = True
+        c.conditional = bool(blocks) or any(guarded for _, guarded in braces) or previous in ('&&', '||')
+        c.in_pipeline = previous in ('|', '|&') or sep in ('|', '|&')
+        previous = sep
+        if c.name in DIRECTORY_COMMANDS and blocks:
+            uncertain_from = min(uncertain_from, blocks[0])
+
+    previous, guarded, known = '', False, True
+    for index, (c, sep) in enumerate(steps):
+        known = known and index < uncertain_from
+        if isinstance(c, ShellFrame):
+            c.unknown = not known
+            if c.background_cd:
+                known = False  # retain the conservative boundary after a trailing cd &
+        else:
+            c.cwd_known = known
+            if c.name in DIRECTORY_COMMANDS:
+                if c.piped_input or previous in ('||', '|', '|&', '&') or sep in ('||', '|', '|&', '&'):
+                    known = False
+                if previous == '&&':
+                    guarded = True
+        # Only another && successor implies that the guarded cd actually ran.
+        if guarded and sep != '&&':
+            known = False
+        previous = sep
+
+
 def commands(cmd, depth=0, *, piped_input=False, descend=True, frame=None):
     """[Cmd] for a command line; bash -c scripts and eval add the commands they run."""
     text = cmd or ''
     try:
-        tokens, substitutions, bodies = _lex(text)
+        tokens, _, bodies = _lex(text)
     except ValueError:
         c = Cmd(text.split(), [], ';', text, opaque=True)
         c.frame = frame
         return [c]
     frame = current = frame or ShellFrame()
+    flows = {current: []}
     out, argv, redirects, extra = [], [], [], []
+    substitutions, pending = [], []
     previous_word = None
     i = 0
 
@@ -372,12 +478,16 @@ def commands(cmd, depth=0, *, piped_input=False, descend=True, frame=None):
             c.pipe_source = source
             c.frame = current
             out.append(c)
+            flows[current].append((c, sep))
+            substitutions.extend((c, index, body) for index, body in pending)
+            pending.clear()
 
     while i < len(tokens):
         token = tokens[i]
         tok = token.value
         if not token.operator:
             argv.append(tok)
+            pending.extend((len(argv) - 1, body) for body in token.substitutions)
             previous_word = token
         elif tok in REDIRECTS:
             fd = ''
@@ -387,6 +497,7 @@ def commands(cmd, depth=0, *, piped_input=False, descend=True, frame=None):
                 fd = argv.pop()
             target = tokens[i + 1] if i + 1 < len(tokens) else None
             if target and not target.operator:
+                pending.extend((None, body) for body in target.substitutions)
                 i += 1
             redirects.append((fd + tok, target.value if target and not target.operator else ''))
             if token.start in bodies:
@@ -396,22 +507,38 @@ def commands(cmd, depth=0, *, piped_input=False, descend=True, frame=None):
             flush(';' if tok == '\n' else tok)
             if tok == '(':
                 current = ShellFrame(parent=current)
+                flows[current] = []
             elif tok == ')' and current is not frame:
+                following = tokens[i + 1] if i + 1 < len(tokens) else None
+                sep = following.value if following and following.operator else ';'
+                if (following and following.value.isdigit() and i + 2 < len(tokens)
+                        and following.end == tokens[i + 2].start and tokens[i + 2].operator
+                        and tokens[i + 2].value in REDIRECTS):
+                    sep = tokens[i + 2].value
+                flows[current.parent].append((current, sep))
                 current = current.parent
             argv, redirects, extra = [], [], []
             previous_word = None
         i += 1
     flush(';')
-    if any(c.name in ('cd', 'pushd', 'popd') for c in out) and (
-            any(t.operator and t.value in ('|', '|&', '&', '||') for t in tokens) or
-            any(c.original and c.original[0] in {'if', 'then', 'else', 'elif', 'while', 'until', 'for', 'case'}
-                for c in out)):
+    for parent, steps in list(flows.items()):
+        if any(sep == '&' for _, sep in steps):
+            _background_lists(parent, steps, flows)
+    for steps in flows.values():
+        _directory_flow(steps)
+    if descend and depth >= 6:
+        for host, _, _ in substitutions:
+            host.incomplete = host.opaque = True
         for c in out:
-            c.cwd_known = False
-    if descend and depth < 3:
-        for body in substitutions:
-            out += commands(body, depth + 1, frame=ShellFrame(unknown=True))
-        for c in list(out):
+            if (shell_script_arg(c) is not None or (c.name in SHELLS and any(c.stdin_scripts()))
+                    or (c.name == 'eval' and len(c.argv) > 1)):
+                c.incomplete = c.opaque = True
+    elif descend:
+        hosts = list(out)
+        for host, index, body in substitutions:
+            child = ShellFrame(caller=host, substitution=True, assignment=index if not host.argv else None)
+            out += commands(body, depth + 1, frame=child)
+        for c in hosts:
             if c.name in SHELLS:
                 index = _shell_script_index(c)
                 if index is not None:
@@ -424,8 +551,9 @@ def commands(cmd, depth=0, *, piped_input=False, descend=True, frame=None):
                     for body in c.stdin_scripts():
                         out += commands(body, depth + 1, frame=ShellFrame(caller=c))
             elif c.name == 'eval' and len(c.argv) > 1:
-                out += commands(' '.join(c.argv[1:]), depth + 1, piped_input=has_stdin_source(c),
-                                frame=ShellFrame(caller=c))
+                script = ' '.join(c.argv[1:])
+                c.parsed_script = '$' not in script and not c.opaque
+                out += commands(script, depth + 1, piped_input=has_stdin_source(c), frame=ShellFrame(caller=c))
             elif c.name == 'ssh':
                 remote = ssh_command(c.argv)
                 if remote:
@@ -690,6 +818,11 @@ def simple_read_only(c, extra=()):
         return False
     if any(redirects_to_file(op, target) for op, target in c.redirects):
         return False
+    return read_only_arguments(c, extra)
+
+
+def read_only_arguments(c, extra=()):
+    """Check only the command and its arguments, excluding redirects and substitutions."""
     w = c.argv
     if not w:
         return True
@@ -1173,7 +1306,8 @@ def command_assignments(command):
     frame = command.frame
     while frame:
         if frame.caller:
-            frames.append(frame.caller)
+            if not frame.substitution:  # prefix assignments apply after argument expansion
+                frames.append(frame.caller)
             frame = frame.caller.frame
         else:
             frame = frame.parent
@@ -1363,14 +1497,23 @@ def recursive_follows_links(c):
 VARIABLE = re.compile(r'\$\{([^}]+)\}|\$(\w+)', re.ASCII)
 
 
+class ConditionalValue(NamedTuple):
+    """An uncertain binding, optionally with a single possible nonempty value."""
+    candidate: str = ''
+
+
 def expand_variables(word, env):
+    def binding(m):
+        value = env.get(m[1] or m[2])
+        return None if isinstance(value, ConditionalValue) else value
+
     if not isinstance(word, ShellWord):
-        return VARIABLE.sub(lambda m: env.get(m[1] or m[2], m[0]), word)
+        return VARIABLE.sub(lambda m: m[0] if (value := binding(m)) is None else value, word)
     if '$' not in word:
         return word
     parts, quoted, start = [], [], 0
     for m in VARIABLE.finditer(word):
-        value = env.get(m[1] or m[2])
+        value = binding(m)
         if value is None:
             continue
         parts.extend((word[start:m.start()], value))
@@ -1458,6 +1601,8 @@ def absolute(p, cwd=''):
     base = cwd or os.getcwd()
     path = p if os.path.isabs(p) else os.path.join(base, p)
     full = resolve_path(path)
+    if not getattr(base, 'cwd_known', True) and not os.path.isabs(p):
+        return ShellPath(full, None, cwd_known=False)
     if not isinstance(p, ShellWord):
         return full
     magic = p.first_glob()
@@ -1481,8 +1626,10 @@ def logical_cd(c, state):
     """Use the logical PWD for a plain cd, retaining the prior estimate if cd is ambiguous."""
     if c.name in ('eval', 'source', '.', 'set', 'setopt', 'unsetopt') or 'PWD' in state.env:
         return state._replace(known=False)
-    if c.name not in ('cd', 'pushd', 'popd'):
+    if c.name not in DIRECTORY_COMMANDS:
         return state
+    if c.piped_input or c.sep in ('|', '|&', '&'):
+        return state._replace(known=False)
     if c.name != 'cd' or c.opaque or c.original[0] != 'cd' or len(c.argv) != 2:
         return state._replace(known=False)
     word = c.argv[1]
@@ -1505,15 +1652,23 @@ def walk(cmd, cwd='', *, contextual=False):
     out = []
     base = cwd or os.getcwd()
     state = initial = ShellState(base, base, True, '', {})
-    frames, entered = {}, {}
+    frames, entered, assignment_env = {}, {}, {}
+    parsed = commands(cmd)
+    # Substitutions are visited after their hosts. Even the basic walk needs entry
+    # snapshots for them and for any enclosing shell scripts or groups.
+    track_frames = contextual or any(c.frame and (c.frame.in_substitution or c.frame.parent) for c in parsed)
 
     def frame_state(frame):
         if frame not in frames:
             if frame and frame.parent:
                 parent = frame_state(frame.parent)
+                parent = parent._replace(known=parent.known and not frame.unknown)
             elif frame and frame.caller:
                 parent = entered[frame.caller]
-                if frame.caller.name in SHELLS:
+                if frame.substitution:
+                    env = assignment_env.get((frame.caller, frame.assignment), parent.env)
+                    parent = parent._replace(known=parent.known and not frame.unknown, env=env)
+                elif frame.caller.name in SHELLS:
                     # Assignments in the calling shell may not be exported to a new shell.
                     known = (parent.known and not frame.unknown and
                              frame.caller.original[0] == frame.caller.argv[0] and 'PWD' not in parent.env)
@@ -1524,36 +1679,75 @@ def walk(cmd, cwd='', *, contextual=False):
             frames[frame] = parent._replace(env=parent.env.copy())
         return frames[frame]
 
-    for c in commands(cmd):
-        if contextual:
+    for c in parsed:
+        if track_frames:
             state = frame_state(c.frame)
             state = state._replace(known=state.known and c.cwd_known)
+            c.cwd_known = state.known
+            entered[c] = state._replace(env=state.env.copy())
         here, _, _, last, env = state
+
+        def uncertain(text):
+            return any(isinstance(env.get(m[1] or m[2]), ConditionalValue) for m in VARIABLE.finditer(text))
 
         def put(text):
             return expand_variables(text, env)
 
+        # If an unset interpreter variable would leave only a flag as the
+        # command, check the sole possible interpreter. Never guess a path.
+        if len(c.argv) > 1 and c.argv[1].startswith('-') and (match := VARIABLE.fullmatch(c.argv[0])):
+            value = env.get(match[1] or match[2])
+            if isinstance(value, ConditionalValue) and re.fullmatch(r'python[\d.]*', os.path.basename(value.candidate)):
+                c.argv[0] = value.candidate
+        c.uncertain_expansion = any(uncertain(a) for a in c.argv) or any(uncertain(t) for _, t in c.redirects)
         c.argv, c.raw = [put(a) for a in c.argv], put(c.raw)  # OUT=/somewhere; tool --to $OUT/x writes there
         c.redirects = [(op, put(target)) for op, target in c.redirects]
         c.bodies = [put(body) for body in c.bodies]
-        sets = c.raw.split() if not c.argv and re.fullmatch(r'(?:\w+=\S*\s*)+', c.raw.strip()) else \
-            [a for a in c.argv[1:] if '=' in a] if c.name == 'export' else []
-        for w in sets:
+        # Pure assignments expand left to right. Export arguments and command
+        # arguments have already expanded against the entry environment.
+        assignments = c.argv[1:] if c.name == 'export' else ()
+        if not c.argv and all(w in KEYWORDS or re.match(r'[A-Za-z_]\w*=', w) for w in c.original):
+            assignments = c.original
+        # Pipeline stages have their own environments. A conditional assignment
+        # is visible to later words in the same command, but may never run.
+        if c.in_pipeline or c.conditional:
+            env = env.copy()
+        changed = set()
+        for index, w in enumerate(assignments):
+            if not re.match(r'[A-Za-z_]\w*=', w):
+                continue
+            if not c.argv:
+                if SUBST in w:
+                    assignment_env[c, index] = env.copy()
+                w = put(w)
             name, _, value = w.partition('=')
-            if '$' in value or SUBST in value:
+            changed.add(name)
+            if uncertain(value):
+                env[name] = ConditionalValue()
+            elif '$' in value or SUBST in value:
                 env.pop(name, None)  # set from something this cannot read: unknown from here on
             else:
                 env[name] = value
+        if c.conditional and not c.in_pipeline:
+            for name in changed:
+                value = env.get(name)
+                if value != state.env.get(name) or value is None:
+                    unbound = name not in state.env and name not in os.environ
+                    candidate = value if unbound and isinstance(value, str) else ''
+                    state.env[name] = ConditionalValue(candidate)
+        if c.original[:1] == ['for'] and len(c.original) > 1:
+            state.env[c.original[1]] = ConditionalValue()
         out.append((c, here))
-        if contextual:
-            c.cwd_known = state.known
-            entered[c] = state._replace(env=env.copy())
+        if track_frames:
             state = logical_cd(c, state)
-        elif c.name in ('cd', 'pushd') and c.sep in (';', '&&', '\n') and len(c.argv) > 1 and not c.argv[1].startswith('-'):
-            here = absolute(last if c.argv[1] == '$_' and last else c.argv[1], here) or here
+        # Keep the basic walk's best estimate (including pushd and $_) when
+        # logical_cd cannot establish a directory. It remains untrusted.
+        if not contextual and (not track_frames or not state.known) and c.name in ('cd', 'pushd'):
+            if not c.piped_input and c.sep in (';', '&&', '\n') and len(c.argv) > 1 and not c.argv[1].startswith('-'):
+                here = absolute(last if c.argv[1] == '$_' and last else c.argv[1], here) or here
             state = state._replace(here=here)
         state = state._replace(last=c.argv[-1] if c.argv else last)
-        if contextual:
+        if track_frames:
             frames[c.frame] = state
     return out
 
@@ -1835,6 +2029,9 @@ def touched(c, cwd='', *, extended=False):
     changes, where an inline script runs. The second: every path named by a program whose arguments are not
     known, which may just as well be its input."""
     redirected = redirect_targets(c, cwd)
+    if not getattr(cwd, 'cwd_known', True) and (code := python_code(c)) is not None:
+        targets = python_absolute_targets(code)
+        return (targets if targets is not None else [cwd]) + redirected, []
     if python_reads_only(c) or all(re.fullmatch(r'\w+=.*', a) for a in c.argv) or c.name in ('export', 'local', 'declare',
                                                                                             'readonly', 'unset'):
         return redirected, []  # reading code, a variable assignment: nothing written but by redirection
@@ -2016,8 +2213,14 @@ def python_code(c):
     script (`python3 -`, `python3 -I -`, `python3 <<EOF`); else None."""
     if not re.fullmatch(r'python[\d.]*', c.name):
         return None
-    if '-c' in c.argv:
-        return ' '.join(c.argv[c.argv.index('-c') + 1:])
+    options = iter(c.argv[1:])
+    for arg in options:
+        if arg in ('-', '--') or not arg.startswith('-') or arg.startswith('-m'):
+            break
+        if arg in ('-W', '-X', '--check-hash-based-pycs'):
+            next(options, None)
+        elif match := re.match(r'^-[bBdEiIOPqRsSuvVx]*c', arg):
+            return arg[match.end():] or next(options, '')
     rest = [a for a in c.argv[1:] if a != '-']
     inputs = list(c.stdin_scripts())
     if inputs and all(a.startswith('-') and a != '-m' for a in rest):
@@ -2056,6 +2259,99 @@ def literal_paths(code):
         return "Path('~/" + '/'.join(x.strip('/') for x in parts) + "')"
     code = HOME_PATH.sub(joined, code)
     return EXPANDED_PATH.sub(lambda m: m.group(1), EXPANDED.sub(lambda m: m.group(1), code))
+
+
+def python_absolute_targets(code):
+    """With no trusted cwd, require every detected write to name a literal absolute path.
+    Return None on uncertainty, including a single unresolved write among known ones."""
+    import ast
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+    aliases = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        for alias in node.names:
+            if isinstance(node, ast.ImportFrom):
+                if alias.name == '*' or node.level:
+                    return None
+                local, full = alias.asname or alias.name, node.module + '.' + alias.name
+            else:
+                local = alias.asname or alias.name.split('.')[0]
+                full = alias.name if alias.asname else local
+            if aliases.setdefault(local, full) != full:
+                return None  # different bindings in separate branches or scopes
+
+    def qualified(node):
+        parts = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            parts.append(aliases.get(node.id, node.id))
+        return '.'.join(reversed(parts))
+
+    def literal(node):
+        return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+    def is_open(node):
+        return isinstance(node, ast.Call) and qualified(node.func).split('.')[-1] == 'open'
+
+    handles = {item.optional_vars.id for item in ast.walk(tree) if isinstance(item, ast.withitem)
+               and isinstance(item.optional_vars, ast.Name) and is_open(item.context_expr)}
+    targets = []
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
+            continue
+        func, args = call.func, call.args
+        full = qualified(func)
+        module, _, name = full.rpartition('.')
+        if (full.startswith(('subprocess.', 'importlib.', 'os.exec', 'os.spawn', 'os.posix_spawn', 'runpy.'))
+                or full in ('os.system', 'os.popen', 'os.startfile', 'os.fork')
+                or name in ('exec', 'eval', '__import__')):
+            return None
+        owner = func.value if isinstance(func, ast.Attribute) else None
+        path_method = isinstance(owner, ast.Call) and qualified(owner.func) in ('Path', 'pathlib.Path')
+        if name == 'open':
+            if not path_method and full not in ('open', 'io.open', 'builtins.open'):
+                return None
+            pos = 0 if path_method else 1
+            mode = next((kw.value for kw in call.keywords if kw.arg == 'mode'),
+                        args[pos] if len(args) > pos else None)
+            if any(kw.arg is None for kw in call.keywords) or any(isinstance(a, ast.Starred) for a in args):
+                return None
+            if mode is None or literal(mode) in ('r', 'rt', 'rb'):
+                continue
+            paths = owner.args if path_method else [args[0] if args else next(
+                (kw.value for kw in call.keywords if kw.arg == 'file'), None)]
+        elif path_method and name in ('write_text', 'write_bytes', 'touch', 'mkdir', 'unlink', 'rmdir'):
+            paths = owner.args
+        elif name in ('rename', 'move') or (name == 'replace' and (path_method or module == 'os')):
+            paths = owner.args + args[:1] if path_method else args[:2]
+            if len(paths) != 2:
+                return None
+        elif name in ('remove', 'unlink', 'rmdir', 'rmtree', 'mkdir', 'makedirs', 'save', 'savefig',
+                      'savez', 'savez_compressed', 'to_csv', 'to_parquet', 'to_json', 'to_excel', 'to_hdf', 'to_sql'):
+            paths = args[:1]
+        elif name in ('copy', 'copy2', 'copyfile', 'copytree', 'copymode', 'copystat') and module == 'shutil':
+            paths = args[1:2]
+        elif name in ('write', 'writelines') and (is_open(owner) or getattr(owner, 'id', '') in handles):
+            continue  # ast.walk also checks the open call itself
+        elif PY_WRITES.search((full if module else '.' + name) + '('):
+            return None
+        else:
+            continue
+        if not paths or (path_method and len(owner.args) != 1):
+            return None
+        for arg in paths:
+            path = literal(arg)
+            if not path or not os.path.isabs(path) or '\0' in path:
+                return None
+            targets.append(ShellPath(resolve_path(path), None))
+    return targets
 
 
 def python_targets(c, cwd):

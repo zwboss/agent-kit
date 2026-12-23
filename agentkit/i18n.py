@@ -615,6 +615,8 @@ M = {
                      '{old} is now {new}: its registration, memory, to-dos, notices, sessions, inbox items, policy permissions, background log and journal moved with it.'),
     'seat.rename-left': ('外部登记表还写着旧名字，请把 {files} 里的 "{old}" 改成 "{new}"；启动它的脚本（窗口名、会话文件）和规则脚本里的名字也要一起改。',
                          'The imported registry still names the old one: change "{old}" to "{new}" in {files}; so must the launcher (window name, session files) and any rule script naming it.'),
+    'rule.seat-scope-unknown': ('无法确认命令的写入范围。请简化嵌套命令，或使用本窗口范围内的绝对路径。',
+                                'Cannot verify where the command writes. Simplify nested commands or use an absolute path inside this window’s scope.'),
     'rule.readonly-scope': ('只读窗口（标签 readonly）', 'a read-only window (tag readonly)'),
     # journal
     'journal.title': ('# 工作日志 {day}', '# Work log {day}'),
