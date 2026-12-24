@@ -90,8 +90,28 @@ def _steps(lines):
             yield d
 
 
-def user_input_tail(transcript):
-    """Return (latest user step id, tail contains only other steps) from the same read."""
+def _user_input_text(content):
+    """Collect text blocks without letting a missing value hide the rest of the request."""
+    if isinstance(content, dict):
+        content = [content]
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if not isinstance(block, dict) or block.get('type') not in (None, 'text', 'input_text', 'output_text'):
+                continue
+            for key in ('text', 'content'):
+                value = block.get(key)
+                if isinstance(value, str) and value:
+                    parts.append(value)
+                    break
+        content = '\n'.join(parts)
+    text = content.strip() if isinstance(content, str) else ''
+    wrapped = re.fullmatch(r'<USER_REQUEST>(.*)</USER_REQUEST>', text, re.S)
+    return wrapped.group(1).strip() if wrapped else text
+
+
+def user_input_tail_with_text(transcript):
+    """Read the latest user step id, its text and the other-steps flag together."""
     has_steps = False
     for step in _steps(reversed(tail_lines(transcript, 200_000))):
         kind = step.get('type')
@@ -102,9 +122,21 @@ def user_input_tail(transcript):
             idx, alt_idx, created = (str(step[k]).strip() if step.get(k) is not None else ''
                                      for k in ('step_index', 'stepIndex', 'created_at'))
             idx = idx or alt_idx
-            return (f'{idx}:{created}' if idx and created else idx or created), False
+            step_id = f'{idx}:{created}' if idx and created else idx or created
+            return step_id, _user_input_text(step.get('content') or step.get('text')), False
         has_steps = True
-    return '', has_steps
+    return '', '', has_steps
+
+
+def user_input_tail(transcript):
+    """Return (latest user step id, tail contains only other steps) from the same read."""
+    step_id, _, only_other_steps = user_input_tail_with_text(transcript)
+    return step_id, only_other_steps
+
+
+def last_user_input_step_and_text(transcript):
+    """Return the latest USER_INPUT id and its text, without the harness request wrapper."""
+    return user_input_tail_with_text(transcript)[:2]
 
 
 def last_user_input_step(transcript):

@@ -769,14 +769,17 @@ class Adapters(Home):
                         self.assertNotIn('AskUserQuestion', message)
 
     def test_antigravity_last_user_input_step(self):
-        from agentkit.adapters.antigravity import last_user_input_step
+        from agentkit.adapters.antigravity import last_user_input_step, last_user_input_step_and_text, user_input_tail
 
         tr = self.tmp / 'transcript.jsonl'
         for path in ('', tr, self.tmp):
             self.assertEqual(last_user_input_step(path), '')
+            self.assertEqual(last_user_input_step_and_text(path), ('', ''))
         for text in ('', 'broken\n[]\nnull\n', '{"type":"GENERIC"}\n'):
             tr.write_text(text)
             self.assertEqual(last_user_input_step(tr), '')
+            self.assertEqual(last_user_input_step_and_text(tr), ('', ''))
+            self.assertEqual(user_input_tail(tr), ('', 'GENERIC' in text))
         for fields, expected in (
                 (dict(step_index=0, stepIndex=1, created_at='first'), '0:first'),
                 (dict(stepIndex=0, created_at='second'), '0:second'),
@@ -790,6 +793,108 @@ class Adapters(Home):
                 f.write(json.dumps(dict(type='USER_INPUT', **fields)) + '\n')
                 f.write('{"type":"PLANNER_RESPONSE"}\nbroken\n')
             self.assertEqual(last_user_input_step(tr), expected)
+            self.assertEqual(last_user_input_step_and_text(tr), (expected, ''))
+            self.assertEqual(user_input_tail(tr), (expected, False))
+
+    def test_antigravity_user_input_text_belongs_to_latest_step(self):
+        from agentkit.adapters.antigravity import last_user_input_step_and_text
+
+        tr = self.tmp / 'transcript.jsonl'
+        for content, expected in (
+                ('  Check again  ', 'Check again'), ('<USER_REQUEST>Check</USER_REQUEST>', 'Check'),
+                ([{'type': 'input_text', 'text': 'Next request'}], 'Next request'),
+                ([{'type': 'text', 'text': 'Next request'}, {'text': None}], 'Next request'),
+                ([None, {'content': '<USER_REQUEST> First'}, {'type': 'image', 'text': 'ignore'},
+                  {'type': 'input_text', 'text': None, 'content': 'Second </USER_REQUEST>'}], 'First\nSecond'),
+                ([{'type': 'text', 'text': 'Check'}], 'Check'), (None, ''), ('', ''), ([{'text': None}], '')):
+            with self.subTest(content=content):
+                tr.write_text('{"type":"USER_INPUT","step_index":9,"content":"Earlier"}\n'
+                              + json.dumps(dict(type='USER_INPUT', stepIndex=0, created_at='later', content=content))
+                              + '\n{"type":"SYSTEM_MESSAGE","content":"Timer fired"}\n')
+                self.assertEqual(last_user_input_step_and_text(tr), ('0:later', expected))
+
+    def test_antigravity_ended_wakeup_cannot_confirm_the_next_turn(self):
+        from agentkit import session
+
+        for sid, invocation in (('normal', 0), ('leftover', 0), ('expired', 0), ('mid-turn', 1)):
+            with self.subTest(sid=sid, invocation=invocation):
+                tr = self.tmp / f'{sid}.jsonl'
+                tr.write_text('{"type":"SYSTEM_MESSAGE","content":"Timer fired"}\n')
+                payload = dict(hookEventName='PreInvocation', conversationId=sid, cwd=str(self.project),
+                               lastUserInput='First request', invocationNum=0, transcriptPath=str(tr))
+                state = session.load(sid)
+                state['last_user_input'] = payload['lastUserInput']
+                session.save(sid, state)
+                self.run_hook('antigravity', payload)
+                self.assertEqual(session.load(sid)['bg_wakeup_pending_step'], '')
+                self.assertEqual(self.run_hook('antigravity', dict(payload, hookEventName='Stop')), ('{}', '', 0))
+                state = session.load(sid)
+                self.assertNotIn('bg_wakeup_pending_step', state)
+                if sid in ('leftover', 'expired'):
+                    # Older saved sessions may still have a pending id after Stop or a timeout.
+                    state.update(bg_wakeup_pending_step='', continuing=sid == 'expired', continuing_at=1.0)
+                    session.save(sid, state)
+                if invocation:
+                    self.run_hook('antigravity', payload)
+                    self.assertTrue(session.load(sid)['j']['auto'])
+                payload['lastUserInput'] = 'Second request'
+                # With no body, a leftover pending id must not confirm the provisional step either.
+                old_text = '' if sid in ('leftover', 'expired') else 'First request'
+                tr.write_text(json.dumps(dict(type='USER_INPUT', step_index=9, content=old_text)) + '\n')
+                self.run_hook('antigravity', dict(payload, invocationNum=invocation))
+                state = session.load(sid)
+                self.assertTrue(state.get('user_step_unconfirmed'))
+                self.assertEqual(state['prompt'], 'Second request')
+                self.assertEqual(state['last_user_input_step'], '' if old_text else '9')
+                if old_text:
+                    self.assertEqual(state['stale_user_input_step'], '9')
+                with tr.open('a') as f:
+                    f.write('{"type":"USER_INPUT","step_index":12,"content":"Second request"}\n')
+                if invocation == 0:
+                    self.run_hook('antigravity', dict(payload, invocationNum=1))
+                    self.assertEqual(session.load(sid)['last_user_input_step'], '12')
+                self.run_hook('antigravity', dict(payload, hookEventName='Stop'))
+                state = session.load(sid)
+                self.assertEqual(state['last_user_input_step'], '12')
+                self.assertNotIn('stale_user_input_step', state)
+                self.assertNotIn('user_step_unconfirmed', state)
+                self.run_hook('antigravity', payload)
+                state = session.load(sid)
+                self.assertTrue(state['j']['auto'])
+                self.assertEqual((state['prompt'], state['last_user_input_step']), ('', '12'))
+
+    def test_antigravity_external_wakeup_keeps_stale_step_until_a_matching_baseline(self):
+        from agentkit import dispatch, govern, session, store
+
+        prompt = '不对。把这个落成规范。'
+        for sid, step, text in (('missing', None, ''), ('stale', 9, ''), ('different', 10, 'Other request'),
+                                ('matching', 12, prompt)):
+            with self.subTest(sid=sid):
+                tr = self.tmp / f'{sid}.jsonl'
+                if step is not None:
+                    tr.write_text(json.dumps(dict(type='USER_INPUT', step_index=step, content=text)) + '\n')
+                state = session.load(sid)
+                state.update(last_user_input=prompt, last_user_input_step='', stale_user_input_step='9')
+                session.save(sid, state)
+                payload = dict(hookEventName='PreInvocation', conversationId=sid, cwd=str(self.project),
+                               lastUserInput=prompt, invocationNum=0, transcriptPath=str(tr))
+                dispatch.record_external_wakeup(sid, 'Check the inbox')
+                self.run_hook('antigravity', payload)
+                state = session.load(sid)
+                self.assertEqual(state['j']['prompt'], 'Check the inbox')
+                if sid == 'matching':
+                    self.assertEqual(state['last_user_input_step'], '12')
+                    self.assertNotIn('stale_user_input_step', state)
+                    continue
+                self.assertEqual(state['last_user_input_step'], '')
+                self.assertEqual(state.get('stale_user_input_step'), '9')
+                self.assertEqual(self.run_hook('antigravity', dict(payload, hookEventName='Stop')), ('{}', '', 0))
+                tr.write_text('{"type":"USER_INPUT","step_index":9}\n')
+                self.run_hook('antigravity', payload)
+                state = session.load(sid)
+                self.assertEqual((state['prompt'], state['j']['auto'], state['j']['flags']), ('', True, []))
+                self.assertEqual(state['stale_user_input_step'], '9')
+        self.assertFalse(store.read_json(store.path(*govern.ERRORS), {}).get('items'))
 
     def test_antigravity_repeated_text_with_new_step_is_user_input(self):
         from agentkit import journal, session, store
@@ -916,11 +1021,14 @@ class Adapters(Home):
                 payload = dict(hookEventName='PreInvocation', conversationId=sid, cwd=str(self.project),
                                lastUserInput='Check the build', invocationNum=0, transcriptPath=str(tr))
                 self.run_hook('antigravity', payload)
-                self.run_hook('antigravity', dict(payload, transcriptPath=str(path)))
-                state = session.load(sid)
-                self.assertEqual(state['prompt'], payload['lastUserInput'])
-                self.assertFalse(state['j']['auto'])
-                self.assertEqual(len(state['prompts']), 2)
+                # Fail open both with a known previous step and after losing it.
+                for count in (2, 3):
+                    self.run_hook('antigravity', dict(payload, transcriptPath=str(path)))
+                    state = session.load(sid)
+                    self.assertEqual(state['prompt'], payload['lastUserInput'])
+                    self.assertEqual(state['last_user_input_step'], '')
+                    self.assertFalse(state['j']['auto'])
+                    self.assertEqual(len(state['prompts']), count)
 
     def test_antigravity_user_step_backfill_after_transcript_flush(self):
         from agentkit import session

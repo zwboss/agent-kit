@@ -2,6 +2,8 @@ import json
 import re
 import shlex
 import subprocess
+from itertools import product
+from unittest.mock import patch
 
 from helpers import Home
 from agentkit import builtin, config, dispatch, govern, hook as hook_core, journal, memory, rules, seats, session, store
@@ -198,11 +200,74 @@ class NormLanding(Home):
         error, = store.read_json(store.path(*govern.ERRORS))['items']
         self.assertEqual((error['source'], error['count']), ('correction', 1))
 
+    def test_antigravity_background_wakeups_without_a_recorded_user_step(self):
+        seats.set_governance(CONTROL)
+        tr = self.tmp / 'transcript.jsonl'
+        tr.write_text('{"type":"SYSTEM_MESSAGE","content":"Timer fired"}\n')
+        prompt = '不对。' + PROMPT
+        payload = dict(hookEventName='PreInvocation', conversationId='timer', cwd=str(self.project),
+                       lastUserInput=prompt, invocationNum=0, transcriptPath=str(tr))
+        # A session upgraded without a step id can still have a previous prompt.
+        state = session.load('timer')
+        state.update(last_user_input=prompt, stale_user_input_step='9')
+        session.save('timer', state)
+        for _ in range(3):
+            with patch.object(hook_core, 'on_user_turn', wraps=hook_core.on_user_turn) as turn:
+                self.assertNotIn(GUIDE, self.run_hook('antigravity', payload)[0])
+                self.assertEqual(turn.call_args.args[0]['prompt'], '')
+            self.run_hook('antigravity', dict(payload, invocationNum=1))
+            state = session.load('timer')
+            self.assertEqual((state['prompt'], state['last_user_input']), ('', prompt))
+            self.assertEqual((state['j']['auto'], state['j']['flags']), (True, []))
+            self.assertEqual(state['bg_wakeup_pending_step'], '')
+            self.assertEqual(self.run_hook('antigravity', dict(payload, hookEventName='Stop')), ('{}', '', 0))
+
+        self.run_hook('antigravity', payload)
+        tr.write_text('{"type":"USER_INPUT","step_index":9}\n')
+        self.run_hook('antigravity', dict(payload, invocationNum=1))
+        self.assertTrue(session.load('timer')['j']['auto'])
+        self.assertEqual(self.run_hook('antigravity', dict(payload, hookEventName='Stop')), ('{}', '', 0))
+        state = session.load('timer')
+        self.assertNotIn('bg_wakeup_pending_step', state)
+        self.assertEqual((state['prompt'], state['stale_user_input_step']), ('', '9'))
+        self.assertFalse(state.get('last_user_input_step'))
+        self.assertFalse(store.read_json(store.path(*govern.ERRORS), {}).get('items'))
+
+    def test_antigravity_timer_after_stop_does_not_replay_a_known_stale_step(self):
+        seats.set_governance(CONTROL)
+        tr = self.tmp / 'transcript.jsonl'
+        tr.write_text('{"type":"USER_INPUT","step_index":9,"content":"First request"}\n')
+        payload = dict(hookEventName='PreInvocation', conversationId='stale', cwd=str(self.project),
+                       lastUserInput='First request', invocationNum=0, transcriptPath=str(tr))
+        self.run_hook('antigravity', payload)
+        self.run_hook('antigravity', dict(payload, hookEventName='Stop'))
+        payload['lastUserInput'] = '不对。就按这个。' + PROMPT
+        self.assertIn(GUIDE, self.run_hook('antigravity', payload)[0])
+        state = session.load('stale')
+        self.assertEqual((state['last_user_input_step'], state['stale_user_input_step']), ('', '9'))
+        self.assertCountEqual(state['j']['flags'], ['correction', 'standing', 'approval'])
+        with tr.open('a') as f:
+            f.write('{"type":"PLANNER_RESPONSE","content":"Already covered by the existing rule."}\n')
+        stop = dict(payload, hookEventName='Stop')
+        self.assertEqual(self.run_hook('antigravity', stop), ('{}', '', 0))
+        with tr.open('a') as f:
+            f.write('{"type":"PLANNER_RESPONSE","content":"Done."}\n')
+        for _ in range(2):
+            self.assertNotIn(GUIDE, self.run_hook('antigravity', payload)[0])
+            state = session.load('stale')
+            self.assertEqual((state['prompt'], state['j']['auto'], state['j']['flags']), ('', True, []))
+            self.assertEqual((state['last_user_input_step'], state['stale_user_input_step']), ('', '9'))
+            self.assertEqual(self.run_hook('antigravity', stop), ('{}', '', 0))
+            self.assertNotIn('bg_wakeup_pending_step', session.load('stale'))
+        error, = store.read_json(store.path(*govern.ERRORS))['items']
+        self.assertEqual((error['source'], error['count']), ('correction', 1))
+
     def test_antigravity_delayed_repeat_restores_human_turn_once(self):
         seats.set_governance(CONTROL)
         prompt = '不对。' + PROMPT + ' token=example'
-        for sid in ('step', 'stop'):
-            with self.subTest(flush=sid):
+        for previous, flush in product(('0', ''), ('step', 'wrapped-step', 'stop')):
+            with self.subTest(previous=previous, flush=flush):
+                sid = f'{flush}-{previous or "unknown"}'
                 tr = self.tmp / f'{sid}.jsonl'
                 payload = dict(conversationId=sid, cwd=str(self.project), lastUserInput=prompt,
                                transcriptPath=str(tr))
@@ -213,21 +278,27 @@ class NormLanding(Home):
                     self.assertEqual((err, code), ('', 0))
                     return out
 
-                tr.write_text('{"type":"USER_INPUT","step_index":0}\n'
-                              '{"type":"PLANNER_RESPONSE","content":"Already covered by the existing rule."}\n')
+                initial = '{"type":"USER_INPUT","step_index":0}\n' if previous else ''
+                tr.write_text(initial + '{"type":"PLANNER_RESPONSE","content":"Already covered by the existing rule."}\n')
                 self.assertIn(GUIDE, hook())
                 self.assertEqual(hook('Stop'), '{}')
                 # Only the newly received copy should qualify as a recent quote.
                 old = session.load(sid)
                 old['prompts'][0]['t'] = 0
+                if not previous:
+                    old['stale_user_input_step'] = '1'
                 session.save(sid, old)
                 self.assertNotIn(GUIDE, hook())
                 pending = session.load(sid)
+                self.assertEqual(pending['bg_wakeup_pending_step'], previous)
                 self.assertEqual((pending['prompt'], pending['j']['auto']), ('', True))
                 self.assertFalse(govern.user_said(prompt, session=sid))
                 with tr.open('a') as f:
-                    f.write('{"type":"USER_INPUT","step_index":3}\n')
-                if sid == 'step':
+                    step = dict(type='USER_INPUT', step_index=3)
+                    if flush == 'wrapped-step':
+                        step['content'] = f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>'
+                    f.write(json.dumps(step) + '\n')
+                if flush != 'stop':
                     hook(invocation=1)
                     self.assertEqual(session.load(sid)['prompt'], prompt)
                     hook(invocation=2)
@@ -235,6 +306,7 @@ class NormLanding(Home):
                 state = session.load(sid)
                 self.assertEqual((state['prompt'], state['last_user_input_step']), (prompt, '3'))
                 self.assertNotIn('bg_wakeup_pending_step', state)
+                self.assertNotIn('stale_user_input_step', state)
                 self.assertEqual(state['turn_start'], pending['turn_start'])
                 self.assertEqual(state['j']['start'], pending['j']['start'])
                 self.assertFalse(state['j']['auto'])
@@ -253,28 +325,93 @@ class NormLanding(Home):
 
     def test_antigravity_pending_wakeup_does_not_claim_different_input_at_stop(self):
         seats.set_governance(CONTROL)
+        for previous, with_path in (('0', True), ('', True), ('', False)):
+            with self.subTest(previous=previous, with_path=with_path):
+                self.check_pending_stop(previous, with_path)
+
+    def check_pending_stop(self, previous, with_path):
+        sid = f'pending-{previous}-{with_path}'
         tr = self.tmp / 'transcript.jsonl'
-        tr.write_text('{"type":"USER_INPUT","step_index":0}\n'
-                      '{"type":"PLANNER_RESPONSE","content":"Already covered by the existing rule."}\n')
-        payload = dict(hookEventName='PreInvocation', conversationId='pending', cwd=str(self.project),
+        initial = '{"type":"USER_INPUT","step_index":0}\n' if previous else ''
+        tr.write_text(initial + '{"type":"PLANNER_RESPONSE","content":"Already covered by the existing rule."}\n')
+        payload = dict(hookEventName='PreInvocation', conversationId=sid, cwd=str(self.project),
                        lastUserInput='不对。' + PROMPT, invocationNum=0, transcriptPath=str(tr))
         self.run_hook('antigravity', payload)
         self.assertEqual(self.run_hook('antigravity', dict(payload, hookEventName='Stop')), ('{}', '', 0))
         self.run_hook('antigravity', payload)
-        self.assertEqual(session.load('pending')['bg_wakeup_pending_step'], '0')
+        self.assertEqual(session.load(sid)['bg_wakeup_pending_step'], previous)
         payload['lastUserInput'] = 'Check the build'
         with tr.open('a') as f:
             f.write('{"type":"USER_INPUT","step_index":3,"content":"Check the build"}\n')
-        self.assertEqual(self.run_hook('antigravity', dict(payload, hookEventName='Stop')), ('{}', '', 0))
-        state = session.load('pending')
-        self.assertEqual((state['prompt'], state['last_user_input_step']), ('', '0'))
-        error, = store.read_json(store.path(*govern.ERRORS))['items']
-        self.assertEqual(error['count'], 1)
+        stop = dict(payload, hookEventName='Stop', transcriptPath=str(tr) if with_path else '')
+        self.assertEqual(self.run_hook('antigravity', stop), ('{}', '', 0))
+        state = session.load(sid)
+        self.assertNotIn('bg_wakeup_pending_step', state)
+        self.assertEqual((state['prompt'], state['last_user_input_step']), ('', previous))
+        errors = store.read_json(store.path(*govern.ERRORS))['items']
+        self.assertEqual([r['count'] for r in errors if r['session'] == sid], [1])
         self.run_hook('antigravity', payload)
-        state = session.load('pending')
+        state = session.load(sid)
         self.assertEqual((state['prompt'], state['last_user_input_step']), ('Check the build', '3'))
         self.assertFalse(state['j']['auto'])
-        self.assertNotIn('user_step_unconfirmed', state)
+        # Without a previous step to compare, the next turn confirms its own id at Stop.
+        self.assertEqual(state.get('user_step_unconfirmed'), None if previous else True)
+        self.assertEqual(self.run_hook('antigravity', dict(payload, hookEventName='Stop')), ('{}', '', 0))
+        self.assertNotIn('user_step_unconfirmed', session.load(sid))
+
+    def test_antigravity_pending_wakeup_leaves_different_transcript_text_for_next_turn(self):
+        from agentkit.adapters import antigravity
+
+        seats.set_governance(CONTROL)
+        for previous, phase in product(('', '9'), ('step', 'resume', 'timer')):
+            with self.subTest(previous=previous, phase=phase):
+                sid = f'early-{previous}-{phase}'
+                tr = self.tmp / f'{sid}.jsonl'
+                tr.write_text('{"type":"SYSTEM_MESSAGE","content":"Timer fired"}\n')
+                prompt = '不对。就按这个。' + PROMPT
+                payload = dict(hookEventName='PreInvocation', conversationId=sid, cwd=str(self.project),
+                               lastUserInput=prompt, invocationNum=0, transcriptPath=str(tr))
+                state = session.load(sid)
+                state.update(last_user_input=prompt, last_user_input_step=previous)
+                session.save(sid, state)
+                self.run_hook('antigravity', payload)
+                pending = session.load(sid)
+                self.assertEqual(pending['bg_wakeup_pending_step'], previous)
+                if phase == 'resume':
+                    with patch.object(rules, 'run', return_value=([('test-stop', 'Continue')], [], [])):
+                        self.run_hook('antigravity', dict(payload, hookEventName='Stop'))
+                    self.assertTrue(session.load(sid)['continuing'])
+                elif phase == 'timer':
+                    self.assertEqual(self.run_hook('antigravity', dict(payload, hookEventName='Stop')), ('{}', '', 0))
+                with tr.open('a') as f:
+                    content = 'Next request'
+                    if phase == 'step':
+                        content = ([{'type': 'input_text', 'text': 'Next request'}] if not previous else
+                                   [{'type': 'text', 'text': 'Next request'}, {'text': None}])
+                    f.write(json.dumps(dict(type='USER_INPUT', step_index=12, content=content)) + '\n')
+                # The transcript leads lastUserInput through the rest of the wakeup.
+                for invocation in range(1 if phase == 'step' else 0, 3):
+                    with patch.object(antigravity, 'user_input_tail_with_text',
+                                      wraps=antigravity.user_input_tail_with_text) as read:
+                        out, _, _ = self.run_hook('antigravity', dict(payload, invocationNum=invocation))
+                        if invocation == 0:
+                            read.assert_called_once_with(str(tr))
+                    self.assertNotIn(GUIDE, out)
+                    state = session.load(sid)
+                    if phase != 'timer':
+                        self.assertEqual(state['turn_start'], pending['turn_start'])
+                    if invocation or phase == 'resume':
+                        self.assertNotIn('bg_wakeup_pending_step', state)
+                    self.assertEqual((state['prompt'], state['last_user_input_step']), ('', previous))
+                    self.assertEqual((state['j']['auto'], state['j']['flags']), (True, []))
+                    self.assertFalse(state.get('prompts'))
+                self.assertEqual(self.run_hook('antigravity', dict(payload, hookEventName='Stop')), ('{}', '', 0))
+                self.assertEqual(session.load(sid)['last_user_input_step'], previous)
+                self.run_hook('antigravity', dict(payload, lastUserInput='Next request'))
+                state = session.load(sid)
+                self.assertEqual((state['prompt'], state['last_user_input_step']), ('Next request', '12'))
+                self.assertFalse(state['j']['auto'])
+        self.assertFalse(store.read_json(store.path(*govern.ERRORS), {}).get('items'))
 
     def test_antigravity_delayed_notice_stays_automatic(self):
         tr = self.tmp / 'transcript.jsonl'
@@ -309,6 +446,45 @@ class NormLanding(Home):
                 self.assertNotIn('stale_user_input_step', state)
                 self.assertEqual((state['j']['prompt'], state['j']['auto']), (PROMPT, False))
                 self.assertEqual(state['j']['flags'], ['approval', 'standing'] if existing else ['standing'])
+
+    def test_antigravity_pending_wakeup_continues_only_without_fresh_input(self):
+        seats.set_governance(CONTROL)
+        for sid, step in (('timer', None), ('stale', 9), ('fresh', 12), ('marker', 12)):
+            with self.subTest(sid=sid, step=step):
+                tr = self.tmp / f'{sid}.jsonl'
+                tr.write_text('{"type":"SYSTEM_MESSAGE","content":"Timer fired"}\n')
+                payload = dict(hookEventName='PreInvocation', conversationId=sid, cwd=str(self.project),
+                               lastUserInput=PROMPT, invocationNum=0, transcriptPath=str(tr))
+                state = session.load(sid)
+                state.update(last_user_input=PROMPT, last_user_input_step='', stale_user_input_step='9')
+                session.save(sid, state)
+                self.run_hook('antigravity', payload)
+                with patch.object(rules, 'run', return_value=([('test-stop', 'Continue')], [], [])):
+                    self.run_hook('antigravity', dict(payload, hookEventName='Stop'))
+                blocked = session.load(sid)
+                self.assertTrue(blocked['continuing'])
+                self.assertEqual(blocked['bg_wakeup_pending_step'], '')
+                if step is not None:
+                    with tr.open('a') as f:
+                        f.write(json.dumps(dict(type='USER_INPUT', step_index=step)) + '\n')
+                if sid == 'marker':
+                    self.assertTrue(dispatch.record_external_wakeup(sid, 'Check the inbox'))
+                out, _, _ = self.run_hook('antigravity', payload)
+                self.assertIsNone(dispatch.consume_external_wakeup(sid))
+                state = session.load(sid)
+                if step == 12:
+                    self.assertIn(GUIDE, out)
+                    self.assertNotEqual(state['turn_start'], blocked['turn_start'])
+                    self.assertEqual((state['prompt'], state['last_user_input_step']), (PROMPT, '12'))
+                    self.assertFalse(state['j']['auto'])
+                    self.assertEqual(state['stop_blocked'], [])
+                    self.assertNotIn('bg_wakeup_pending_step', state)
+                    self.assertNotIn('stale_user_input_step', state)
+                else:
+                    self.assertNotIn(GUIDE, out)
+                    self.assertEqual(state['turn_start'], blocked['turn_start'])
+                    self.assertEqual((state['prompt'], state['bg_wakeup_pending_step']), ('', ''))
+                    self.assertTrue(state['j']['auto'])
 
     def test_antigravity_same_prompt_new_step_overrides_stop_continuation(self):
         seats.set_governance(CONTROL)

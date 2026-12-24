@@ -1272,33 +1272,49 @@ def first_ci_notice(s):
     return True
 
 
-def backfill_user_input_step(e, s, ctx=None):
+def _step_matches_prompt(step_text, prompt):
+    """Missing text leaves the step id usable. Different bodies identify separate requests."""
+    prompt = prompt.strip()
+    return not step_text or not prompt or step_text == prompt
+
+
+def backfill_user_input_step(e, s, ctx=None, *, user_step=None):
     """Refresh the user step and recognize a delayed repeat without restarting the turn."""
-    if e.get('harness') != 'antigravity' or not e.get('transcript'):
+    if e.get('harness') != 'antigravity':
         return
+    restored = s.get('last_user_input') or ''
     pending = s.get('bg_wakeup_pending_step')
-    if pending:
+    has_pending = pending is not None  # An empty id means the prior user step was outside the tail or unknown.
+    if has_pending:
         # Stop may already carry the next request. Leave its step for its own invocation.
-        if e.get('prompt') and e['prompt'] != s.get('last_user_input', ''):
+        if e.get('prompt') and e['prompt'] != restored:
             s.pop('bg_wakeup_pending_step', None)
             return
     elif s.get('last_user_input_step') and not (s.get('prompt') and s.get('user_step_unconfirmed')):
         # A confirmed turn (including a Stop continuation) must not absorb a later input.
         return
-    from .adapters import antigravity as agy_ad
-    step = agy_ad.last_user_input_step(e['transcript'])
-    if not step or step == pending:
+    if not e.get('transcript'):
         return
-    if not pending and step in (s.get('stale_user_input_step'), s.get('last_user_input_step')):
+    if user_step is None:
+        from .adapters import antigravity as agy_ad
+        user_step = agy_ad.last_user_input_step_and_text(e['transcript'])
+    step, content_text = user_step
+    if not step or (has_pending and step == pending) or step == s.get('stale_user_input_step'):
+        return
+    if not has_pending and step == s.get('last_user_input_step'):
+        return
+    # The next request can reach the transcript before lastUserInput. Leave it for its own turn,
+    # including on later callbacks after this wakeup's pending id has been cleared.
+    if not _step_matches_prompt(content_text, restored):
+        s.pop('bg_wakeup_pending_step', None)
         return
     s['last_user_input_step'] = step
     s.pop('stale_user_input_step', None)
-    if not pending:
+    if not has_pending:
         return  # An external wakeup can learn the historical step without replaying it.
 
     # A new USER_INPUT arrived after invocation 0. Keep any work already in the journal.
     s.pop('bg_wakeup_pending_step', None)
-    restored = s.get('last_user_input', '')
     session.remember_prompt(s, restored)
     if ctx is None:
         return
@@ -1370,6 +1386,7 @@ def on_turn_stop(e, s, ctx):
         if ext_step_id:
             s['last_external_step'] = ext_step_id
     if not out:  # the turn ends here (sent back, it goes on and ends later)
+        s.pop('bg_wakeup_pending_step', None)
         was_question = bool(s.get('question_in_flight'))
         has_bg_wait = bool(s.get('background_wait'))
         has_reply = bool(str(reply or '').strip())
@@ -1436,10 +1453,15 @@ def on_pre_invocation(e, s, ctx):
         ext_step_id, ext_tr_text = agy_ad.last_external_message(e.get('transcript', ''))
     is_new_ext_step = bool(ext_step_id and ext_step_id != s.get('last_external_step', ''))
     prev_user_step = s.get('last_user_input_step', '')
-    user_step_id, only_other_steps = '', False
+    user_step_id, user_step_text, only_other_steps = '', '', False
     if (inv0 or prompt_changed) and e.get('transcript'):
-        user_step_id, only_other_steps = agy_ad.user_input_tail(e['transcript'])
-    is_new_user_step = bool(user_step_id and prev_user_step and user_step_id != prev_user_step)
+        user_step_id, user_step_text, only_other_steps = agy_ad.user_input_tail_with_text(e['transcript'])
+    step_matches_prompt = _step_matches_prompt(user_step_text, raw_prompt)
+    # A pending wakeup with an empty id still establishes a boundary for a Stop continuation.
+    prior_step = prev_user_step or (s.get('bg_wakeup_pending_step') if continuing else None)
+    stale_step = s.get('stale_user_input_step', '')
+    is_new_user_step = bool(user_step_id and prior_step is not None and user_step_id != prior_step
+                            and user_step_id != stale_step and step_matches_prompt)
     is_ext_wakeup = bool(inv0 and (not prompt_changed or not had_prev_prompt)
                          and (is_new_ext_step or (ext_marker and not is_new_user_step)))
     new = prompt_changed or (inv0 and (not continuing or is_ext_wakeup or is_new_user_step))
@@ -1448,9 +1470,9 @@ def on_pre_invocation(e, s, ctx):
         s.pop('bg_wakeup_pending_step', None)
         s.pop('user_step_unconfirmed', None)
         if is_ext_wakeup:
-            if not prev_user_step and user_step_id:
+            if not prev_user_step and user_step_id and user_step_id != stale_step and step_matches_prompt:
                 s['last_user_input_step'] = user_step_id
-            s.pop('stale_user_input_step', None)
+                s.pop('stale_user_input_step', None)
             if ext_step_id:
                 s['last_external_step'] = ext_step_id
             ext_label = (ext_marker.get('trigger') if ext_marker else '') or ext_tr_text
@@ -1462,15 +1484,21 @@ def on_pre_invocation(e, s, ctx):
             )
             e['prompt'] = ''
         else:
-            is_bg_wakeup = (inv0 and not prompt_changed and had_prev_prompt and prev_user_step
-                            and (user_step_id == prev_user_step or only_other_steps))
+            is_bg_wakeup = (inv0 and not prompt_changed and had_prev_prompt
+                            and ((bool(prev_user_step) and user_step_id == prev_user_step)
+                                 or (bool(stale_step) and user_step_id == stale_step)
+                                 or (bool(user_step_id) and not step_matches_prompt)
+                                 or only_other_steps))
             if is_bg_wakeup:
                 s['bg_wakeup_pending_step'] = prev_user_step
                 e['prompt'] = ''  # keep both last_user_input fields for subsequent wakeups
             else:
-                if inv0 and not is_new_user_step:
+                if not is_new_user_step:
                     s['user_step_unconfirmed'] = True
-                if prompt_changed and prev_user_step and not is_new_user_step:
+                if prompt_changed and user_step_id and (not step_matches_prompt or user_step_id == stale_step):
+                    s['stale_user_input_step'] = user_step_id
+                    s['last_user_input_step'] = ''
+                elif prompt_changed and prev_user_step and not is_new_user_step:
                     # Even the next step may still see the previous turn while the transcript flushes.
                     s['stale_user_input_step'] = prev_user_step
                     s['last_user_input_step'] = ''
@@ -1479,7 +1507,8 @@ def on_pre_invocation(e, s, ctx):
                     s.pop('stale_user_input_step', None)
         e['event'] = 'user_turn'
         return on_user_turn(e, s, ctx)
-    backfill_user_input_step(e, s, ctx)
+    # A Stop continuation must use the same transcript snapshot that decided the turn boundary.
+    backfill_user_input_step(e, s, ctx, user_step=(user_step_id, user_step_text) if inv0 else None)
     if e.get('transcript') and (s.get('external_wakeup_cli') or not s.get('last_external_step')):
         step_ext_id, _ = agy_ad.last_external_message(e.get('transcript', ''))
         if step_ext_id:
