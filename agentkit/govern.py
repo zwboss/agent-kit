@@ -44,8 +44,8 @@ def inbox():
 
 
 def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', target=None, origin=None,
-        fingerprint='', command_digests=(), reply_to=''):
-    """New inbox item; with `dedupe`, an open item with the same key is reused instead."""
+        fingerprint='', command_digests=(), reply_to='', return_created=False, notify=True):
+    """Return the inbox ID, or (ID, appended) on request. Deferred callers can skip immediate notification."""
     reg = seats.registry()
     origin = seats.domain(seat, session, reg) if origin is None else origin
     requested = target or ('domain' if origin else 'global')
@@ -98,19 +98,21 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
                     if not only_removed:
                         it['count'] = it.get('count', 1) + 1
                     it['text'] = text[:1500]
-                    return it['id']
+                    return (it['id'], False) if return_created else it['id']
         if kind == 'unapproved' and fingerprint:
             for it in reversed(d['items']):
                 if it['kind'] != kind or it.get('dedupe') != dedupe:
                     continue
                 if it['status'] == 'closed' and it.get('left') == AUTO_EXPIRED and it.get('fingerprint') == fingerprint:
-                    return it['id']
+                    return (it['id'], False) if return_created else it['id']
                 break  # a change since the latest reminder is a new approval list
         iid = f"I-{d['next']:04d}"
         d['next'] += 1
         item = dict(id=iid, kind=kind, text=text[:1500], seat=seat, project=project, ref=ref, dedupe=dedupe,
                     created=store.now(), created_unix=time.time(), status='open', blocking=kind in BLOCKING,
                     origin_domain=origin, requested_scope=requested, handler=route)
+        if session:
+            item['session'] = session
         if reply_to:
             item['reply_to'] = reply_to
         if fingerprint:
@@ -119,7 +121,7 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
                 item['command_digests'] = command_digests
         d['items'].append(item)
     store.commit(f'inbox: {iid} {kind}', 'agent-kit', [store.path(*INBOX), store.path(*ERRORS)])
-    if kind in BLOCKING or kind == 'daily-review' and not seats.reviewer(reg):
+    if notify and (kind in BLOCKING or kind == 'daily-review' and not seats.reviewer(reg)):
         receiver = (seats.reviewer(reg) if route == 'review' else seats.lead_of(route, reg)) or seats.governance_of(reg)
         if receiver:
             push(receiver, t('inbox.notify', id=iid, kind=kind, text=text[:200]))
@@ -128,7 +130,7 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
                 from . import dispatch
                 dispatch.wake_upstream(iid, source_seat=seat, reply_to=reply_to, auto_open=False)
             store.audit(_wake_blocking)
-    return iid
+    return (iid, True) if return_created else iid
 
 
 def close_orphaned_admits(seat, *, who='governance'):
@@ -527,14 +529,18 @@ def deliver(seat, limit=2000, *, format_messages=None, session_id=''):
 
 
 
-def push(seat, text):
+def push(seat, text, *, background=False):
     """Push to a running seat through the user's notify_command, when there is one."""
     cmd = config.policy().get('notify_command') or ''
     if not cmd or not seat.startswith('name:'):
         return
+    cmd = cmd.replace('{seat}', shlex.quote(seat[5:])).replace('{text}', shlex.quote(text[:300]))
     try:
-        subprocess.run(cmd.replace('{seat}', shlex.quote(seat[5:])).replace('{text}', shlex.quote(text[:300])), shell=True,
-                       timeout=15, capture_output=True)
+        if background:
+            subprocess.Popen(cmd, shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        else:
+            subprocess.run(cmd, shell=True, timeout=15, capture_output=True)
     except (OSError, subprocess.TimeoutExpired):
         pass
 

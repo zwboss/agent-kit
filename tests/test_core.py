@@ -127,6 +127,190 @@ class Core(Home):
         from agentkit import session
         self.assertEqual(session.load('s1')['seat'], self.me())
 
+    def test_admission_burst_wakes_once_after_last_start(self):
+        from agentkit import antigravity_api, dispatch, govern, tmux
+        self.start()
+        self.govern_here()
+        with mock.patch.object(dispatch, 'has_multi_window_upstream', return_value=False), \
+                mock.patch.object(dispatch, 'ensure_watcher') as watcher, \
+                mock.patch.object(tmux, 'find_seat_window') as find, \
+                mock.patch.object(antigravity_api, 'get_conversation') as lookup, \
+                mock.patch.object(antigravity_api, 'send_agentapi_message', return_value={'ok': True}) as send:
+            for n in range(6):
+                with mock.patch.object(time, 'time', return_value=100 + n / 8):
+                    self.start(f'worker-{n}', self.other(f'worker-{n}'))
+            ids = [it['id'] for it in govern.open_items() if it['kind'] == 'admit-review']
+            self.assertEqual(len(ids), 6)
+            queued = dispatch.queued_for(self.me())
+            self.assertEqual([q['item_id'] for q in queued], ids)
+            self.assertEqual({q['not_before'] for q in queued}, {105.625})
+            self.assertEqual(dispatch.drain_queue(now=104.99), [])
+            self.assertEqual(dispatch.drain_queue(now=105.5), [])
+            watcher.assert_not_called()
+            lookup.assert_not_called()
+            find.assert_not_called()
+            send.assert_not_called()
+            with mock.patch.object(dispatch, '_can_use_agentapi', return_value=True), \
+                    mock.patch.object(dispatch, '_seat_run_state_detail', return_value=('s1', 'idle', False, False, {})):
+                event, = dispatch.drain_queue(now=105.625)
+                self.assertEqual(event['action'], 'woken')
+                self.assertEqual(dispatch.drain_queue(now=200), [])
+            send.assert_called_once()
+            self.assertIn(', '.join(ids), send.call_args.args[1])
+            self.assertEqual(dispatch.enqueue_upstream_debounced(ids[0])['action'], 'already-woken')
+
+    def test_admission_dedupe_and_close_before_wake(self):
+        from agentkit import antigravity_api, dispatch, govern
+        self.start()
+        self.govern_here()
+        with mock.patch.object(dispatch, 'wake_upstream') as immediate, \
+                mock.patch.object(dispatch, 'has_multi_window_upstream', return_value=False), \
+                mock.patch.object(dispatch, 'enqueue_upstream_debounced', wraps=dispatch.enqueue_upstream_debounced) as enqueue, \
+                mock.patch.object(antigravity_api, 'send_agentapi_message') as send:
+            self.start()
+            with mock.patch.dict(os.environ, AGENT_KIT_EPHEMERAL='1'):
+                self.start('temporary', self.other('temporary'))
+            enqueue.assert_not_called()
+            self.start('auto', self.other('auto'))
+            self.policy(strict=True)
+            pending = self.other('pending')
+            self.start('pending', pending)
+            self.start('pending', pending)
+            self.assertEqual(enqueue.call_count, 2)
+            immediate.assert_not_called()
+            items = govern.open_items()
+            self.assertEqual([it['kind'] for it in items], ['admit-review', 'admit'])
+            self.assertEqual(items[1]['count'], 2)
+            for it in items:
+                self.assertEqual(govern.close(it['id'], 'reason', 'Handled during admission'), '')
+            deadline = max(q['not_before'] for q in dispatch.queue_items())
+            events = dispatch.drain_queue(now=deadline)
+            self.assertEqual([(e['item_id'], e['action']) for e in events],
+                             [(it['id'], 'already-closed') for it in items])
+            self.assertEqual(dispatch.queue_items(), [])
+            send.assert_not_called()
+
+    def test_admission_queue_failure_keeps_session_start_context(self):
+        from agentkit import dispatch, store
+        self.start()
+        self.govern_here()
+        with mock.patch.object(dispatch, 'enqueue_upstream_debounced', side_effect=RuntimeError('queue unavailable')):
+            out, _, code = self.start('worker', self.other())
+        self.assertEqual(code, 0)
+        self.assertIn('This session:', out)
+        self.assertIn('queue unavailable', store.state('hook-errors.log').read_text())
+
+    def test_admission_error_log_lock_timeout_keeps_session_start_context(self):
+        from agentkit import dispatch, store
+        self.start()
+        self.govern_here()
+        with mock.patch.object(dispatch, 'enqueue_upstream_debounced', side_effect=RuntimeError), \
+                mock.patch.object(store, 'append_line', side_effect=store.LockTimeout):
+            out, _, code = self.start('worker', self.other())
+        self.assertEqual(code, 0)
+        self.assertIn('This session:', out)
+
+    def test_strict_admission_notifies_in_background_only_without_active_wakeup(self):
+        from agentkit import dispatch, govern, seats
+        seats.set_governance('name:governance')
+        self.policy(strict=True, notify_command='notify {seat} {text}')
+        with mock.patch.object(dispatch, 'has_multi_window_upstream', side_effect=[False, True]), \
+                mock.patch.object(dispatch, 'ensure_watcher') as watcher, \
+                mock.patch.object(govern, 'push', wraps=govern.push) as push, \
+                mock.patch.object(govern, 'subprocess') as process:
+            self.start('offline', self.other('offline'))
+            push.assert_called_once_with('name:governance', mock.ANY, background=True)
+            process.Popen.assert_called_once_with('notify governance ' + shlex.quote(push.call_args.args[1]),
+                                                  shell=True, stdin=process.DEVNULL, stdout=process.DEVNULL,
+                                                  stderr=process.DEVNULL, start_new_session=True)
+            process.run.assert_not_called()
+            watcher.assert_not_called()
+            self.start('online', self.other('online'))
+            watcher.assert_called_once()
+            push.assert_called_once()
+            process.Popen.assert_called_once()
+
+    def _check_admission_fallback(self, started):
+        from agentkit import dispatch, govern, seats, tmux
+        from agentkit.i18n import t
+        target = 'name:governance'
+        seats.set_governance(target)
+        self.policy(strict=True)
+        with mock.patch.dict(os.environ, TMUX='test'), \
+                mock.patch.object(dispatch, 'ensure_watcher', return_value=started) as watch, \
+                mock.patch.object(tmux, 'find_seat_window', return_value=None), \
+                mock.patch.object(dispatch, '_can_use_agentapi', return_value=False), \
+                mock.patch.object(govern, 'push') as push:
+            self.start('worker')
+            watch.assert_called_once()
+            item, = govern.open_items()
+            self.assertEqual(item['kind'], 'admit')
+            pending, = dispatch.queued_for(target)
+            self.assertEqual(push.call_count, 0 if started else 1)
+            self.assertEqual(bool(pending.get('notify_pushed')), not started)
+            for delay in (0, 1):
+                dispatch.drain_queue(now=pending['not_before'] + delay)
+            text = t('inbox.notify', id=item['id'], kind='admit', text=item['text'][:200])
+            push.assert_called_once_with(target, text, background=True)
+            self.assertTrue(dispatch.queued_for(target)[0]['notify_pushed'])
+
+    def test_strict_admission_pushes_once_when_watcher_fails(self):
+        self._check_admission_fallback(started=False)
+
+    def test_strict_admission_pushes_once_when_only_sender_has_tmux(self):
+        self._check_admission_fallback(started=True)
+
+    def test_strict_admission_never_wakes_applicant_in_governance_directory(self):
+        from agentkit import antigravity_api, dispatch, seats, tmux
+        self.start()
+        seats.set_governance(self.me(), session_id='s1')
+        self.policy(strict=True, inherit_dir_sessions=False)
+        self.start('worker')
+        pending, = dispatch.queued_for(self.me())
+        states = {'worker': {'tmux_pane': '%2', 'cwd': str(self.project)}}
+        with mock.patch.object(antigravity_api, 'load_session_states', return_value=states), \
+                mock.patch.object(tmux, 'find_seat_window') as find, \
+                mock.patch.object(tmux, 'list_panes') as panes, \
+                mock.patch.object(dispatch, '_seat_run_state_detail') as detail, \
+                mock.patch.object(dispatch, '_can_use_agentapi') as can_send, \
+                mock.patch.object(dispatch, '_is_cli_target', return_value=False), \
+                mock.patch.object(dispatch, '_check_active_window_guard', return_value=('', 0)), \
+                mock.patch.object(tmux, 'check_pane_input', return_value='ready'), \
+                mock.patch.object(tmux, 'send_wakeup', return_value=True) as wake, \
+                mock.patch.object(antigravity_api, 'send_agentapi_message', return_value={'ok': True}) as send:
+            for win, sid in (({'pane_id': '%2'}, 's1'), ({'pane_id': '%3', 'session_id': 'worker'}, 's1'),
+                             ({'pane_id': '%3', 'sid': 'worker'}, 's1'), (None, 'worker')):
+                find.return_value = win
+                detail.return_value = (sid, 'idle', False, False, {})
+                can_send.return_value = sid == 'worker'
+                dispatch.drain_queue(now=pending['not_before'], env={'TMUX': 'test'})
+                wake.assert_not_called()
+                send.assert_not_called()
+            states['worker'].pop('tmux_pane')
+            find.return_value = {'pane_id': '%2'}
+            detail.return_value = ('s1', 'idle', False, False, {})
+            can_send.return_value = False
+            panes.return_value = [{'pane_id': '%2', 'cwd': str(self.project)}]
+            dispatch.drain_queue(now=pending['not_before'], env={'TMUX': 'test'})
+            wake.assert_not_called()
+            self.assertEqual(dispatch.queued_for(self.me()), [dict(pending, notify_pushed=True)])
+            panes.return_value[0]['tag_session'] = 's1'
+            dispatch.drain_queue(now=pending['not_before'], env={'TMUX': 'test'})
+            wake.assert_called_once()
+
+    def test_strict_admission_in_governance_directory_wakes_bound_session(self):
+        from agentkit import dispatch, govern, seats
+        self.start()
+        seats.set_governance(self.me(), session_id='s1')
+        self.policy(strict=True, inherit_dir_sessions=False)
+        self.start('worker')
+        item, = govern.open_items()
+        self.assertEqual((item['kind'], item['session']), ('admit', 'worker'))
+        queued, = dispatch.queued_for(self.me())
+        self.assertEqual(queued['item_id'], item['id'])
+        own = govern.add('admit-review', 'own', self.me(), session='s1')
+        self.assertEqual(dispatch.enqueue_upstream_debounced(own)['action'], 'no-window')
+
     def test_strict_tier_read_only_until_admitted(self):
         self.start()
         self.govern_here()

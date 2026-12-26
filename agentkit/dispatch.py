@@ -6,6 +6,7 @@ import time
 import uuid
 
 from . import activity, antigravity_api, config, govern, seats, store, tmux, todo
+from .i18n import t
 
 QUEUE_FILE = 'dispatch-queue.json'
 GUARD_FILE = 'dispatch-guard.json'
@@ -17,6 +18,8 @@ DEFAULT_UPSTREAM_TRIGGER = '请查收治理收件箱 {id} 并处理'
 SELF_TODO_PREFIX = '【空闲待办接力】'
 DEFAULT_MAX_HOPS = 3
 DEFAULT_COOLDOWN_SECONDS = 30.0
+DEFAULT_DEBOUNCE_SECONDS = 5.0
+MAX_DEBOUNCE_WINDOW_SECONDS = 10.0
 DEFAULT_ACTIVE_QUIET_SECONDS = 25.0
 DEFAULT_SELF_TODO_IDLE_SECONDS = 60.0
 DEFAULT_SELF_TODO_MAX_CONSECUTIVE = 3
@@ -416,9 +419,15 @@ def _inbox_item(item_id):
     return None
 
 
-def _inbox_item_still_open(item_id):
-    it = _inbox_item(item_id)
-    return bool(it and it.get('status') == 'open')
+def _push_blocking_once(entry):
+    """Both enqueue and drain check the notification flag under the queue lock."""
+    if entry.get('notify_pushed') or not entry.get('item_id'):
+        return
+    item = _inbox_item(entry['item_id'])
+    if item and item.get('status') == 'open' and item.get('kind') in govern.BLOCKING:
+        govern.push(entry['seat'], t('inbox.notify', id=entry['item_id'], kind=item['kind'],
+                                     text=item.get('text', '')[:200]), background=True)
+        entry['notify_pushed'] = True
 
 
 def _item_key(entry):
@@ -427,11 +436,30 @@ def _item_key(entry):
 
 def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction='downstream',
             item_id='', source_seat='', chain_id='', not_before=0.0, guard_key='',
-            todo_title='', todo_hash='', wait_for_answer=False):
+            todo_title='', todo_hash='', wait_for_answer=False, debounce_now=None):
+    """Return the queue ID, plus the aligned deadline when debouncing upstream items."""
     path = store.state(QUEUE_FILE)
     key = item_id or notice_id
     dedupe_key = key or guard_key
     woken_key = guard_key or key
+
+    def finish(items, entry):
+        # Align under the enqueue lock so a concurrent drain cannot split a burst.
+        if debounce_now is None:
+            return entry['id']
+        batch = [x for x in items if x.get('status') == 'queued' and x.get('direction') == 'upstream'
+                 and x.get('seat') == seat and x.get('source_seat') == source_seat
+                 and x.get('reason') == reason and x.get('debounce_start') is not None
+                 and float(x.get('not_before') or 0.0) > debounce_now
+                 and float(x['debounce_start']) + MAX_DEBOUNCE_WINDOW_SECONDS > debounce_now]
+        if batch:
+            latest = max(float(x['not_before']) for x in batch)
+            first = min(float(x['debounce_start']) for x in batch)
+            aligned = max(debounce_now, min(max(latest, not_before), first + MAX_DEBOUNCE_WINDOW_SECONDS))
+            for x in batch:
+                x['not_before'] = aligned
+        return entry['id'], entry['not_before']
+
     with store.update_json(path, within=store.state()) as d:
         d.setdefault('next', 1)
         d.setdefault('items', [])
@@ -455,6 +483,13 @@ def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction
                     continue
                 ex_key = _item_key(existing) or existing.get('guard_key', '')
                 if ex_key == dedupe_key or (guard_key and existing.get('guard_key') == guard_key):
+                    if debounce_now is not None:
+                        if (existing.get('debounce_start') is None or existing.get('reason') != reason
+                                or float(existing.get('not_before') or 0.0) <= debounce_now):
+                            existing['debounce_start'] = float(debounce_now)
+                            existing['not_before'] = float(not_before)
+                        if chain_id:
+                            existing['chain_id'] = chain_id
                     if reason:
                         existing['reason'] = reason
                     if guard_key:
@@ -463,7 +498,7 @@ def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction
                         existing['wait_for_answer'] = True
                     if not_before and float(existing.get('not_before') or 0.0) < not_before:
                         existing['not_before'] = float(not_before)
-                    return existing['id']
+                    return finish(d['items'], existing)
         qid = f"Q-{d['next']:04d}"
         d['next'] += 1
         entry = {
@@ -481,8 +516,10 @@ def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction
             'status': 'queued',
             'attempts': 0,
             'created': store.now(),
-            'created_unix': time.time(),
+            'created_unix': time.time() if debounce_now is None else debounce_now,
         }
+        if debounce_now is not None:
+            entry['debounce_start'] = float(debounce_now)
         if woken_key and woken_key != key:
             entry['guard_key'] = woken_key
         if wait_for_answer:
@@ -496,7 +533,7 @@ def enqueue(seat, notice_id, trigger, *, session_id='', reason='busy', direction
         done = [it for it in d['items'] if it.get('status') != 'queued']
         queued = [it for it in d['items'] if it.get('status') == 'queued']
         d['items'] = done[-50:] + queued
-    return qid
+        return finish(queued, entry)
 
 
 def _seat_run_state(seat, reg, *, session_states=None, env=None):
@@ -913,7 +950,7 @@ def has_multi_window_upstream(item_id, *, source_seat='', env=None):
     Used by default auto-wakeup in `cmd_propose` so headless / non-tmux unit tests never probe host processes:
     - True inside an active tmux session (`tmux.in_tmux(env)`), or
     - True outside tmux only when `AGENT_KIT_NO_TMUX` is unset, `agentapi` is available, and the target
-      upstream seat has a registered, live, loopback-reachable per-session LS entry in this home's cache.
+      upstream seat has a reachable per-session LS or a configured, reachable Desktop LS.
     """
     env = os.environ if env is None else env
     if tmux.in_tmux(env):
@@ -931,13 +968,64 @@ def has_multi_window_upstream(item_id, *, source_seat='', env=None):
     if not antigravity_api.resolve_agentapi_cmd(env=env):
         return False
     session_states = antigravity_api.load_session_states()
+    desktop = False
     for sid in antigravity_api.seat_session_ids(target, reg, session_states):
         if not antigravity_api.UUID_SID.fullmatch(str(sid)):
             continue
         addr, tok, _ = antigravity_api.session_ls_endpoint(sid, env=env, check_reachable=True)
         if addr and tok:
             return True
+        harness = str(session_states.get(sid, {}).get('harness') or '').strip().lower()
+        if harness in ('', 'antigravity') and not _is_cli_target(sid, session_states, env=env):
+            desktop = True
+    if desktop:
+        addr, tok = antigravity_api.ls_endpoint(env=env, prefer_cache=True)
+        return bool(addr and tok and antigravity_api.ls_reachable(env=env, prefer_cache=True))
     return False
+
+
+def enqueue_upstream_debounced(item_id, *, source_seat='system:admit', delay_seconds=DEFAULT_DEBOUNCE_SECONDS,
+                               reason='admit_debounce', trigger='', guard_key='', env=None,
+                               start_watcher=True, now=None):
+    """Queue a bounded burst of upstream notifications without attempting synchronous delivery."""
+    item = _inbox_item(item_id)
+    result = dict(item_id=item_id, seat='', source_seat=source_seat, direction='upstream')
+    if not item or item.get('status') != 'open':
+        return dict(result, action='already-closed')
+    reg = seats.registry(cache_import=False)
+    target = resolve_upstream_seat(item, reg)
+    result['seat'] = target or ''
+    if not target or target == source_seat:
+        return dict(result, action='no-window')
+    if target == item.get('seat', ''):
+        # A directory can contain both the bound governance session and an unadmitted worker.
+        bound = reg.get('governance_sessions') if target == reg.get('governance') else None
+        if (item.get('kind') not in ('admit', 'admit-review') or not item.get('session')
+                or not bound or item['session'] in bound):
+            return dict(result, action='no-window')
+    woken_key = guard_key or item_id
+    if woken_key in (_read_guard().get('woken_items') or {}):
+        return dict(result, action='already-woken')
+    reply_to = item.get('reply_to', '')
+    chain_id, _, _ = _register_chain(item_id, reply_to=reply_to, chain_id='' if reply_to else guard_key)
+    now = time.time() if now is None else float(now)
+    desired_not_before = now + max(0.0, float(delay_seconds))
+    qid, aligned = enqueue(
+        target, '', (trigger or DEFAULT_UPSTREAM_TRIGGER.format(id=item_id)).strip(),
+        direction='upstream', item_id=item_id, source_seat=source_seat, reason=reason,
+        chain_id=chain_id, not_before=desired_not_before, guard_key=woken_key, debounce_now=now,
+    )
+    if start_watcher:
+        started = False
+        if has_multi_window_upstream(item_id, source_seat=source_seat, env=env):
+            started = bool(ensure_watcher(env=env))
+        if not started and item.get('kind') in govern.BLOCKING:
+            with store.update_json(store.state(QUEUE_FILE), within=store.state()) as d:
+                for entry in d.get('items') or []:
+                    if entry.get('id') == qid and entry.get('status') == 'queued':
+                        _push_blocking_once(entry)
+                        break
+    return dict(result, action='queued', queue_id=qid, not_before=aligned)
 
 
 def wake_upstream(item_id, *, source_seat='', reply_to='', chain_id='', trigger='',
@@ -1084,6 +1172,32 @@ def _live_bg_tasks_for_seats(target_seats, reg, session_states, *, env=None, liv
     )
 
 
+def _applicant_window(win, excluded_sids, session_states, env):
+    sid = win.get('session_id') or win.get('sid')
+    if sid:
+        return sid in excluded_sids
+    fallback_dirs = set()
+    for applicant in excluded_sids:
+        state = session_states.get(applicant) or {}
+        if state.get('tmux_pane') and win.get('pane_id'):
+            if state['tmux_pane'] == win['pane_id']:
+                return True
+        elif state.get('tmux_window_id') and win.get('window_id'):
+            if state['tmux_window_id'] == win['window_id']:
+                return True
+        elif state.get('cwd'):
+            fallback_dirs.add(state['cwd'])
+    # A mapped tmux window can omit both the session tag and the pane's cwd.
+    if win.get('cwd') or not win.get('pane_id'):
+        return win.get('cwd') in fallback_dirs
+    for pane in tmux.list_panes(env=env):
+        if pane.get('pane_id') == win['pane_id']:
+            if pane.get('tag_session'):
+                return pane['tag_session'] in excluded_sids
+            return pane.get('cwd') in fallback_dirs
+    return False
+
+
 def drain_queue(*, seat=None, env=None, now=None):
     """Attempt to wake any queued seats that have become idle and passed cooldown; cancel handled items."""
     env = os.environ if env is None else env
@@ -1093,13 +1207,13 @@ def drain_queue(*, seat=None, env=None, now=None):
         return []
     reg = seats.registry(cache_import=False)
     session_states = antigravity_api.load_session_states()
-    guard = _read_guard()
-    self_guard = _read_self_todo_guard()
     limit = max_hops()
     self_limit = self_todo_max_consecutive()
     self_idle_enabled = self_todo_idle_seconds() > 0 and config.feature('todo')
     events = []
     with store.update_json(path, within=store.state()) as d:
+        guard = _read_guard()
+        self_guard = _read_self_todo_guard()
         items = d.get('items') or []
         external_queued_seats = {
             it.get('seat', '')
@@ -1107,6 +1221,7 @@ def drain_queue(*, seat=None, env=None, now=None):
             if isinstance(it, dict) and it.get('status') == 'queued' and it.get('direction') != 'self_todo'
         }
         by_seat = {}
+        applicants = {}
         self_by_seat = {}
         for it in items:
             if not isinstance(it, dict) or it.get('status') != 'queued':
@@ -1171,13 +1286,17 @@ def drain_queue(*, seat=None, env=None, now=None):
                                'direction': direction, 'action': 'already-woken'})
                 continue
             if direction == 'upstream' and it.get('item_id'):
-                if not _inbox_item_still_open(it['item_id']):
+                item = _inbox_item(it['item_id'])
+                if not item or item.get('status') != 'open':
                     it['status'] = 'closed'
                     it['closed'] = store.now()
                     it['note'] = 'already closed'
                     events.append({'seat': target, 'notice_id': '', 'item_id': it['item_id'],
                                    'direction': direction, 'action': 'already-closed'})
                     continue
+                if (item.get('kind') in ('admit', 'admit-review') and item.get('seat') == target
+                        and item.get('session')):
+                    applicants[it['item_id']] = item['session']
             elif it.get('notice_id') and not _notice_still_pending(target, it['notice_id']):
                 it['status'] = 'delivered'
                 it['closed'] = store.now()
@@ -1202,6 +1321,7 @@ def drain_queue(*, seat=None, env=None, now=None):
                 continue
             rem, until = _cooldown_remaining(guard, it.get('source_seat', ''), target, now)
             if rem > 0:
+                it['reason'] = 'cooldown'
                 it['not_before'] = until
                 continue
             by_seat.setdefault(target, []).append(it)
@@ -1209,7 +1329,10 @@ def drain_queue(*, seat=None, env=None, now=None):
         reason_changed = False
         in_tm = tmux.in_tmux(env)
         for target, group in by_seat.items():
+            excluded_sids = {applicants[x['item_id']] for x in group if x.get('item_id') in applicants}
             win = tmux.find_seat_window(target, reg, session_states=session_states, env=env) if in_tm else None
+            if win and excluded_sids and _applicant_window(win, excluded_sids, session_states, env):
+                win = None
             sid, run_state, busy, waiting_user, conv = _seat_run_state_detail(
                 target, reg, session_states=session_states, env=env, win=win,
             )
@@ -1217,7 +1340,11 @@ def drain_queue(*, seat=None, env=None, now=None):
             use_agentapi = _can_use_agentapi(
                 sid, session_states, env=env, prefer_cache=True, win=win, require_session_ls=require_session_ls,
             )
+            if sid in excluded_sids:
+                sid, use_agentapi, win = '', False, None
             if not use_agentapi and (not win or not win.get('pane_id')):
+                for x in group:
+                    _push_blocking_once(x)
                 continue
             if (waiting_user and win
                     and ((session_states or {}).get(sid) or {}).get('question_in_flight')):

@@ -1003,7 +1003,8 @@ def seat_live_state(seat_id, reg, *, live_convs=None, session_states=None, pause
                     or (h == 'review' and seat_id == (rev or gov))
                     or (lead_dom and h == lead_dom)):
                 handling_inbox.append(it)
-    confirm_inbox = [it for it in handling_inbox if it.get('blocking') or it.get('kind') in ('confirm', 'unapproved')]
+    confirm_inbox = [it for it in handling_inbox
+                     if it.get('blocking') or it.get('kind') in ('confirm', 'unapproved', 'admit', 'admit-review')]
     queued_confirm = [q for q in queued if q.get('reason') in PANE_CONFIRM_REASONS]
 
     pause_scope = _paused_scope(paused, sids, seat_id, session_states)

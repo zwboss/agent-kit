@@ -436,21 +436,33 @@ def _wake_inbox_item(iid, *, env=None, start_watcher=True, now=None):
     item = _inbox_item_by_id(iid)
     if not item or item.get('status') != 'open':
         return None
+    from . import dispatch
     fp = _item_digest(item)
+    guard_key = f'{iid}:{fp[:12]}'
     seen = (_read_daily_wakeup().get('inbox') or {}).get(iid)
     if isinstance(seen, dict) and seen.get('fp') == fp:
-        return {'item_id': iid, 'action': 'deduped'}
-    from . import dispatch
-    res = dispatch.wake_upstream(
-        iid, source_seat='system', auto_open=False,
-        start_watcher=start_watcher, env=env, now=now, guard_key=f'{iid}:{fp[:12]}',
-    )
-    _record_daily_wakeup('inbox', iid, {
-        'fp': fp,
-        'kind': item.get('kind', ''),
-        'seat': res.get('seat', ''),
-        'action': res.get('action', ''),
-    }, now=now)
+        if seen.get('action') in ('woken', 'already-woken'):
+            return {'item_id': iid, 'action': 'deduped'}
+        if seen.get('action') == 'queued':
+            if guard_key in (dispatch._read_guard().get('woken_items') or {}):
+                return {'item_id': iid, 'action': 'deduped'}
+            if any(q.get('item_id') == iid and (not q.get('guard_key') or q['guard_key'] == guard_key)
+                   for q in dispatch.queue_items('queued')):
+                if start_watcher and dispatch.has_multi_window_upstream(iid, source_seat='system', env=env):
+                    dispatch.ensure_watcher(env=env)
+                return {'item_id': iid, 'action': 'deduped'}
+    options = dict(source_seat='system', start_watcher=start_watcher, env=env, now=now, guard_key=guard_key)
+    if item.get('kind') in ('unapproved', 'admit', 'admit-review'):
+        res = dispatch.enqueue_upstream_debounced(iid, delay_seconds=5.0, reason='daily_debounce', **options)
+    else:
+        res = dispatch.wake_upstream(iid, auto_open=False, **options)
+    if isinstance(res, dict) and res.get('action') in ('woken', 'queued', 'already-woken'):
+        _record_daily_wakeup('inbox', iid, {
+            'fp': fp,
+            'kind': item.get('kind', ''),
+            'seat': res.get('seat', ''),
+            'action': res['action'],
+        }, now=now)
     return res
 
 

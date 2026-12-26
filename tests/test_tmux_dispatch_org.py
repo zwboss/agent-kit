@@ -318,6 +318,212 @@ class TestOnboardingAndGenericExamples(Home):
                 self.assertIn('Frontend Lead', lvl3)
 
 
+class TestConfirmationWakeups(Home):
+    def setUp(self):
+        super().setUp()
+        self.gov = 'name:governance'
+        seats.set_governance(self.gov)
+
+    def test_created_flag_for_reused_and_expired_approvals(self):
+        options = dict(dedupe='approval', fingerprint='first', return_created=True)
+        iid, created = govern.add('unapproved', 'check', **options)
+        self.assertIs(created, True)
+        self.assertEqual(govern.add('unapproved', 'check', **options), (iid, False))
+        self.assertEqual(govern.add('unapproved', 'check', dedupe='approval', fingerprint='first'), iid)
+        self.assertEqual(govern.close(iid, govern.AUTO_EXPIRED, 'Expired approval list'), '')
+        self.assertEqual(govern.add('unapproved', 'check', **options), (iid, False))
+        options['fingerprint'] = 'second'
+        new_id, created = govern.add('unapproved', 'check', **options)
+        self.assertIs(created, True)
+        self.assertNotEqual(iid, new_id)
+
+    def test_upstream_debounce_cap_and_independent_batches(self):
+        def queue(now, **kwargs):
+            iid = govern.add('admit-review', 'review')
+            return dispatch.enqueue_upstream_debounced(iid, now=now, start_watcher=False, **kwargs)
+
+        queue(0)
+        queue(1, source_seat='other')
+        queue(2, reason='other')
+        queue(4)
+        last = queue(8)
+        self.assertEqual(last['not_before'], 10)
+        queued = dispatch.queued_for(self.gov)
+        self.assertEqual([q['created_unix'] for q in queued], [0, 1, 2, 4, 8])
+        self.assertEqual([q['not_before'] for q in queued], [10, 6, 7, 10, 10])
+        self.assertEqual(queue(10)['not_before'], 15)
+        self.assertEqual(dispatch.queue_items()[0]['not_before'], 10)
+
+    def test_upstream_excludes_self_and_watches_only_live_targets(self):
+        enqueue = dispatch.enqueue_upstream_debounced
+        own = govern.add('admit-review', 'own', self.gov)
+        other = govern.add('admit-review', 'other', reply_to='N-0001')
+        with patch.object(dispatch, 'ensure_watcher') as watch:
+            self.assertEqual(enqueue('missing')['action'], 'already-closed')
+            self.assertEqual(enqueue(own)['action'], 'no-window')
+            self.assertEqual(enqueue(other, source_seat=self.gov)['action'], 'no-window')
+            self.assertEqual(dispatch.queue_items(), [])
+            watch.assert_not_called()
+            with patch.object(dispatch, 'has_multi_window_upstream', return_value=True):
+                env = {}
+                self.assertEqual(enqueue(other, env=env, now=10, guard_key='change')['action'], 'queued')
+                watch.assert_called_once_with(env=env)
+            self.assertEqual(dispatch.queue_items()[0]['chain_id'], 'N-0001')
+
+    def test_desktop_global_ls_requires_configured_reachable_endpoint(self):
+        sid = '11111111-1111-1111-1111-111111111111'
+        seats.set_governance(f'dir:{self.project}', session_id=sid)
+        iid = govern.add('admit-review', 'review')
+        endpoint = dict(address='127.0.0.1:12345', token='test-token')
+        env = dict(ANTIGRAVITY_LS_ADDRESS=endpoint['address'], ANTIGRAVITY_CSRF_TOKEN=endpoint['token'])
+        with patch.object(antigravity_api, 'resolve_agentapi_cmd', return_value=['agentapi']), \
+                patch.object(antigravity_api, '_address_reachable', return_value=True) as probe, \
+                patch.object(dispatch, 'ensure_watcher') as watch:
+            store.write_json(store.state(antigravity_api.LS_CACHE), {})
+            dispatch.enqueue_upstream_debounced(iid, env={})
+            self.assertFalse(dispatch.has_multi_window_upstream(iid, env=dict(env, ANTIGRAVITY_LS_VERSION='cli-1')))
+            self.assertFalse(dispatch.has_multi_window_upstream(iid, env=dict(env, AGENT_KIT_NO_TMUX='1')))
+            probe.assert_not_called()
+            watch.assert_not_called()
+            self.assertTrue(dispatch.has_multi_window_upstream(iid, env=env))
+            store.write_json(store.state(antigravity_api.LS_CACHE), endpoint)
+            probe.return_value = False
+            self.assertFalse(dispatch.has_multi_window_upstream(iid, env={}))
+            probe.return_value = True
+            dispatch.enqueue_upstream_debounced(iid, env={})
+            watch.assert_called_once_with(env={})
+
+    def _drain_approval(self, now, **response):
+        with patch.object(dispatch, '_seat_run_state_detail', return_value=('session', 'idle', False, False, {})), \
+                patch.object(dispatch, '_can_use_agentapi', return_value=True), \
+                patch.object(antigravity_api, 'send_agentapi_message', return_value=response):
+            event, = dispatch.drain_queue(now=now, env={})
+        return event['action']
+
+    def test_daily_restarts_watcher_for_offline_queue_without_requeueing(self):
+        from agentkit import daily
+        iid = govern.add('unapproved', 'check')
+        env = {}
+        with patch.object(dispatch, 'has_multi_window_upstream', side_effect=[False, True]) as live, \
+                patch.object(dispatch, 'ensure_watcher') as watch:
+            first = daily._wake_inbox_item(iid, now=100, env=env)
+            self.assertEqual(first['action'], 'queued')
+            watch.assert_not_called()
+            self.assertEqual(daily._wake_inbox_item(iid, now=120, env=env)['action'], 'deduped')
+            live.assert_called_with(iid, source_seat='system', env=env)
+            watch.assert_called_once_with(env=env)
+        pending, = dispatch.queue_items()
+        self.assertEqual((pending['id'], pending['not_before']), (first['queue_id'], 105))
+
+    def test_daily_retries_historical_failed_wakeups(self):
+        from agentkit import daily
+        for action in ('ls-offline', 'no-window'):
+            with self.subTest(action=action):
+                iid = govern.add('unapproved', 'check')
+                fp = daily._item_digest(daily._inbox_item_by_id(iid))
+                daily._record_daily_wakeup('inbox', iid, dict(fp=fp, action=action), now=100)
+                retry = daily._wake_inbox_item(iid, now=120, start_watcher=False)
+                self.assertEqual(retry['action'], 'queued')
+                self.assertEqual(daily._read_daily_wakeup()['inbox'][iid]['action'], 'queued')
+
+    def test_daily_requeues_after_async_ls_failure(self):
+        from agentkit import daily
+        iid = govern.add('unapproved', 'check', fingerprint='first')
+        first = daily._wake_inbox_item(iid, now=100, start_watcher=False)
+        self.assertEqual(first['action'], 'queued')
+        self.assertEqual(self._drain_approval(105, ok=False, reason='ls_offline'), 'ls-offline')
+        retry = daily._wake_inbox_item(iid, now=140, start_watcher=False)
+        self.assertEqual(retry['action'], 'queued')
+        self.assertNotEqual(retry['queue_id'], first['queue_id'])
+        self.assertEqual(self._drain_approval(145, ok=True), 'woken')
+        self.assertEqual(daily._wake_inbox_item(iid, now=180, start_watcher=False)['action'], 'deduped')
+
+    def test_daily_fingerprints_have_independent_hop_limits(self):
+        from agentkit import daily
+        for index, fp in enumerate('ABCDE'):
+            iid = govern.add('unapproved', 'check', dedupe='approval', fingerprint=fp)
+            start = 100 + index * 40
+            self.assertEqual(daily._wake_inbox_item(iid, now=start, start_watcher=False)['action'], 'queued')
+            self.assertEqual(self._drain_approval(start + 5, ok=True), 'woken')
+        self.assertEqual(len(govern.open_items()), 1)
+
+    def test_expired_debounce_restarts_on_fingerprint_change(self):
+        from agentkit import daily
+        iid = govern.add('unapproved', 'check', dedupe='approval', fingerprint='first')
+        first = daily._wake_inbox_item(iid, now=100, start_watcher=False)
+        self.assertEqual(govern.add('unapproved', 'check', dedupe='approval', fingerprint='second'), iid)
+        next_wake = daily._wake_inbox_item(iid, now=120, start_watcher=False)
+        self.assertEqual(next_wake['queue_id'], first['queue_id'])
+        self.assertEqual(next_wake['not_before'], 125)
+        pending, = dispatch.queue_items()
+        self.assertEqual(pending['chain_id'], pending['guard_key'])
+
+    def test_cooldown_does_not_join_new_debounce_batch(self):
+        dispatch._record_wakeup(['previous'], source_seat='system:admit', target_seat=self.gov, now=105)
+        old = govern.add('admit-review', 'old')
+        dispatch.enqueue_upstream_debounced(old, now=126, start_watcher=False)
+        self.assertEqual(dispatch.drain_queue(now=131), [])
+        new = govern.add('admit-review', 'new')
+        dispatch.enqueue_upstream_debounced(new, now=132, start_watcher=False)
+        self.assertEqual([(q['reason'], q['not_before']) for q in dispatch.queue_items()],
+                         [('cooldown', 135), ('admit_debounce', 137)])
+
+    def test_drain_sees_wakeups_recorded_while_waiting_for_queue_lock(self):
+        iid = govern.add('admit-review', 'review')
+        dispatch.enqueue_upstream_debounced(iid, now=100, start_watcher=False)
+        dispatch.enqueue('name:worker', '', 'todo', direction='self_todo', guard_key='todo')
+        locked = store.locked
+
+        def after_other_drain(path, *args, **kwargs):
+            if path == store.state(dispatch.QUEUE_FILE):
+                dispatch._record_wakeup([iid], now=104)
+                dispatch._record_self_todo_wakeup('name:worker', 'todo', 'todo', now=104)
+            return locked(path, *args, **kwargs)
+
+        with patch.object(store, 'locked', side_effect=after_other_drain):
+            events = dispatch.drain_queue(now=105, env={})
+        self.assertEqual([e['action'] for e in events], ['already-woken', 'already-woken'])
+
+    def test_daily_retry_and_fingerprint_change(self):
+        from agentkit import daily
+        iid = govern.add('unapproved', 'check', dedupe='approval', fingerprint='first')
+        with patch.object(dispatch, 'resolve_upstream_seat', return_value=''):
+            self.assertEqual(daily._wake_inbox_item(iid, now=100)['action'], 'no-window')
+        self.assertFalse(store.state(daily.DAILY_WAKEUP_FILE).exists())
+        first = daily._wake_inbox_item(iid, now=101, start_watcher=False)
+        self.assertEqual((first['action'], first['not_before']), ('queued', 106))
+        self.assertEqual(daily._wake_inbox_item(iid, now=102)['action'], 'deduped')
+        initial, = dispatch.queue_items()
+        self.assertEqual((initial['source_seat'], initial['reason']), ('system', 'daily_debounce'))
+        self.assertEqual(initial['not_before'], 106)
+        self.assertEqual(govern.add('unapproved', 'check', dedupe='approval', fingerprint='second'), iid)
+        updated = daily._wake_inbox_item(iid, now=103, start_watcher=False)
+        self.assertEqual((updated['action'], updated['not_before']), ('queued', 108))
+        latest, = dispatch.queue_items()
+        self.assertNotEqual(initial['guard_key'], latest['guard_key'])
+        self.assertEqual(latest['guard_key'], iid + ':' + daily._read_daily_wakeup()['inbox'][iid]['fp'][:12])
+        other = govern.add('confirm', 'check rule')
+        with patch.object(dispatch, 'wake_upstream', return_value={'action': 'ls-offline'}):
+            daily._wake_inbox_item(other)
+        self.assertNotIn(other, daily._read_daily_wakeup()['inbox'])
+
+    def test_confirmation_badge_excludes_waiting_todos(self):
+        from agentkit import todo
+        reg = seats.registry()
+        for kind in ('admit-review', 'admit', 'unapproved', 'confirm'):
+            with self.subTest(kind=kind):
+                item = dict(id='I-0001', kind=kind, status='open', blocking=False)
+                row = antigravity_api.seat_live_state(self.gov, reg, open_inbox=[item], brain_dirs=[])
+                self.assertEqual(row['status'], 'confirm')
+                self.assertEqual(row['badge'], '?·1')
+                self.assertEqual(row['confirm_inbox'], [item])
+        todo.file_of(self.gov).write_text('- [ ] Choose a date\n  waiting: user\n')
+        row = antigravity_api.seat_live_state(self.gov, reg, open_inbox=[], brain_dirs=[])
+        self.assertEqual(len(row['waiting_todos']), 1)
+        self.assertNotEqual(row['status'], 'confirm')
+        self.assertNotIn('?', row['badge'])
+
+
 class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
     def setUp(self):
         super().setUp()
@@ -2233,6 +2439,9 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         self.assertIn(journal_seat, dw.get('brief', {}))
         unapproved_item = next(x for x in govern.open_items() if x['kind'] == 'unapproved')
         self.assertIn(unapproved_item['id'], dw.get('inbox', {}))
+        pending, = [q for q in dispatch.queued_for(gov_seat) if q['item_id'] == unapproved_item['id']]
+        self.assertEqual(pending['reason'], 'daily_debounce')
+        dispatch.drain_queue(now=pending['not_before'])
 
         calls_after_run1 = [json.loads(line) for line in log_file.read_text().splitlines()]
         woken_sids = {c['argv'][2] for c in calls_after_run1}
@@ -2253,11 +2462,13 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         todo_mod.file_of(lead).write_text(
             todo_mod.file_of(lead).read_text() + '- [ ] Second unapproved\n  verify: echo second-unapproved\n'
         )
-        # Advance dispatch cooldown so the immediate re-wakeup is sent right away rather than cooled down.
+        # Clear the pair cooldown to isolate the new fingerprint's debounce deadline.
         with store.update_json(store.state(dispatch.GUARD_FILE), within=store.state()) as g:
             g['pair_last_wake'] = {}
         with mock.patch.object(dispatch, 'ensure_watcher', return_value=True):
             daily.run()
+        pending, = [q for q in dispatch.queued_for(gov_seat) if q['item_id'] == unapproved_item['id']]
+        dispatch.drain_queue(now=pending['not_before'])
         calls_after_run3 = [json.loads(line) for line in log_file.read_text().splitlines()]
         self.assertGreater(len(calls_after_run3), len(calls_after_run2))
         self.assertTrue(any(unapproved_item['id'] in c['argv'][3] for c in calls_after_run3[len(calls_after_run2):]))

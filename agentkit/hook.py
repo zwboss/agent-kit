@@ -525,15 +525,19 @@ def errors_notice(s, delivery):
     delivery.add(t('hook.errors', f=f), on_accept=lambda: s.update(errors_told=m))
 
 
+def _log_hook_error(source):
+    try:
+        store.append_line(store.state('hook-errors.log'), f'{time.strftime("%F %T")} {source}\n{traceback.format_exc()}')
+    except (OSError, store.LockTimeout):
+        pass
+
+
 def jot(fn, *args, **kw):
     """Write to the journal; a failure there is logged and never changes what the hook decides."""
     try:
         return fn(*args, **kw)
     except Exception:
-        try:
-            store.append_line(store.state('hook-errors.log'), f'{time.strftime("%F %T")} journal\n{traceback.format_exc()}')
-        except OSError:
-            pass
+        _log_hook_error('journal')
         return None
 
 
@@ -553,12 +557,19 @@ def register_session(e, s, ctx):
 
 def on_session_start(e, s, ctx):
     status = register_session(e, s, ctx)
-    if status == 'admitted' and ctx['tier'] >= 1:
-        govern.add('admit-review', t('seat.admitted-auto', seat=who(ctx)), ctx['seat'], ctx['project'],
-                   ref=ctx['seat'], dedupe=f"admit:{ctx['seat']}")
-    elif status == 'pending':
-        govern.add('admit', t('seat.waiting', seat=who(ctx)), ctx['seat'], ctx['project'], ref=ctx['seat'],
-                   dedupe=f"admit:{ctx['seat']}")
+    if status == 'pending' or (status == 'admitted' and ctx['tier'] >= 1):
+        kind, message = ('admit', 'seat.waiting') if status == 'pending' else ('admit-review', 'seat.admitted-auto')
+        iid, created = govern.add(
+            kind, t(message, seat=who(ctx)), ctx['seat'], ctx['project'], ref=ctx['seat'],
+            dedupe=f"admit:{ctx['seat']}", session=e.get('session', ''), return_created=True, notify=False,
+        )
+        if created and not ctx.get('governance') and not ctx.get('ephemeral'):
+            try:
+                from . import dispatch
+                dispatch.enqueue_upstream_debounced(iid, source_seat='system:admit', delay_seconds=5.0,
+                                                    reason='admit_debounce')
+            except Exception:
+                _log_hook_error('admit wakeup')
     if config.feature('norms'):
         old = norms.stale(config.config().get('harnesses') or [])
         if old:
