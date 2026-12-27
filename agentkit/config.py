@@ -224,8 +224,44 @@ def validated_patterns(pol, defaults):
     return pol, warnings
 
 
+def policy_seat_key(value):
+    return f'name:{value}' if value and ':' not in value else value
+
+
+def direct_peer_pair(pair):
+    if not string_list(pair) or len(pair) != 2:
+        return None
+    if any(not value or value != value.strip() for value in pair):
+        return None
+    a, b = (policy_seat_key(value) for value in pair)
+    if a == b:
+        return None
+    for key in (a, b):
+        kind, _, value = key.partition(':')
+        if kind == 'name' and value and value == value.strip():
+            continue
+        if kind != 'dir' or not os.path.isabs(value):
+            return None
+    return [a, b]
+
+
 def validated_overrides(pol, warnings, ids):
     from .i18n import t
+    if 'direct_peers' in pol:
+        pairs = []
+        seen = set()
+        if not isinstance(pol['direct_peers'], list):
+            warnings.append(t('policy.bad-override', key='direct_peers', field='direct_peers', expected='list'))
+        else:
+            for index, entry in enumerate(pol['direct_peers']):
+                pair = direct_peer_pair(entry)
+                if pair is None:
+                    warnings.append(t('policy.bad-override', key='direct_peers', field=f'direct_peers[{index}]',
+                                      expected='[seat_a, seat_b]'))
+                elif frozenset(pair) not in seen:
+                    seen.add(frozenset(pair))
+                    pairs.append(pair)
+        pol = dict(pol, direct_peers=pairs)
     if 'inbox_error_sources' in pol and not string_list(pol['inbox_error_sources']):
         warnings.append(t('policy.bad-override', key='inbox_error_sources', field='inbox_error_sources',
                           expected='list[str]'))
@@ -311,7 +347,7 @@ def policy():
         settings = directory / 'settings.json'
         try:
             values = decode_policy(settings.read_text())
-            for user_only in (option, 'language'):
+            for user_only in (option, 'language', 'direct_peers'):
                 if user_only in values:
                     warnings.append(t('policy.user-only', pack=directory.name, key=user_only))
                     del values[user_only]

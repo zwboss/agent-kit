@@ -601,6 +601,7 @@ def pane_agy_pids(pane_id, *, pane_pid='', env=None, proc_table=None):
 def _window_entry(win, pane, bg_tasks=None):
     return {
         'session': win['session'],
+        'session_id': win.get('tag_session', ''),
         'window_index': win['window_index'],
         'window_id': win['window_id'],
         'window_name': win['window_name'],

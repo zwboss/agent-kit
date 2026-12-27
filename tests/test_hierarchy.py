@@ -8,7 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from helpers import Home, load
-from agentkit import adopt, builtin, config, govern, journal, memory, norms, seats, session, store, todo
+from agentkit import (adopt, builtin, config, dispatch, govern, hook, journal, memory, norms,
+                      seats, session, shell, store, todo)
 from agentkit.i18n import t
 
 
@@ -2248,3 +2249,311 @@ class Hierarchy(Home):
         self.assertNotIn('name:first-race', seats.registry()['seats'])
         store.write_json(session._file(sid), dict(raw, seat='name:first-race'))
         self.assertEqual(session.load(sid)['seat'], 'name:final-race')
+
+
+class DirectPeers(Home):
+    a, b, c = 'name:worker-a', 'name:worker-b', 'name:worker-c'
+    lead = 'name:lead-a'
+
+    def setUp(self):
+        super().setUp()
+        seats.set_governance('name:control')
+        seats.admit(self.lead, lead=True)
+        for seat in (self.a, self.b, self.c):
+            sid = seat[5:]
+            seats.admit(seat, parent=self.lead, session_id=sid)
+            session.save(sid, {'sid': sid, 'seat': seat})
+
+    def check_command(self, seat, args, allowed, sid=None):
+        sid = sid or seat[5:]
+        command = 'agent-kit ' + args
+        ctx = dict(seat=seat, session=sid, registry=seats.registry())
+        self.assertEqual(builtin.delegated_cmd(shell.commands(command)[0], ctx), allowed, command)
+        blocks, _, _ = hook.judge(seat, str(self.project), command=command, session_id=sid)
+        if allowed:
+            self.assertEqual(blocks, [], command)
+        else:
+            self.assertIn('AK-governance-files', dict(blocks), command)
+
+    def test_bidirectional_delivery_and_lead_authority(self):
+        seats.admit('name:lead-b', lead=True)
+        for parent_a, parent_b, pair in ((self.lead, self.lead, [self.a, self.b]),
+                                         (self.lead, 'name:lead-b', ['worker-a', 'worker-b']),
+                                         ('', '', ['worker-a', self.b])):
+            with self.subTest(parents=(parent_a, parent_b)):
+                self.policy(direct_peers=[pair])
+                seats.move(self.a, parent_a)
+                seats.move(self.b, parent_b)
+                self.assertFalse({self.a, self.b} & seats.named_in_policy())
+                for source, target, lead in ((self.a, self.b, parent_b), (self.b, self.a, parent_a)):
+                    sid = source[5:]
+                    self.assertTrue(seats.authorize(source, sid, 'tell', target))
+                    if lead:
+                        for action in ('manage_child', 'tell', 'assign'):
+                            self.assertTrue(seats.authorize(lead, '', action, target))
+                    for args in (f'tell {target[5:]} message', f'dispatch {target} message',
+                                 f'tell --now --trigger wake --reply-to=ref {target[5:]} message',
+                                 f'dispatch --trigger=wake --reply-to ref {target[5:]} message'):
+                        self.check_command(source, args, True)
+                    env = {'AGENT_KIT_SESSION': sid, 'AGENT_KIT_NO_TMUX': '1', 'AGENT_KIT_DISABLE_AGENTAPI': '1'}
+                    for cmd in (['tell'], ['dispatch', '--json'], ['tell', '--now', '--json']):
+                        code, out, err = self.cli(*cmd, target[5:], 'message', env=env)
+                        self.assertEqual(code, 0, err)
+                        mid = json.loads(out)['notice_id'] if '--json' in cmd else out.strip()
+                        notice, = store.read_json(govern.seatbox(target), {})['items']
+                        self.assertEqual((notice['id'], notice['from']), (mid, source))
+                        self.assertEqual((notice['domain'], notice['domain_epoch']), seats.membership(target))
+                        delivered, = govern.deliver(target, session_id=target[5:])
+                        self.assertEqual((delivered['from'], delivered['text']), (source, 'message'))
+
+    def test_unpaired_and_unadmitted_seats(self):
+        pending, missing = 'name:seat-a', 'name:seat-b'
+        self.policy(strict=True, direct_peers=[[self.a, peer] for peer in (self.b, pending, missing)])
+        self.assertEqual(seats.on_session_start(pending, 'pending'), 'pending')
+        for peer in (self.c, pending, missing):
+            for source, target in ((self.a, peer), (peer, self.a)):
+                with self.subTest(source=source, target=target):
+                    actor = (source, source[5:])
+                    self.assertFalse(seats.authorize(*actor, 'tell', target))
+                    for cmd in ('tell', 'dispatch'):
+                        self.check_command(source, f'{cmd} {target} message', False)
+                    for send in (govern.tell, dispatch.dispatch):
+                        with self.assertRaisesRegex(ValueError, 'seat authority denied: tell'):
+                            send(target, 'message', actor=actor)
+        self.assertFalse(seats.authorize(self.a, 'worker-a', 'tell', self.a))
+
+    def test_sessions_need_a_registered_identity(self):
+        directory = f'dir:{self.project}'
+        seats.admit(directory, session_id='known')
+        self.policy(strict=True, inherit_dir_sessions=False, direct_peers=[[directory, self.b], [self.a, self.b]])
+        for sid, allowed in (('known', True), ('unknown', False)):
+            self.assertEqual(seats.authorize(directory, sid, 'tell', self.b), allowed)
+            self.check_command(directory, 'dispatch worker-b message', allowed, sid)
+        with self.assertRaisesRegex(ValueError, 'seat authority denied: tell'):
+            govern.tell(self.b, 'message', actor=(directory, 'unknown'))
+        cmd = shell.commands('agent-kit tell worker-b message')[0]
+        self.assertFalse(builtin.delegated_cmd(cmd, dict(ephemeral=True, seat=self.a, session='worker-a')))
+        session.save('temporary', dict(sid='temporary', seat=self.a, ephemeral=True))
+        code, _, err = self.cli('tell', self.b, 'message', env={'AGENT_KIT_SESSION': 'temporary'})
+        self.assertNotEqual(code, 0)
+        self.assertIn('no registered seat', err)
+        self.assertFalse(govern.deliver(self.b))
+
+    def test_direct_peers_grant_no_management_or_queue_controls(self):
+        self.policy(direct_peers=[[self.a, self.b]])
+        for action in ('admit_child', 'manage_child', 'assign', 'todo_read', 'history_target'):
+            self.assertFalse(seats.authorize(self.a, 'worker-a', action, self.b))
+        domain = seats.domain(self.b)
+        self.assertFalse(seats.authorize(self.a, 'worker-a', 'domain_write', domain))
+        self.assertFalse(seats.authorize(self.a, 'worker-a', 'inbox_handle', {'handler': domain}))
+        item = govern.add('proposal', 'message', self.b, notify=False)
+        for args in ('seat admit worker-b', 'seat new worker-b', 'seat duty worker-b',
+                     'todo assign worker-b task', 'transcript worker-b', f'inbox close {item}',
+                     f'inbox escalate {item}', 'dispatch --status', 'dispatch worker-b --status'):
+            self.check_command(self.a, args, False)
+        for source in (self.a, self.lead):
+            for args in ('--drain name:worker-b', '--watch-queue name:worker-b', 'worker-b --drain',
+                         '--status worker-b --watch-queue', '--drain --status worker-b',
+                         '--poll=1 --watch-queue worker-b', 'worker-b --dra', '--trigger --drain worker-b'):
+                self.check_command(source, 'dispatch ' + args, False)
+            for args in ('-- worker-b --drain', 'worker-b -- --status', '--trigger=--watch-queue worker-b message'):
+                self.check_command(source, 'dispatch ' + args, True)
+        self.check_command(self.lead, 'dispatch --status', True)
+
+    def test_launch_overrides_require_management_before_writing(self):
+        self.policy(direct_peers=[[self.a, self.b]])
+        env = {'AGENT_KIT_SESSION': 'worker-a', 'AGENT_KIT_NO_TMUX': '1', 'AGENT_KIT_DISABLE_AGENTAPI': '1'}
+        for cmd in (['dispatch'], ['tell', '--now'], ['tell']):
+            for option in (['--cwd', str(self.project)], ['--harness=codex'], ['--cwd='], ['--harness=']):
+                args = [*cmd, 'worker-b', 'message', *option]
+                self.check_command(self.a, shlex.join(args), False)
+                self.check_command(self.lead, shlex.join(args), True)
+                code, _, err = self.cli(*args, env=env)
+                self.assertNotEqual(code, 0)
+                reason = 'manage_child' if cmd == ['tell'] else 'dispatch launch override'
+                self.assertIn('seat authority denied: ' + reason, err)
+            self.check_command(self.a, shlex.join([*cmd, 'worker-b', '--', '--cwd']), True)
+        for option in ('cwd', 'harness'):
+            with self.assertRaisesRegex(ValueError, 'dispatch launch override'):
+                dispatch.dispatch(self.b, 'message', actor=(self.a, 'worker-a'), **{option: ''})
+        self.assertEqual(govern.deliver(self.b), [])
+        with mock.patch.object(dispatch, '_attempt_wakeup') as wake:
+            dispatch.dispatch(self.b, 'message', actor=(self.lead, ''), cwd=str(self.project), harness='codex')
+            self.assertEqual(wake.call_args.kwargs['cwd'], str(self.project))
+            self.assertEqual(wake.call_args.kwargs['harness'], 'codex')
+
+    def test_queue_cli_authorizes_parsed_flags_and_requires_sessions(self):
+        self.policy(direct_peers=[[self.a, self.b]])
+        for sid, seat in (('control', 'name:control'), ('lead-a', self.lead)):
+            session.save(sid, dict(sid=sid, seat=seat))
+        for flags in (['--drain'], ['--watch-queue', '--max-seconds=0'], ['--status', '--drain'], ['--status']):
+            status_only = flags == ['--status']
+            for sid in ('', 'worker-a', 'lead-a', 'control'):
+                with self.subTest(flags=flags, sid=sid):
+                    code, _, err = self.cli('dispatch', *flags, env={'CODEX_CI': '1', 'AGENT_KIT_SESSION': sid})
+                    if sid == 'control' or (sid == 'lead-a' and status_only):
+                        self.assertEqual(code, 0, err)
+                        continue
+                    self.assertNotEqual(code, 0)
+                    if not sid and not status_only:
+                        self.assertIn('no registered seat', err)
+                    else:
+                        self.assertIn('seat authority denied: ' + ('dispatch status' if status_only else 'hierarchy'), err)
+
+    def test_unbound_directory_sessions_cannot_consume_or_send_peer_messages(self):
+        directory = f'dir:{self.project}'
+        seats.admit(directory, session_id='known')
+        self.policy(strict=True, inherit_dir_sessions=False, direct_peers=[[directory, self.a]])
+        for pinned, sid in ((False, 'known'), (True, 'bound')):
+            if pinned:
+                seats.set_governance(directory, session_id=sid)
+                self.policy(governance_seat=directory)
+                self.assertIn(directory, seats.named_in_policy())
+            self.assertFalse(seats.authorize(directory, 'unknown', 'tell', self.a))
+            mid = govern.tell(directory, 'message', actor=(self.a, 'worker-a'))
+            box = govern.seatbox(directory)
+            before = box.read_bytes()
+            self.assertEqual(govern.deliver(directory, session_id='unknown'), [])
+            self.assertEqual(box.read_bytes(), before)
+            self.assertEqual(govern.deliver(directory, session_id=sid)[0]['id'], mid)
+        self.assertFalse(seats.session_registered(seats.registry(), 'name:missing', 'unknown'))
+
+    def test_directory_governance_without_bindings_does_not_register_inbox_sessions(self):
+        directory = f'dir:{self.project}'
+        seats.admit(directory, session_id='known')
+        self.policy(strict=True, inherit_dir_sessions=False, governance_seat=directory,
+                    direct_peers=[[directory, self.a]])
+        for registered in (False, True):
+            if registered:
+                seats.set_governance(directory)
+            reg = seats.registry()
+            self.assertTrue(seats._is_governance(reg, directory, 'unknown'))
+            self.assertFalse(seats.session_registered(reg, directory, 'unknown'))
+            mid = govern.tell(directory, 'message', actor=(self.a, 'worker-a'))
+            self.assertEqual(govern.deliver(directory, session_id='unknown'), [])
+            self.assertEqual(govern.deliver(directory, session_id='known')[0]['id'], mid)
+
+    def test_only_virtual_named_governance_can_receive_without_registration(self):
+        self.policy(strict=True, governance_seat='virtual')
+        for seat in ('name:virtual', 'name:missing'):
+            self.assertNotIn(seat, seats.registry()['seats'])
+            mid = govern.tell(seat, 'message')
+            received = govern.deliver(seat, session_id='caller')
+            self.assertEqual([item['id'] for item in received], [mid] if seat == 'name:virtual' else [])
+
+    def test_hook_distinguishes_peer_and_governance_messages_in_both_languages(self):
+        self.policy(direct_peers=[[self.a, self.b]])
+        domain, epoch = seats.membership(self.b)
+        ctx = dict(seat=self.b, session='worker-b', registry=seats.registry(), domain=domain, domain_epoch=epoch)
+        for language, prefix in (('zh', '来自'), ('en', 'from')):
+            self.policy(language=language)
+            for peer in (False, True):
+                govern.tell(self.b, 'system message')
+                govern.tell(self.b, 'control message', actor=('name:control', ''))
+                govern.tell(self.b, 'task', actor=(self.a, 'worker-a'), kind='dispatch')
+                if peer:
+                    govern.tell(self.b, 'notice', actor=(self.a, 'worker-a'))
+                    govern.tell(self.b, 'update', actor=(self.lead, ''))
+                delivery = session.Delivery(4000)
+                hook.seat_messages(ctx, delivery)
+                text, = delivery.parts
+                self.assertIn(f'[{prefix} {self.a}] task', text)
+                self.assertIn(f'[{prefix} name:control] control message', text)
+                self.assertNotIn(f'[{prefix} system]', text)
+                if peer:
+                    self.assertIn(t('seatbox.peer-head', n=4), text)
+                    self.assertNotIn(t('seatbox.head', n=4), text)
+                    self.assertIn(f'[{prefix} {self.a}] notice', text)
+                    self.assertIn(f'[{prefix} {self.lead}] update', text)
+                else:
+                    self.assertIn(t('seatbox.head', n=2), text)
+
+    def test_runtime_peer_keys_preserve_whitespace(self):
+        self.policy(direct_peers=[[' worker-a ', self.b]])
+        other = self.a + ' '
+        seats.admit(other, parent=self.lead)
+        reg = seats.registry()
+        self.assertFalse(seats.are_direct_peers(self.a, self.b, reg=reg))
+        self.assertEqual(config.policy_warnings(), [
+            t('policy.bad-override', key='direct_peers', field='direct_peers[0]', expected='[seat_a, seat_b]')])
+        self.policy(direct_peers=[['worker-a', self.b]])
+        self.assertTrue(seats.are_direct_peers(self.a, self.b, reg=reg))
+        for a, b in ((other, self.b), (self.b, other)):
+            self.assertFalse(seats.are_direct_peers(a, b, reg=reg))
+            self.assertFalse(seats.authorize(a, '', 'tell', b, reg=reg))
+
+    def test_pair_validation_deduplicates_in_input_order(self):
+        invalid = ['name: worker-b', 'dir:relative', 'dir:', 'unknown:worker-b',
+                   ' worker-b', 'worker-b ', self.b + ' ', f'dir:{self.project} ']
+        directory = f'dir:{self.project}/shared folder'
+        self.policy(direct_peers=[[self.a, x] for x in invalid] +
+                    [['worker-b', self.a], [self.a, self.b], [directory, self.c], ['worker-c', directory]])
+        self.assertEqual(config.policy()['direct_peers'], [[self.b, self.a], [directory, self.c]])
+        self.assertEqual(len(config.policy_warnings()), len(invalid))
+
+    def test_rename_preserves_colons_and_does_not_rewrite_directory_keys(self):
+        directory = f'dir:{self.project}'
+        named = 'name:' + directory
+        seats.admit(named)
+        self.policy(direct_peers=[['worker-a', self.b], [directory, self.b], [named, self.c]])
+        seats.rename(self.a, 'name:name:c')
+        seats.rename(named, 'name:renamed')
+        self.assertEqual(store.read_json(store.path('policy.json'))['direct_peers'],
+                         [['name:name:c', self.b], [directory, self.b], ['name:renamed', self.c]])
+
+    def test_only_user_policy_can_define_peers(self):
+        self.assertEqual(config.policy()['direct_peers'], [])
+        self.assertNotIn('direct_peers', govern.PROTECTED_KEYS)
+        settings = {'direct_peers': [[self.a, self.b]]}
+        path = store.path('policy.json')
+        for seat in (self.a, self.lead):
+            blocks, _, _ = hook.judge(seat, str(self.project), write=str(path), text=json.dumps(settings))
+            self.assertIn('AK-governance-files', dict(blocks))
+        store.write_json(self.tmp / 'packs' / 'example' / 'settings.json', settings)
+        with mock.patch.object(config, 'PACKS', self.tmp / 'packs'):
+            self.policy(packs=['example'])
+            self.assertEqual(config.policy()['direct_peers'], [])
+            self.assertEqual(config.policy_warnings(), [t('policy.user-only', pack='example', key='direct_peers')])
+            self.assertFalse(seats.authorize(self.a, 'worker-a', 'tell', self.b))
+            before = path.read_text()
+            self.policy(**settings)
+            self.assertEqual(govern.guard_policy_write(path, before), [])
+            self.assertTrue(seats.authorize(self.a, 'worker-a', 'tell', self.b))
+
+    def test_bad_entries_warn_and_only_valid_pairs_survive(self):
+        self.policy(direct_peers={self.a: self.b})
+        self.assertEqual(config.policy()['direct_peers'], [])
+        self.assertEqual(config.policy_warnings(), [
+            t('policy.bad-override', key='direct_peers', field='direct_peers', expected='list')])
+        invalid = [None, self.b, [], [self.b], [self.a, self.b, self.c], [self.a, 1], [self.a, ' '],
+                   [self.a, 'name:'], [self.a, ':worker-b'], [self.a, self.a], [' worker-a ', self.a]]
+        invalid.append([' worker-a ', ' name:worker-c '])
+        self.policy(direct_peers=invalid + [['worker-a', 'name:worker-c']])
+        self.assertEqual(len(config.policy_warnings()), len(invalid))
+        self.assertTrue(all('direct_peers' in msg for msg in config.policy_warnings()))
+        self.assertFalse(seats.authorize(self.a, 'worker-a', 'tell', self.b))
+        self.assertTrue(seats.authorize(self.a, 'worker-a', 'tell', self.c))
+
+    def test_rename_does_not_transfer_peer_access_through_whitespace(self):
+        malformed = ['worker-a ', self.c]
+        self.policy(direct_peers=[malformed, [self.b, 'worker-a'], [self.b, self.c]])
+        seats.rename(self.a, 'name:next')
+        self.assertEqual(store.read_json(store.path('policy.json'))['direct_peers'],
+                         [malformed, [self.b, 'next'], [self.b, self.c]])
+        seats.admit('name:other')
+        seats.rename('name:next', 'name:other ')
+        self.assertEqual(store.read_json(store.path('policy.json'))['direct_peers'], [malformed, [self.b, self.c]])
+        self.assertFalse(seats.are_direct_peers(self.b, 'name:other', reg=seats.registry()))
+
+    def test_rename_preserves_spelling_and_resolves_old_keys(self):
+        self.policy(direct_peers=[['worker-a', self.b], [self.c, self.a]])
+        new = 'name:seat-a'
+        seats.rename(self.a, new)
+        self.assertEqual(store.read_json(store.path('policy.json'), {})['direct_peers'],
+                         [['seat-a', self.b], [self.c, new]])
+        reg = seats.registry()
+        self.assertTrue(seats.are_direct_peers('worker-a', self.b, reg=reg))
+        self.assertTrue(seats.authorize(new, 'worker-a', 'tell', self.b, reg=reg))
+        self.policy(direct_peers=[[self.a, self.b], [self.a, new]])
+        self.assertTrue(seats.are_direct_peers(self.b, new, reg=reg))
+        self.assertFalse(seats.are_direct_peers(self.a, new, reg=reg))

@@ -273,18 +273,27 @@ def todo_lines(ctx, full):
 
 
 def seat_messages(ctx, delivery):
-    """What governance told this seat since its last message (only what fits is marked delivered)."""
+    """Show incoming messages with their senders. Only messages that fit are marked delivered."""
     if not ctx['seat']:
         return
+    reg = ctx.get('registry') or seats.registry()
+    gov = seats.governance_of(reg)
+
+    def line(m):
+        sender = m.get('from')
+        tag = t('seatbox.from', sender=sender) + ' ' if sender and sender != 'system' else ''
+        return f"\n- {m['id']} {tag}{m['text']}"
 
     def format_messages(msgs):
         dispatches = [m for m in msgs if m.get('kind') == 'dispatch']
         notices = [m for m in msgs if m.get('kind') != 'dispatch']
         parts = []
         if dispatches:
-            parts.append(t('seatbox.dispatch-head', n=len(dispatches)) + ''.join(f"\n- {m['id']} {m['text']}" for m in dispatches))
+            parts.append(t('seatbox.dispatch-head', n=len(dispatches)) + ''.join(map(line, dispatches)))
         if notices:
-            parts.append(t('seatbox.head', n=len(notices)) + ''.join(f"\n- {m['id']} {m['text']}" for m in notices))
+            peer = any(m.get('from') and m['from'] not in (gov, 'system') for m in notices)
+            head = 'seatbox.peer-head' if peer else 'seatbox.head'
+            parts.append(t(head, n=len(notices)) + ''.join(map(line, notices)))
         return '\n'.join(parts)
 
     box = store.read_json(govern.seatbox(ctx['seat']), {})

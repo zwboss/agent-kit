@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -2223,6 +2224,268 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         })
         self.assertEqual(session.load(self.lead_sid)['turn_start'], turn_start0)
 
+
+    def _setup_direct_peers(self):
+        peers = [('name:worker-a', 'aaaaaaaa-1111-2222-3333-444444444444'),
+                 ('name:worker-b', 'bbbbbbbb-1111-2222-3333-444444444444')]
+        for (seat, sid), lead in zip(peers, ('name:lead-a', 'name:lead-b')):
+            seats.admit(lead, lead=True)
+            seats.admit(seat, session_id=sid, parent=lead)
+            session.save(sid, dict(sid=sid, seat=seat, harness='antigravity', project=str(self.project)))
+            self.ls.set_conv(sid, run_state='RUN_STATE_IDLE')
+        self.policy(direct_peers=[['worker-a', 'worker-b']])
+        script, log, _ = self._make_fake_agentapi(self.tmp)
+        os.environ.pop('AGENT_KIT_DISABLE_AGENTAPI', None)
+        os.environ['AGENT_KIT_AGENTAPI_CMD'] = str(script)
+        return peers, log
+
+    def test_isolated_directory_ignores_unregistered_history_and_window_tags(self):
+        target = f'dir:{self.project}'
+        seats.set_governance(target)
+        self.policy(strict=True, inherit_dir_sessions=False)
+        with patch.object(tmux, 'open_seat_window') as launch, \
+                patch.object(antigravity_api, 'get_conversation') as lookup:
+            result = dispatch.dispatch(target, 'message', start_watcher=False)
+            self.assertEqual(result['action'], 'no-window')
+            launch.assert_not_called()
+            lookup.assert_not_called()
+        self.assertEqual(govern.deliver(target, session_id=self.gov_sid), [])
+        seats.admit(target, session_id='known')
+        self.assertEqual(govern.deliver(target, session_id='known')[0]['id'], result['notice_id'])
+        opened = tmux.open_seat_window(target, seats.registry(), session_id=self.gov_sid)
+        self.assertTrue(opened['ok'])
+        with patch.object(tmux, 'open_seat_window') as launch, patch.object(tmux, 'send_wakeup') as send:
+            result = dispatch.dispatch(target, 'message', start_watcher=False)
+            self.assertEqual(result['action'], 'no-window')
+            dispatch.enqueue(target, result['notice_id'], 'wake', session_id='known')
+            self.assertEqual(dispatch.drain_queue(), [])
+            launch.assert_not_called()
+            send.assert_not_called()
+        tmux.tag_window(opened['window_id'], target, 'known')
+        with patch.object(tmux, 'check_pane_input', return_value='ready'), \
+                patch.object(tmux, 'send_wakeup', return_value=True) as send:
+            self.assertEqual(dispatch.drain_queue()[0]['action'], 'woken')
+            send.assert_called_once()
+
+    def test_peer_auto_open_uses_only_target_directories(self):
+        actor = ('name:frontend-worker', self.child_sid)
+        target, sid = 'name:worker-b', 'worker-b'
+        seats.admit(target, session_id=sid, parent='name:frontend-lead')
+        self.policy(direct_peers=[[actor[0], target]], dispatch_cooldown_seconds=0)
+        with patch.object(tmux, 'open_seat_window', return_value={'ok': True}) as launch:
+            for state in ({}, {'project': '.', 'cwd': str(self.tmp / 'missing')}):
+                session.save(sid, dict(state, sid=sid, seat=target))
+                result = dispatch.dispatch(target, 'message', actor=actor, start_watcher=False)
+                self.assertEqual(result['action'], 'no-window')
+                launch.assert_not_called()
+            for manager in ((f'dir:{self.project}', self.gov_sid), ('name:frontend-lead', self.lead_sid)):
+                result = dispatch.dispatch(target, 'message', actor=manager, start_watcher=False)
+                self.assertEqual(result['action'], 'launched')
+                self.assertEqual(launch.call_args.kwargs['cwd'], '')
+            for key in ('project', 'cwd'):
+                session.save(sid, {'sid': sid, 'seat': target, key: str(self.project)})
+                result = dispatch.dispatch(target, 'message', actor=actor, start_watcher=False)
+                self.assertEqual(result['action'], 'launched')
+                self.assertEqual(launch.call_args.kwargs['cwd'], str(self.project))
+            seats.move(target, '')
+            seats.admit(target, scope_=[str(self.tmp)])
+            result = dispatch.dispatch(target, 'message', actor=actor, start_watcher=False)
+            self.assertEqual(result['action'], 'launched')
+            self.assertEqual(launch.call_args.kwargs['cwd'], str(self.tmp.resolve()))
+
+    def test_peer_cli_replies_share_one_downstream_hop_limit(self):
+        peers, log = self._setup_direct_peers()
+        self.policy(dispatch_max_hops=3, dispatch_cooldown_seconds=0)
+        previous = ''
+        for i in range(4):
+            source, sid = peers[i % 2]
+            target, recipient = peers[1 - i % 2]
+            cmd = ['tell', '--now'] if i % 2 else ['dispatch']
+            if previous:
+                cmd.extend(['--reply-to', previous])
+            code, out, err = self.cli(*cmd, '--json', '--trigger=wake', target[5:], 'message',
+                                      env={'ANTIGRAVITY_CONVERSATION_ID': sid})
+            self.assertEqual(code, 0, err)
+            result = json.loads(out)
+            if not previous:
+                chain = result['notice_id']
+            self.assertEqual((result['direction'], result['source_seat']), ('downstream', source))
+            self.assertEqual(result['chain_id'], chain)
+            self.assertEqual(result['action'], 'woken' if i < 3 else 'degraded-max-hops')
+            self.assertEqual(result['hops'], min(i + 1, 3))
+            notice, = govern.deliver(target, session_id=recipient)
+            self.assertEqual((notice['kind'], notice['from'], notice['ref']), ('dispatch', source, previous))
+            self.assertEqual(notice['id'], result['notice_id'])
+            previous = notice['id']
+        calls = [json.loads(line)['argv'][-2:] for line in log.read_text().splitlines()]
+        self.assertEqual(calls, [[peers[i][1], 'wake'] for i in (1, 0, 1)])
+
+    def test_peer_busy_queue_and_cooldown_use_the_actual_sender(self):
+        (actor, (target, sid)), log = self._setup_direct_peers()
+        source = actor[0]
+        self.policy(dispatch_cooldown_seconds=30)
+        govern.tell(target, 'message', actor=actor, sender='name:control')
+        self.assertEqual(govern.deliver(target)[0]['from'], source)
+        self.ls.set_conv(sid, run_state='RUN_STATE_RUNNING')
+        busy = dispatch.dispatch(target, 'first', actor=actor, start_watcher=False, now=100)
+        self.assertEqual((busy['action'], busy['reason']), ('queued', 'busy'))
+        queued, = store.read_json(store.state(dispatch.QUEUE_FILE), {})['items']
+        self.assertEqual((queued['source_seat'], queued['seat'], queued['direction']),
+                         (source, target, 'downstream'))
+        self.assertEqual(queued['notice_id'], busy['notice_id'])
+        self.assertFalse(log.exists())
+        self.ls.set_conv(sid, run_state='RUN_STATE_IDLE')
+        event, = dispatch.drain_queue(now=101)
+        self.assertEqual((event['action'], event['notice_id']), ('woken', busy['notice_id']))
+        self.assertEqual(json.loads(log.read_text())['argv'][-2], sid)
+        self.assertEqual(dispatch._read_guard()['pair_last_wake'][f'{source}->{target}'], 101)
+        second = dispatch.dispatch(target, 'second', actor=actor, source_seat='name:control',
+                                   start_watcher=False, now=102)
+        self.assertEqual((second['action'], second['source_seat']), ('cooldown', source))
+        self.assertEqual(dispatch.queued_for(target)[0]['reason'], 'cooldown')
+        self.assertEqual(dispatch.drain_queue(now=130), [])
+        event, = dispatch.drain_queue(now=132)
+        self.assertEqual((event['action'], event['notice_id']), ('woken', second['notice_id']))
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+        self.assertEqual([item['from'] for item in govern.deliver(target)], [source, source])
+
+    def test_merged_peer_wakeup_preserves_each_sender(self):
+        (actor, (target, sid)), log = self._setup_direct_peers()
+        other = ('name:worker-c', 'worker-c')
+        seats.admit(other[0], session_id=other[1])
+        self.policy(direct_peers=[[actor[0], target], [other[0], target]])
+        self.ls.set_conv(sid, run_state='RUN_STATE_RUNNING')
+        notices = {dispatch.dispatch(target, 'message', actor=sender, start_watcher=False,
+                                     now=100)['notice_id']: sender[0] for sender in (actor, other)}
+        self.ls.set_conv(sid, run_state='RUN_STATE_IDLE')
+        event, = dispatch.drain_queue(now=101)
+        self.assertEqual(event['action'], 'woken')
+        self.assertEqual(len(log.read_text().splitlines()), 1)
+        guard = dispatch._read_guard()
+        for mid, source in notices.items():
+            self.assertEqual(guard['woken_items'][mid]['from'], source)
+            self.assertEqual(guard['pair_last_wake'][f'{source}->{target}'], 101)
+        self.assertEqual({item['id']: item['from'] for item in govern.deliver(target)}, notices)
+
+    def test_watcher_runs_without_an_inherited_seat_or_session(self):
+        env = dict(os.environ, AGENT_KIT_SEAT='worker-a')
+        env.update(dict.fromkeys(cli.SESSION_ENV, 'caller'))
+        with patch.object(subprocess, 'Popen') as spawn:
+            self.assertTrue(dispatch.ensure_watcher(env=env))
+        spawn.assert_called_once()
+        argv, = spawn.call_args.args
+        child = spawn.call_args.kwargs['env']
+        self.assertEqual(child['AGENT_KIT_DISPATCH_WATCHER'], '1')
+        self.assertEqual(argv[0], sys.executable)
+        self.assertNotIn('--watch-queue', argv)
+        for key in (*cli.SESSION_ENV, 'AGENT_KIT_SEAT'):
+            self.assertIn(key, env)
+            self.assertNotIn(key, child)
+        for key in ('TMUX', 'AGENT_KIT_HOME', 'ANTIGRAVITY_LS_ADDRESS', 'PATH'):
+            self.assertEqual(child[key], env[key])
+        # The empty queue exits immediately even with harness markers in the environment.
+        result = subprocess.run(argv, env=child, cwd=self.project, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_windowless_watcher_skips_global_ls_only_for_cli_targets(self):
+        reg = seats.registry()
+        for version, forbidden in (('cli-test', True), ('desktop', False)):
+            env = {'AGENT_KIT_DISPATCH_WATCHER': '1', 'ANTIGRAVITY_LS_VERSION': version}
+            with patch.object(antigravity_api, 'get_conversation', return_value={'runState': 'RUN_STATE_IDLE'}) as get:
+                dispatch._seat_run_state_detail('name:frontend-worker', reg, env=env)
+                self.assertEqual(get.call_args.kwargs['forbid_global'], forbidden)
+
+    def test_moved_recipient_cancels_pending_peer_wakeup_without_spending_guard(self):
+        (actor, (target, sid)), log = self._setup_direct_peers()
+        self.ls.set_conv(sid, run_state='RUN_STATE_RUNNING')
+        queued = dispatch.dispatch(target, 'message', actor=actor, start_watcher=False)
+        self.assertEqual(queued['action'], 'queued')
+        seats.move(target, 'name:lead-a')
+        self.ls.set_conv(sid, run_state='RUN_STATE_IDLE')
+        before = dispatch._read_guard()
+        self.assertFalse(dispatch._notice_still_pending(target, queued['notice_id']))
+        with patch.object(tmux, 'send_wakeup') as send, patch.object(dispatch, '_seat_run_state_detail') as probe:
+            event, = dispatch.drain_queue()
+            send.assert_not_called()
+            probe.assert_not_called()
+        self.assertEqual((event['action'], event['notice_id']), ('expired', queued['notice_id']))
+        self.assertFalse(log.exists())
+        self.assertEqual(dispatch.queue_items(), [])
+        self.assertEqual(dispatch._read_guard(), before)
+        self.assertEqual(govern.deliver(target, session_id=sid), [])
+
+    def test_shared_chain_stops_before_second_target_in_one_drain(self):
+        (first, second), log = self._setup_direct_peers()
+        self.policy(dispatch_max_hops=1)
+        for _, sid in (first, second):
+            self.ls.set_conv(sid, run_state='RUN_STATE_RUNNING')
+        one = dispatch.dispatch(first[0], 'task', actor=second, start_watcher=False)
+        two = dispatch.dispatch(second[0], 'reply', actor=first, reply_to=one['notice_id'], start_watcher=False)
+        self.assertEqual([one['action'], two['action']], ['queued', 'queued'])
+        for _, sid in (first, second):
+            self.ls.set_conv(sid, run_state='RUN_STATE_IDLE')
+        with patch.object(dispatch, '_log_guard_warning') as warn:
+            events = dispatch.drain_queue()
+            warn.assert_called_once()
+        self.assertEqual([e['action'] for e in events], ['woken', 'degraded-max-hops'])
+        self.assertEqual(events[1]['notice_id'], two['notice_id'])
+        self.assertEqual(dispatch.queue_items('degraded')[0]['notice_id'], two['notice_id'])
+        self.assertEqual(json.loads(log.read_text())['argv'][-2], first[1])
+        guard = dispatch._read_guard()
+        self.assertEqual(guard['chains'][one['chain_id']]['hops'], 1)
+        self.assertNotIn(two['notice_id'], guard['woken_items'])
+        self.assertEqual(govern.deliver(second[0])[0]['id'], two['notice_id'])
+
+    def test_mixed_group_keeps_only_chains_with_hops_left(self):
+        (first, second), log = self._setup_direct_peers()
+        self.policy(dispatch_max_hops=1)
+        for target, actor, chain in ((first, second, 'shared'), (second, first, 'shared'), (second, first, 'other')):
+            mid = govern.tell(target[0], chain, actor=actor, kind='dispatch')
+            dispatch.enqueue(target[0], mid, chain, source_seat=actor[0], chain_id=chain)
+        events = dispatch.drain_queue()
+        self.assertEqual([x['action'] for x in events], ['woken', 'degraded-max-hops', 'woken'])
+        self.assertEqual([json.loads(row)['argv'][-1] for row in log.read_text().splitlines()], ['shared', 'other'])
+        self.assertEqual({c: v['hops'] for c, v in dispatch._read_guard()['chains'].items()}, {'shared': 1, 'other': 1})
+
+    def test_pending_peer_wakeup_and_cooldown_follow_both_renames(self):
+        (actor, (target, sid)), log = self._setup_direct_peers()
+        self.policy(dispatch_cooldown_seconds=30)
+        self.ls.set_conv(sid, run_state='RUN_STATE_RUNNING')
+        pending = dispatch.dispatch(target, 'message', actor=actor, start_watcher=False, now=100)
+        self.assertEqual(pending['action'], 'queued')
+        dispatch._record_wakeup(['earlier'], source_seat=actor[0], target_seat=target, now=101)
+        source, recipient = 'name:source', 'name:recipient'
+        seats.rename(actor[0], source)
+        seats.rename(target, recipient)
+        self.ls.set_conv(sid, run_state='RUN_STATE_IDLE')
+        self.assertEqual(dispatch.queued_for(recipient)[0]['source_seat'], source)
+        self.assertEqual(dispatch.drain_queue(seat=recipient, now=102), [])
+        entry, = store.read_json(store.state(dispatch.QUEUE_FILE))['items']
+        self.assertEqual((entry['seat'], entry['source_seat'], entry['reason']), (recipient, source, 'cooldown'))
+        self.assertFalse(log.exists())
+        event, = dispatch.drain_queue(now=132)
+        self.assertEqual((event['seat'], event['action'], event['notice_id']), (recipient, 'woken', pending['notice_id']))
+        self.assertEqual(json.loads(log.read_text())['argv'][-2], sid)
+        self.assertEqual(dispatch._read_guard()['pair_last_wake'][f'{source}->{recipient}'], 132)
+
+    def test_internal_sender_matches_notice_queue_and_cooldown(self):
+        (_, (target, sid)), _ = self._setup_direct_peers()
+        self.ls.set_conv(sid, run_state='RUN_STATE_RUNNING')
+        expected = [seats.governance(), 'system']
+        for sender, kwargs in zip(expected, ({}, {'source_seat': 'system'})):
+            result = dispatch.dispatch(target, 'message', start_watcher=False, **kwargs)
+            self.assertEqual((result['action'], result['source_seat']), ('queued', sender))
+        self.assertEqual([it['source_seat'] for it in dispatch.queued_for(target)], expected)
+        self.ls.set_conv(sid, run_state='RUN_STATE_IDLE')
+        dispatch.drain_queue(now=200)
+        self.assertEqual(dispatch._read_guard()['pair_last_wake'], {f'{src}->{target}': 200 for src in expected})
+        self.assertEqual([it['from'] for it in govern.deliver(target)], expected)
+        # The separate tmux badge refresh also looks up governance to display the tier.
+        with patch.object(dispatch, '_best_effort_sync'), patch.object(seats, 'governance', return_value='') as governance:
+            result = dispatch.dispatch(target, 'message', start_watcher=False, now=201)
+            governance.assert_called_once()
+        self.assertEqual((result['source_seat'], result['action']), ('system', 'cooldown'))
+        self.assertEqual(govern.deliver(target)[0]['from'], 'system')
 
     def _make_fake_agentapi(self, tmp, *, fail_if_dead=False):
         app_bin = tmp / 'app' / 'bin'

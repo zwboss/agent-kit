@@ -528,33 +528,36 @@ def delegated_cmd(c, ctx):
     if sub == ['error', 'classify'] and len(words) > 2:
         return govern.error_visible(actor, words[2], 'inbox_handle')
     if sub[:1] in (['tell'], ['dispatch']):
-        if sub[:1] == ['dispatch'] and '--status' in c.argv and not any(
-                f in c.argv for f in ('--drain', '--watch-queue')):
-            return bool(seats.lead_domain(*actor, reg=reg))
         value_flags = {'--trigger', '--cwd', '--harness', '--poll', '--max-seconds', '--reply-to'}
         pos = []
-        idx = c.argv.index(sub[0], 1) + 1
-        end_opts = False
-        while idx < len(c.argv):
-            arg = c.argv[idx]
-            if end_opts:
-                pos.append(arg)
-                idx += 1
-                continue
+        status = False
+        launch_override = False
+        args = iter(c.argv[c.argv.index(sub[0], 1) + 1:])
+        for arg in args:
             if arg == '--':
-                end_opts = True
-                idx += 1
-                continue
-            if arg in value_flags:
-                idx += 2
-                continue
-            if arg.startswith('-'):
-                idx += 1
-                continue
-            pos.append(arg)
-            idx += 1
+                pos.extend(args)
+                break
+            flag, equals, _ = arg.partition('=')
+            if flag in value_flags:
+                if flag in ('--cwd', '--harness'):
+                    launch_override = True
+                if not equals and next(args, '--').startswith('--'):
+                    return False
+            elif sub[0] == 'dispatch' and flag in ('--drain', '--watch-queue'):
+                return False
+            elif sub[0] == 'dispatch' and flag == '--status':
+                status = True
+            elif arg.startswith('-') and arg != '-':
+                # Reject unknown options, including argparse abbreviations of queue controls.
+                if arg not in ('--now', '--no-open', '--json'):
+                    return False
+            else:
+                pos.append(arg)
+        if status and not launch_override:
+            return bool(seats.lead_domain(*actor, reg=reg))
         if pos:
-            return seats.authorize(*actor, 'tell', cli.resolve_seat(pos[0], reg=reg), reg=reg)
+            action = 'manage_child' if launch_override else 'tell'
+            return seats.authorize(*actor, action, cli.resolve_seat(pos[0], reg=reg), reg=reg)
         return False
     if sub == ['todo', 'assign'] and len(words) > 2:
         return seats.authorize(*actor, 'assign', cli.resolve_seat(words[2], reg=reg), reg=reg)

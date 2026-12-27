@@ -8,6 +8,7 @@
  ],
  "seat_session_files": "",
  "permissions": {},
+ "direct_peers": [],
  "packs": [],
  "notify_command": "",
  "inbox_error_sources": ["reported", "revert", "retraction"],

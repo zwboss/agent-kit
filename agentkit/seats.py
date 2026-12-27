@@ -599,8 +599,33 @@ def label(seat, entries=None):
 
 
 def policy_governance():
-    g = config.policy().get('governance_seat') or ''
-    return f'name:{g}' if g and ':' not in g else g
+    return config.policy_seat_key(config.policy().get('governance_seat') or '')
+
+
+def _peer_key(seat, reg):
+    key = config.policy_seat_key(seat)
+    return canonical_seat(key, reg) if reg is not None else key
+
+
+def direct_peers(reg=None):
+    """Configured pairs are symmetric and confer no registration or hierarchy rights."""
+    pairs = set()
+    entries = config.policy().get('direct_peers')
+    if isinstance(entries, list):
+        for entry in entries:
+            pair = config.direct_peer_pair(entry)
+            if pair:
+                a, b = (_peer_key(key, reg) for key in pair)
+                if a != b:
+                    pairs.add(frozenset((a, b)))
+    return pairs
+
+
+def are_direct_peers(seat, target, *, reg=None):
+    if not seat or not target:
+        return False
+    pair = frozenset((_peer_key(seat, reg), _peer_key(target, reg)))
+    return pair in direct_peers(reg)
 
 
 def governance():
@@ -711,9 +736,13 @@ def authorize(seat, sid, action, target=None, *, reg=None):
         if l1 or tier0:
             return True
         entry = reg['seats'].get(target)
-        return bool(lead and target not in named_in_policy() and target != governance_of(reg)
-                    and (entry is None and action == 'admit_child' or
-                         entry is not None and entry.get('parent_domain') == lead))
+        if (lead and target not in named_in_policy() and target != governance_of(reg)
+                and (entry is None and action == 'admit_child' or
+                     entry is not None and entry.get('parent_domain') == lead)):
+            return True
+        return bool(action == 'tell' and seat and target and seat != target
+                    and target in reg['seats'] and session_registered(reg, seat, sid)
+                    and are_direct_peers(seat, target, reg=reg))
     if action in ('inbox_handle', 'inbox_read', 'inbox_escalate', 'inbox_queue'):
         handler = target['handler']
         mine = bool(lead and handler == lead)
@@ -771,6 +800,20 @@ def _directory_outside_strict_scope(seat):
 
 def registered(seat, session_id=''):
     return _registered(registry(), seat, session_id)
+
+
+def isolated_dir_sessions(seat):
+    return seat.startswith('dir:') and strict_applies(seat) and not config.policy().get('inherit_dir_sessions', True)
+
+
+def session_registered(reg, seat, session_id):
+    """Inbox access requires an admitted seat even when policy names the seat."""
+    if seat not in reg['seats']:
+        return False
+    if isolated_dir_sessions(seat):
+        return session_id in reg['seats'][seat].get('sessions', []) or (
+            seat == reg.get('governance') and session_id in reg.get('governance_sessions', []))
+    return True
 
 
 def _registered(reg, seat, session_id):
@@ -1208,6 +1251,17 @@ def rename(old, new, *, actor=None):
             for k, who in (d.get('permissions') or {}).items():
                 if isinstance(who, list):
                     d['permissions'][k] = [short_new if w == short_old else new if w == old else w for w in who]
+            if isinstance(d.get('direct_peers'), list):
+                pairs = []
+                for pair in d['direct_peers']:
+                    if config.string_list(pair) and len(pair) == 2:
+                        if short_new != short_new.strip() and any(config.policy_seat_key(key) == old for key in pair):
+                            continue
+                        for i, key in enumerate(pair):
+                            if config.policy_seat_key(key) == old:
+                                pair[i] = short_new if ':' not in key and ':' not in short_new else new
+                    pairs.append(pair)
+                d['direct_peers'] = pairs
     logs = [store.state('activity.jsonl')] + sorted(store.state('journal').glob('*.jsonl') if store.state('journal').exists() else [])
     for f in logs:
         if not f.exists():

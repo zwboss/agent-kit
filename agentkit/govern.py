@@ -477,10 +477,10 @@ def tell(seat, text, ref='', *, actor=None, kind='notice', sender=None):
     global_notice = actor is None or seats.authorize_actor(actor, 'hierarchy', reg=reg) or not seats.governance_of(reg)
     bound = reg['seats'].get(seat, {}).get('lead_sessions', [])
     domain_id, epoch = seats.membership(seat, next(iter(bound), ''), reg)
-    if sender is not None:
-        sender_id = sender
-    elif isinstance(actor, (tuple, list)) and actor and actor[0]:
+    if isinstance(actor, (tuple, list)) and actor and actor[0]:
         sender_id = actor[0]
+    elif sender is not None:
+        sender_id = sender
     else:
         sender_id = 'system'
     p = seatbox(seat)
@@ -496,20 +496,28 @@ def tell(seat, text, ref='', *, actor=None, kind='notice', sender=None):
     return mid
 
 
+def notice_valid(it, reg, seat):
+    """A domain notice expires when the recipient's membership changes."""
+    if it.get('global_notice') or ('domain' not in it and not seats.has_domains(reg)):
+        return True
+    bound = reg['seats'].get(seat, {}).get('lead_sessions', [])
+    current = seats.membership(seat, next(iter(bound), ''), reg)
+    return (it.get('domain'), it.get('domain_epoch')) == current
+
+
 def deliver(seat, limit=2000, *, format_messages=None, session_id=''):
     """Undelivered notices for a seat, as many as fit in `limit` characters; only those are marked delivered."""
     out, used = [], 0
     p = seatbox(seat)
     if not p.exists():
         return out
+    reg = seats.registry()
+    if session_id and not (seats.session_registered(reg, seat, session_id) or
+                           (seat.startswith('name:') and seats._is_governance(reg, seat, session_id))):
+        return []
     with store.update_json(p, within=p.parent) as d:
-        reg = seats.registry()
         membership = seats.membership(seat, session_id, reg)
-        bound = reg['seats'].get(seat, {}).get('lead_sessions', [])
-        current = seats.membership(seat, next(iter(bound), session_id), reg)
-        legacy = not seats.has_domains(reg)
-        d['items'] = [it for it in d.get('items', []) if it.get('global_notice') or
-                      ('domain' not in it and legacy) or (it.get('domain'), it.get('domain_epoch')) == current]
+        d['items'] = [it for it in d.get('items', []) if notice_valid(it, reg, seat)]
         for it in d.get('items', []):
             if it.get('delivered') or (not it.get('global_notice') and 'domain' in it and
                                        (it['domain'], it.get('domain_epoch')) != membership):

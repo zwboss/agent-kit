@@ -2,6 +2,7 @@
 import fcntl
 import os
 import subprocess
+import sys
 import time
 import uuid
 
@@ -192,11 +193,19 @@ def _chain_hops(guard, chain_id):
     return 0
 
 
-def _cooldown_remaining(guard, source_seat, target_seat, now):
+def _cooldown_remaining(guard, source_seat, target_seat, now, reg=None):
     cd = cooldown_seconds()
     if cd <= 0:
         return 0.0, 0.0
-    last_at = float((guard.get('pair_last_wake') or {}).get(_pair_key(source_seat, target_seat)) or 0.0)
+    pairs = guard.get('pair_last_wake') or {}
+    sources, targets = {source_seat}, {target_seat}
+    for old in (reg or {}).get('renamed', {}):
+        current = seats.canonical_seat(old, reg)
+        if current == source_seat:
+            sources.add(old)
+        if current == target_seat:
+            targets.add(old)
+    last_at = max(float(pairs.get(_pair_key(src, dst)) or 0.0) for src in sources for dst in targets)
     if last_at <= 0:
         return 0.0, 0.0
     until = last_at + cd
@@ -204,12 +213,11 @@ def _cooldown_remaining(guard, source_seat, target_seat, now):
     return (rem, until) if rem > 0 else (0.0, 0.0)
 
 
-def _record_wakeup(item_ids, *, source_seat='', source_seats=None, target_seat='', chain_ids=None, now=None):
+def _record_wakeup(item_ids, *, source_seat='', item_sources=None, target_seat='', chain_ids=None, now=None):
     now = time.time() if now is None else float(now)
     path = store.state(GUARD_FILE)
     chain_ids = chain_ids or {}
-    senders = list(dict.fromkeys(source_seats)) if source_seats else [source_seat or '']
-    primary_source = senders[0] if senders else ''
+    item_sources = item_sources or {}
     with store.update_json(path, within=store.state()) as g:
         woken = g.setdefault('woken_items', {})
         chains = g.setdefault('chains', {})
@@ -219,6 +227,8 @@ def _record_wakeup(item_ids, *, source_seat='', source_seats=None, target_seat='
         for iid in item_ids:
             if not iid:
                 continue
+            sender = item_sources.get(iid, source_seat)
+            pairs[_pair_key(sender, target_seat)] = now
             cid = chain_ids.get(iid) or item_chains.get(iid) or iid
             item_chains[iid] = cid
             if cid not in bumped:
@@ -232,11 +242,9 @@ def _record_wakeup(item_ids, *, source_seat='', source_seats=None, target_seat='
                 'at': now,
                 'chain_id': cid,
                 'hop': hops,
-                'from': primary_source,
+                'from': sender,
                 'to': target_seat or '',
             }
-        for src in senders:
-            pairs[_pair_key(src, target_seat)] = now
         _prune_mapping(woken, key_fn=lambda kv: float((kv[1] or {}).get('at', 0)) if isinstance(kv[1], dict) else 0.0)
         _prune_mapping(chains, key_fn=lambda kv: float((kv[1] or {}).get('updated', 0)) if isinstance(kv[1], dict) else 0.0)
         _prune_mapping(pairs)
@@ -388,25 +396,37 @@ def _log_guard_warning(seat, text):
         pass
 
 
+def _canonicalize_queued(items, reg):
+    for it in items:
+        if it.get('status') == 'queued':
+            for field in ('seat', 'source_seat'):
+                if it.get(field):
+                    it[field] = seats.canonical_seat(it[field], reg)
+
+
 def queue_items(status='queued'):
     items = _read_queue().get('items') or []
-    if status is None:
-        return [dict(it) for it in items if isinstance(it, dict)]
-    return [dict(it) for it in items if isinstance(it, dict) and it.get('status') == status]
+    rows = [dict(it) for it in items if isinstance(it, dict) and (status is None or it.get('status') == status)]
+    if rows and status in (None, 'queued'):
+        _canonicalize_queued(rows, seats.registry(cache_import=False))
+    return rows
 
 
 def queued_for(seat):
     return [it for it in queue_items('queued') if it.get('seat') == seat]
 
 
-def _notice_still_pending(seat, notice_id):
+def _notice_still_pending(seat, notice_id, reg=None):
+    """True if pending, False if delivered, None if still in the inbox but expired."""
     p = govern.seatbox(seat)
     if not p.exists():
         return False
     data = store.read_json(p, {})
     for it in data.get('items') or []:
         if isinstance(it, dict) and it.get('id') == notice_id and not it.get('delivered'):
-            return True
+            if govern.notice_valid(it, seats.registry() if reg is None else reg, seat):
+                return True
+            return None
     return False
 
 
@@ -547,13 +567,18 @@ def _seat_run_state_detail(seat, reg, *, session_states=None, env=None, win=None
     env = os.environ if env is None else env
     session_states = antigravity_api.load_session_states() if session_states is None else session_states
     sids = antigravity_api.seat_session_ids(seat, reg, session_states)
+    if seats.isolated_dir_sessions(seat):
+        sids = [s for s in sids if seats.session_registered(reg, seat, s)]
+        win_sid = (win.get('session_id') or win.get('sid') or win.get('tag_session')) if win else ''
+        if not sids or (win_sid and not seats.session_registered(reg, seat, win_sid)):
+            return '', 'UNKNOWN', False, False, None
     sid = sids[0] if sids else ''
     pane_id = win.get('pane_id', '') if isinstance(win, dict) else ''
     pane_pid = win.get('pane_pid', '') if isinstance(win, dict) else ''
     cur_cid = str(env.get('ANTIGRAVITY_CONVERSATION_ID') or '').strip().lower()
     is_self = bool(sid and cur_cid and cur_cid == sid.lower())
     is_cli = bool(sid and _is_cli_target(sid, session_states, win=win, env=env))
-    forbid_global = bool(is_cli and not is_self and (win or cur_cid))
+    forbid_global = bool(is_cli and not is_self and (win or cur_cid or env.get('AGENT_KIT_DISPATCH_WATCHER')))
     conv = (
         antigravity_api.get_conversation(
             sid, env=env, pane_id=pane_id, pane_pid=pane_pid, forbid_global=forbid_global,
@@ -720,6 +745,9 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
         target_seat, reg, session_states=session_states, env=env, win=win,
     )
     base['run_state'] = run_state
+    if not sid and seats.isolated_dir_sessions(target_seat):
+        base['action'] = 'no-window'
+        return base
     require_session_ls = bool(win and _is_cli_target(sid, session_states, win=win, env=env))
     use_agentapi = _can_use_agentapi(
         sid, session_states, env=env, prefer_cache=False, win=win, require_session_ls=require_session_ls,
@@ -728,7 +756,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
     injecting = bool(inject_running and busy and not waiting_user and not question_pending and use_agentapi)
     if not win and not use_agentapi and not (inject_running and (busy or waiting_user or question_pending)):
         if in_tm and auto_open and sid:
-            rem, until = _cooldown_remaining(guard, source_seat, target_seat, now)
+            rem, until = _cooldown_remaining(guard, source_seat, target_seat, now, reg)
             if rem > 0:
                 qid = enqueue(
                     target_seat, notice_id, trigger, session_id=sid, reason='cooldown',
@@ -755,7 +783,7 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
 
     base['window'] = win['window_name'] if win else ''
 
-    rem, until = _cooldown_remaining(guard, source_seat, target_seat, now)
+    rem, until = _cooldown_remaining(guard, source_seat, target_seat, now, reg)
     if (busy or waiting_user or (inject_running and question_pending)) and not injecting:
         reason = 'waiting_user' if (waiting_user or (inject_running and question_pending)) else 'busy'
         qid = enqueue(
@@ -884,7 +912,22 @@ def _attempt_wakeup(*, target_seat, item_id, notice_id, trigger, direction, sour
     return base
 
 
-def dispatch(seat, text, *, actor=None, trigger='', auto_open=True, cwd='', harness='', env=None,
+def _peer_launch_cwd(seat, reg):
+    """Use only target-owned directories, never a path relative to the sender."""
+    for path in reg['seats'].get(seat, {}).get('scope') or ():
+        if isinstance(path, str) and os.path.isabs(path) and os.path.isdir(path):
+            return path
+    states = antigravity_api.load_session_states()
+    for sid in antigravity_api.seat_session_ids(seat, reg, states):
+        state = states.get(sid, {})
+        for key in ('project', 'cwd'):
+            path = state.get(key)
+            if isinstance(path, str) and os.path.isabs(path) and os.path.isdir(path):
+                return path
+    return ''
+
+
+def dispatch(seat, text, *, actor=None, trigger='', auto_open=True, cwd=None, harness=None, env=None,
              start_watcher=True, reply_to='', chain_id='', kind='dispatch', now=None, source_seat=None,
              inject_running=False):
     """Write a task to the seat's inbox and wake it if idle.
@@ -903,14 +946,21 @@ def dispatch(seat, text, *, actor=None, trigger='', auto_open=True, cwd='', harn
             'window': '',
             'queue_id': '',
         }
-    if source_seat is None:
-        resolved_source = actor[0] if isinstance(actor, (tuple, list)) and actor else (seats.governance() or '')
-        tell_sender = None
+    # Only internal notifications can supply a sender instead of the calling seat.
+    if actor is not None:
+        reg = seats.registry()
+        if not seats.authorize_actor(actor, 'manage_child', seat, reg=reg):
+            if cwd is not None or harness is not None:
+                raise ValueError('seat authority denied: dispatch launch override')
+            if auto_open and not seat.startswith('dir:'):
+                cwd = _peer_launch_cwd(seat, reg)
+                auto_open = bool(cwd)
+        source_seat = actor[0]
+    elif source_seat is None:
+        source_seat = seats.governance() or 'system'
     else:
-        resolved_source = str(source_seat)
-        tell_sender = resolved_source
-    source_seat = resolved_source
-    mid = govern.tell(seat, text, ref=reply_to, actor=actor, kind='dispatch', sender=tell_sender)
+        source_seat = str(source_seat)
+    mid = govern.tell(seat, text, ref=reply_to, actor=actor, kind='dispatch', sender=source_seat)
     resolved_chain, _, _ = _register_chain(mid, reply_to=reply_to, chain_id=chain_id)
     short_trigger = (trigger or DEFAULT_TRIGGER.format(id=mid)).strip()
     return _attempt_wakeup(
@@ -923,8 +973,8 @@ def dispatch(seat, text, *, actor=None, trigger='', auto_open=True, cwd='', harn
         chain_id=resolved_chain,
         text=text,
         auto_open=auto_open,
-        cwd=cwd,
-        harness=harness,
+        cwd=cwd or '',
+        harness=harness or '',
         env=env,
         start_watcher=start_watcher,
         now=now,
@@ -1198,6 +1248,22 @@ def _applicant_window(win, excluded_sids, session_states, env):
     return False
 
 
+def _degrade_if_capped(it, guard, limit, events):
+    key = _item_key(it)
+    chain_id = it.get('chain_id') or (guard.get('item_chains') or {}).get(key) or key
+    if _chain_hops(guard, chain_id) < limit:
+        return False
+    it.update(status='degraded', closed=store.now(), note=f'max_hops({limit}) exceeded')
+    _log_guard_warning(
+        it.get('source_seat') or it['seat'],
+        f'max_hops ({limit}) reached on chain {chain_id} for {key}; degraded queued wakeup to passive',
+    )
+    direction = it.get('direction') or ('upstream' if it.get('item_id') else 'downstream')
+    events.append({'seat': it['seat'], 'notice_id': it.get('notice_id', ''), 'item_id': it.get('item_id', ''),
+                   'direction': direction, 'chain_id': chain_id, 'action': 'degraded-max-hops'})
+    return True
+
+
 def drain_queue(*, seat=None, env=None, now=None):
     """Attempt to wake any queued seats that have become idle and passed cooldown; cancel handled items."""
     env = os.environ if env is None else env
@@ -1206,6 +1272,8 @@ def drain_queue(*, seat=None, env=None, now=None):
     if not path.exists():
         return []
     reg = seats.registry(cache_import=False)
+    if seat:
+        seat = seats.canonical_seat(seat, reg)
     session_states = antigravity_api.load_session_states()
     limit = max_hops()
     self_limit = self_todo_max_consecutive()
@@ -1214,18 +1282,15 @@ def drain_queue(*, seat=None, env=None, now=None):
     with store.update_json(path, within=store.state()) as d:
         guard = _read_guard()
         self_guard = _read_self_todo_guard()
-        items = d.get('items') or []
+        items = [it for it in d.get('items') or [] if isinstance(it, dict) and it.get('status') == 'queued']
+        _canonicalize_queued(items, reg)
         external_queued_seats = {
-            it.get('seat', '')
-            for it in items
-            if isinstance(it, dict) and it.get('status') == 'queued' and it.get('direction') != 'self_todo'
+            it.get('seat', '') for it in items if it.get('direction') != 'self_todo'
         }
         by_seat = {}
         applicants = {}
         self_by_seat = {}
         for it in items:
-            if not isinstance(it, dict) or it.get('status') != 'queued':
-                continue
             target = it.get('seat', '')
             if seat and target != seat:
                 continue
@@ -1297,29 +1362,22 @@ def drain_queue(*, seat=None, env=None, now=None):
                 if (item.get('kind') in ('admit', 'admit-review') and item.get('seat') == target
                         and item.get('session')):
                     applicants[it['item_id']] = item['session']
-            elif it.get('notice_id') and not _notice_still_pending(target, it['notice_id']):
-                it['status'] = 'delivered'
-                it['closed'] = store.now()
-                it['note'] = 'already delivered'
-                events.append({'seat': target, 'notice_id': it['notice_id'], 'item_id': '',
-                               'direction': direction, 'action': 'already-delivered'})
-                continue
-            chain_id = it.get('chain_id') or (guard.get('item_chains') or {}).get(key) or key
-            if _chain_hops(guard, chain_id) >= limit:
-                it['status'] = 'degraded'
-                it['closed'] = store.now()
-                it['note'] = f'max_hops({limit}) exceeded'
-                _log_guard_warning(
-                    it.get('source_seat') or target,
-                    f'max_hops ({limit}) reached on chain {chain_id} for {key}; degraded queued wakeup to passive',
-                )
-                events.append({'seat': target, 'notice_id': it.get('notice_id', ''), 'item_id': it.get('item_id', ''),
-                               'direction': direction, 'chain_id': chain_id, 'action': 'degraded-max-hops'})
+            elif it.get('notice_id'):
+                pending = _notice_still_pending(target, it['notice_id'], reg)
+                if not pending:
+                    expired = pending is None
+                    it['status'] = 'stale' if expired else 'delivered'
+                    it['closed'] = store.now()
+                    it['note'] = 'recipient membership changed' if expired else 'already delivered'
+                    events.append({'seat': target, 'notice_id': it['notice_id'], 'item_id': '',
+                                   'direction': direction, 'action': 'expired' if expired else 'already-delivered'})
+                    continue
+            if _degrade_if_capped(it, guard, limit, events):
                 continue
             not_before = float(it.get('not_before') or 0.0)
             if not_before > now and it.get('reason') != 'active_quiet_wait':
                 continue
-            rem, until = _cooldown_remaining(guard, it.get('source_seat', ''), target, now)
+            rem, until = _cooldown_remaining(guard, it.get('source_seat', ''), target, now, reg)
             if rem > 0:
                 it['reason'] = 'cooldown'
                 it['not_before'] = until
@@ -1327,8 +1385,12 @@ def drain_queue(*, seat=None, env=None, now=None):
             by_seat.setdefault(target, []).append(it)
 
         reason_changed = False
-        in_tm = tmux.in_tmux(env)
+        in_tm = bool(by_seat or self_by_seat) and tmux.in_tmux(env)
         for target, group in by_seat.items():
+            # An earlier target in this drain may have spent the last hop on a shared chain.
+            group = [it for it in group if not _degrade_if_capped(it, guard, limit, events)]
+            if not group:
+                continue
             excluded_sids = {applicants[x['item_id']] for x in group if x.get('item_id') in applicants}
             win = tmux.find_seat_window(target, reg, session_states=session_states, env=env) if in_tm else None
             if win and excluded_sids and _applicant_window(win, excluded_sids, session_states, env):
@@ -1336,6 +1398,8 @@ def drain_queue(*, seat=None, env=None, now=None):
             sid, run_state, busy, waiting_user, conv = _seat_run_state_detail(
                 target, reg, session_states=session_states, env=env, win=win,
             )
+            if not sid and seats.isolated_dir_sessions(target):
+                win = None
             require_session_ls = bool(win and _is_cli_target(sid, session_states, win=win, env=env))
             use_agentapi = _can_use_agentapi(
                 sid, session_states, env=env, prefer_cache=True, win=win, require_session_ls=require_session_ls,
@@ -1460,7 +1524,7 @@ def drain_queue(*, seat=None, env=None, now=None):
                     continue
             woken_keys = []
             chain_map = {}
-            sources = set()
+            sources = {}
             for x in group:
                 x['attempts'] = int(x.get('attempts') or 0) + 1
                 if ok:
@@ -1469,12 +1533,13 @@ def drain_queue(*, seat=None, env=None, now=None):
                     k = x.get('guard_key') or _item_key(x)
                     if k:
                         woken_keys.append(k)
-                        chain_map[k] = x.get('chain_id') or _item_key(x) or k
-                    sources.add(x.get('source_seat', ''))
+                        key = _item_key(x)
+                        chain_map[k] = x.get('chain_id') or guard['item_chains'].get(key) or key or k
+                        sources[k] = x.get('source_seat', '')
             if ok:
                 _record_wakeup(
                     woken_keys,
-                    source_seats=sources or {''},
+                    item_sources=sources,
                     target_seat=target,
                     chain_ids=chain_map,
                     now=now,
@@ -1602,7 +1667,7 @@ def drain_queue(*, seat=None, env=None, now=None):
                         'action': 'degraded-agentapi-failed',
                         'reason': it['reason'],
                     })
-    if events or reason_changed:
+    if reason_changed or any(e['action'] != 'expired' for e in events):
         _best_effort_sync(env)
     return events
 
@@ -1625,15 +1690,21 @@ def ensure_watcher(*, env=None):
         fh.close()
     except OSError:
         return False
-    ak = str(store.REPO / 'bin' / 'agent-kit')
+    from . import cli
+    child_env = dict(env)
+    child_env['AGENT_KIT_DISPATCH_WATCHER'] = '1'
+    for key in (*cli.SESSION_ENV, 'AGENT_KIT_SEAT'):
+        child_env.pop(key, None)
+    watcher = ('import sys\nsys.path.insert(0, sys.argv[1])\n'
+               'from agentkit import dispatch\nsys.exit(dispatch.watch_queue())')
     try:
         subprocess.Popen(
-            [ak, 'dispatch', '--watch-queue'],
+            [sys.executable, '-I', '-c', watcher, str(store.REPO)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
-            env=dict(env),
+            env=child_env,
         )
         return True
     except OSError:

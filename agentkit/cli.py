@@ -972,12 +972,24 @@ def cmd_journal(a):
 def cmd_tell(a):
     if getattr(a, 'now', False):
         return cmd_dispatch(a)
-    print(govern.tell(resolve_seat(a.seat), a.text, actor=caller()))
+    seat, actor = resolve_seat(a.seat), caller()
+    if getattr(a, 'cwd', None) is not None or getattr(a, 'harness', None) is not None:
+        seats._require(actor, 'manage_child', seat)
+    print(govern.tell(seat, a.text, actor=actor))
     return 0
 
 
 def cmd_dispatch(a):
     from . import dispatch
+    control = getattr(a, 'watch_queue', False) or getattr(a, 'drain', False)
+    if (control or getattr(a, 'status', False)) and harness_context():
+        reg = seats.registry()
+        if seats.governance_of(reg) or seats.strict():
+            actor = caller()
+            if control:
+                seats._require(actor, 'hierarchy', reg=reg)
+            elif not (seats.authorize(*actor, 'hierarchy', reg=reg) or seats.lead_domain(*actor, reg=reg)):
+                raise ValueError('seat authority denied: dispatch status')
     if getattr(a, 'watch_queue', False):
         return dispatch.watch_queue(poll_interval=getattr(a, 'poll', 3.0), max_seconds=getattr(a, 'max_seconds', 3600))
     if getattr(a, 'drain', False):
@@ -1012,8 +1024,8 @@ def cmd_dispatch(a):
         actor=caller(),
         trigger=getattr(a, 'trigger', '') or '',
         auto_open=not getattr(a, 'no_open', False),
-        cwd=getattr(a, 'cwd', '') or '',
-        harness=getattr(a, 'harness', '') or '',
+        cwd=getattr(a, 'cwd', None),
+        harness=getattr(a, 'harness', None),
         reply_to=getattr(a, 'reply_to', '') or '',
     )
     if getattr(a, 'json', False):
@@ -1230,8 +1242,8 @@ def run(argv=None):
     p.add_argument('--now', action='store_true', help='actively dispatch and wake an idle seat (or queue if busy)')
     p.add_argument('--trigger', default='', help='with --now: short trigger line sent to the idle tmux pane')
     p.add_argument('--no-open', dest='no_open', action='store_true', help='with --now: do not auto-open a tmux window')
-    p.add_argument('--cwd', default='', help='with --now: working directory if launching a window')
-    p.add_argument('--harness', default='', help='with --now: harness override if launching a window')
+    p.add_argument('--cwd', help='with --now: working directory if launching a window')
+    p.add_argument('--harness', help='with --now: harness override if launching a window')
     p.add_argument('--reply-to', dest='reply_to', default='', help='with --now: link dispatch to a prior item ID (e.g. I-0007)')
     p.add_argument('--json', action='store_true')
     p = sub.add_parser('dispatch')
@@ -1239,8 +1251,8 @@ def run(argv=None):
     p.add_argument('text', nargs='?', default='')
     p.add_argument('--trigger', default='', help='short trigger line sent to an idle seat tmux pane')
     p.add_argument('--no-open', dest='no_open', action='store_true', help='do not auto-open a tmux window if unopened')
-    p.add_argument('--cwd', default='', help='working directory if auto-opening a tmux window')
-    p.add_argument('--harness', default='', help='harness override if auto-opening a tmux window')
+    p.add_argument('--cwd', help='working directory if auto-opening a tmux window')
+    p.add_argument('--harness', help='harness override if auto-opening a tmux window')
     p.add_argument('--reply-to', dest='reply_to', default='', help='link dispatch to a prior item ID (e.g. I-0007) for chain tracking')
     p.add_argument('--status', action='store_true', help='show queued dispatches waiting for busy seats')
     p.add_argument('--drain', action='store_true', help='attempt one pass draining queued dispatches')
@@ -1331,14 +1343,12 @@ def run(argv=None):
     governed = bool(seats.governance_of(reg)) or seats.strict()
     reading_only = (
         (a.cmd in reading and (reading[a.cmd] is None or getattr(a, 'action', None) in reading[a.cmd]))
-        or (a.cmd == 'dispatch' and getattr(a, 'status', False))
+        or (a.cmd == 'dispatch' and a.status and not (a.watch_queue or a.drain))
     )
     needs_session = (not reading_only or a.cmd in ('daily', 'journal', 'activity', 'watch', 'transcript', 'uninstall',
                                                   'refresh-claude-hooks')
                      or a.cmd in ('setup', 'todo', 'rules') and a.action in ('done', 'skipped', 'pending', 'check', 'test')
                      or a.cmd == 'init' and not (a.plan or a.dry_run))
-    if a.cmd == 'dispatch' and (getattr(a, 'watch_queue', False) or getattr(a, 'drain', False)):
-        needs_session = False
     bootstrap = False
     if needs_session and harness_context() and (governed or a.cmd not in ('init', 'setup')) and not caller_seat():
         bootstrap = (not governed and a.cmd == 'seat' and a.action == 'governance'
