@@ -1894,6 +1894,30 @@ class Hierarchy(Home):
         self.assertNotIn('task-', out)
         self.assertNotIn(str(path), out)
 
+    def test_error_notice_includes_exactly_24_hours(self):
+        path = store.state('hook-errors.log')
+        store.write_text(path, 'test error\n')
+        m = path.stat().st_mtime
+        with mock.patch.object(hook.time, 'time', return_value=m + 86400):
+            self.assertIn(str(path), self.prompt('direct'))
+            self.assertEqual(session.load('direct')['errors_told'], m)
+            self.assertNotIn(str(path), self.prompt('direct'))
+
+    def test_error_notice_skips_expired_log_then_reports_new_error_once(self):
+        path = store.state('hook-errors.log')
+        store.write_text(path, 'old error\n')
+        old = int(path.stat().st_mtime) - 86401
+        os.utime(path, (old, old))
+        self.assertNotIn('errors_told', session.load('direct'))
+        self.assertNotIn(str(path), self.prompt('direct'))
+        self.assertEqual(session.load('direct')['errors_told'], old)
+
+        store.append_line(path, 'new error')
+        m = path.stat().st_mtime
+        self.assertIn(str(path), self.prompt('direct'))
+        self.assertEqual(session.load('direct')['errors_told'], m)
+        self.assertNotIn(str(path), self.prompt('direct'))
+
     def test_concurrent_hook_save_preserves_seat_rename_and_move(self):
         old = 'name:rank-child'
         for mutate, new, domain in ((lambda: seats.move(old, 'name:agent-lead'), old, self.agent_domain),

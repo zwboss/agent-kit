@@ -36,6 +36,7 @@ from . import activity, adapters, builtin, ci, config, govern, journal, memory, 
 from .i18n import scope_policy_lines, t
 
 NO_COMPACT_EVENT = ('antigravity',)
+ERRORS_NOTICE_TTL = 86400
 
 
 def paused(project_root, sid):
@@ -530,6 +531,9 @@ def errors_notice(s, delivery):
     except OSError:
         return
     if m <= s.get('errors_told', 0):
+        return
+    if time.time() - m > ERRORS_NOTICE_TTL:
+        s['errors_told'] = m
         return
     delivery.add(t('hook.errors', f=f), on_accept=lambda: s.update(errors_told=m))
 
