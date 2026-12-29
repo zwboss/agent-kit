@@ -5,8 +5,10 @@ the user's personal policy: only the governance session changes it. Packs are op
 shipped with the plugin (policy/packs/<name>/) that a user switches on by name.
 """
 import json
+import math
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 from . import store, wildcards
@@ -245,8 +247,65 @@ def direct_peer_pair(pair):
     return [a, b]
 
 
+def validated_disk_watch(entries, warnings):
+    from .i18n import t
+
+    def absolute(value):
+        if not isinstance(value, str) or not os.path.isabs(value) or value != value.strip():
+            return False
+        try:
+            value.encode('utf-8')
+        except UnicodeEncodeError:
+            return False
+        return '..' not in Path(value).parts and not any(unicodedata.category(c) == 'Cc' for c in value)
+
+    def bounded(value, maximum):
+        return (not isinstance(value, bool) and isinstance(value, (int, float))
+                and 0 < value <= maximum and math.isfinite(value))
+
+    if not isinstance(entries, list):
+        warnings.append(t('policy.bad-override', key='disk_watch', field='disk_watch', expected='list'))
+        return []
+    defaults = dict(path='', scan_dir='', warn_pct=80, critical_pct=85, top_n=5, timeout_seconds=15)
+    valid = []
+    seen = {}
+    for index, entry in enumerate(entries):
+        field = f'disk_watch[{index}]'
+        if not isinstance(entry, dict) or entry.keys() - defaults.keys():
+            warnings.append(t('policy.bad-override', key='disk_watch', field=field,
+                              expected='dict with keys: ' + ', '.join(defaults)))
+            continue
+        item = {**defaults, **entry}
+        warn, critical = item['warn_pct'], item['critical_pct']
+        if not absolute(item['path']):
+            problem = 'path', 'absolute path'
+        elif item['scan_dir'] != '' and not absolute(item['scan_dir']):
+            problem = 'scan_dir', 'absolute path or empty string'
+        elif not bounded(warn, 100) or not bounded(critical, 100) or warn > critical:
+            problem = 'warn_pct/critical_pct', '0 < warn_pct <= critical_pct <= 100'
+        elif type(item['top_n']) is not int or not 1 <= item['top_n'] <= 20:
+            problem = 'top_n', 'int in [1, 20]'
+        elif not bounded(item['timeout_seconds'], 120):
+            problem = 'timeout_seconds', '0 < timeout_seconds <= 120'
+        else:
+            key = (os.path.normpath(item['path']), os.path.normpath(item['scan_dir']) if item['scan_dir'] else '')
+            options = (warn, critical, item['top_n'], item['timeout_seconds'])
+            if key not in seen:
+                seen[key] = options
+                valid.append(item)
+            elif seen[key] != options:
+                warnings.append(t('policy.bad-override', key='disk_watch', field=field,
+                                  expected='matching settings for duplicate paths'))
+            continue
+        name, expected = problem
+        warnings.append(t('policy.bad-override', key='disk_watch', field=f'{field}.{name}', expected=expected))
+    return valid
+
+
 def validated_overrides(pol, warnings, ids):
     from .i18n import t
+    if 'disk_watch' in pol:
+        pol = dict(pol, disk_watch=validated_disk_watch(pol['disk_watch'], warnings))
     if 'direct_peers' in pol:
         pairs = []
         seen = set()
@@ -347,7 +406,7 @@ def policy():
         settings = directory / 'settings.json'
         try:
             values = decode_policy(settings.read_text())
-            for user_only in (option, 'language', 'direct_peers'):
+            for user_only in (option, 'language', 'direct_peers', 'disk_watch'):
                 if user_only in values:
                     warnings.append(t('policy.user-only', pack=directory.name, key=user_only))
                     del values[user_only]

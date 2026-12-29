@@ -9,6 +9,7 @@
  "seat_session_files": "",
  "permissions": {},
  "direct_peers": [],
+ "disk_watch": [],
  "packs": [],
  "notify_command": "",
  "inbox_error_sources": ["reported", "revert", "retraction"],

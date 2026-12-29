@@ -1,6 +1,7 @@
 """The daily run (scheduled by the installer). One seat reviews: the journal seat (tag `journal`) when one
 is registered, else governance. Everything it needs is put into one inbox item, `daily-review`:
 
+  disk           configured paths at or above their usage thresholds
   norms          size and cleanliness, items that only exist as text (candidates for a rule), broken rule refs
   global memory  format, expired, failed verify, rules waiting for confirmation, rules that never fire
   seat memory    format, expired, failed verify, entries that look like rules, the same fact in several seats
@@ -15,11 +16,15 @@ governance's (norms, rules, the registry, the policy) it hands over with `agent-
 Seats see their own to-do changes on their next message. The rule self-test and the weekly digest run too,
 and the journal's page for each finished day (see journal). Verify commands use the shared to-do approval policy.
 """
+import errno
 import hashlib
 import json
+import os
+import shutil
 import subprocess
 import time
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 
 from . import activity, config, govern, journal, memory, norms, rules, seats, session, store, todo
@@ -289,12 +294,244 @@ def knowledge_dirs():
     return out
 
 
+def _disk_size(size):
+    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'):
+        if size < 1024 or unit == 'EiB':
+            return f'{size:.1f} {unit}'
+        size /= 1024
+
+
+def _du_sizes(paths, stdout, *, partial=False):
+    """Accept only this batch's operands and, on timeout, only complete records."""
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode('utf-8', errors='replace')
+    if not stdout:
+        return {}
+    if len(paths) == 1 and ('\n' in paths[0] or '\r' in paths[0]):
+        # The path itself can contain what looks like another du record.
+        fields = stdout.split(None, 1)
+        if len(fields) == 2 and fields[0].isdecimal() and fields[1] == paths[0] + '\n':
+            return {paths[0]: int(fields[0]) * 1024}
+        return {}
+
+    allowed = set(paths)
+    sizes = {}
+    if partial:
+        stdout = stdout.rpartition('\n')[0]
+    for line in stdout.split('\n'):
+        fields = line.split(None, 1)
+        if len(fields) == 2 and fields[1] in allowed and fields[0].isdecimal():
+            sizes[fields[1]] = int(fields[0]) * 1024
+    return sizes
+
+
+def _scan_disk_dirs(result):
+    """Share one deadline across enumeration, du batches and smaller retries."""
+    deadline = time.monotonic() + result['timeout_seconds']
+    sizes = {}
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise subprocess.TimeoutExpired('du', result['timeout_seconds'])
+        return seconds
+
+    def measure(paths):
+        timeout = remaining()
+        # Text mode would translate a literal carriage return in the operand to a newline.
+        output = {} if len(paths) == 1 and '\r' in paths[0] else dict(text=True, errors='replace')
+        try:
+            proc = subprocess.run(['du', '-skx', *paths], capture_output=True, timeout=timeout,
+                                  stdin=subprocess.DEVNULL, **output)
+        except OSError as exc:
+            if exc.errno != errno.E2BIG:
+                raise
+            if len(paths) == 1:
+                result['scan_error'] = str(exc) or type(exc).__name__
+                return
+            mid = len(paths) // 2
+            measure(paths[:mid])
+            measure(paths[mid:])
+            return
+        except subprocess.TimeoutExpired as exc:
+            sizes.update(_du_sizes(paths, exc.stdout, partial=True))
+            raise
+        measured = _du_sizes(paths, proc.stdout)
+        sizes.update(measured)
+        if proc.returncode or len(measured) != len(paths):
+            result['scan_error'] = f'du exit {proc.returncode}, {len(measured)}/{len(paths)} directories'
+
+    try:
+        batch = []
+        batch_bytes = 0
+        with os.scandir(result['scan_dir']) as children:
+            for entry in children:
+                remaining()
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                path = entry.path
+                if '\n' in path or '\r' in path:
+                    measure([path])
+                    continue
+                cost = len(os.fsencode(path)) + 1
+                if batch and batch_bytes + cost > 64 * 1024:
+                    measure(sorted(batch))
+                    batch = []
+                    batch_bytes = 0
+                batch.append(path)
+                batch_bytes += cost
+        if batch:
+            measure(sorted(batch))
+        remaining()
+    except subprocess.TimeoutExpired:
+        result['scan_timed_out'] = True
+    except (OSError, ValueError) as exc:
+        result['scan_error'] = str(exc) or type(exc).__name__
+        if time.monotonic() >= deadline:
+            result['scan_timed_out'] = True
+
+    largest = sorted(sizes, key=lambda path: (-sizes[path], path))[:result['top_n']]
+    result['top_dirs'] = []
+    for path in largest:
+        safe_path = path.encode('utf-8', errors='surrogateescape').decode('utf-8', errors='replace')
+        result['top_dirs'].append(dict(name=os.path.basename(safe_path), path=safe_path, bytes=sizes[path],
+                                       human=_disk_size(sizes[path])))
+
+
+def check_disk_watch(entries=None):
+    """Read dynamic usage once per configured path and scan only on an alert."""
+    if entries is None:
+        entries = config.policy().get('disk_watch') or []
+    else:
+        entries = config.validated_disk_watch(entries, [])
+    results = []
+    for entry in entries:
+        result = dict(entry, status='unavailable', level='unavailable', top_dirs=[],
+                      scan_timed_out=False, scan_error='')
+        results.append(result)
+        try:
+            usage = shutil.disk_usage(entry['path'])
+        except (OSError, ValueError) as exc:
+            result['error'] = str(exc)
+            continue
+        if usage.total <= 0:
+            continue
+        pct = (usage.used / usage.total) * 100.0
+        used = Decimal(usage.used) * 100
+        total = Decimal(usage.total)
+        if used >= Decimal(str(entry['critical_pct'])) * total:
+            level = 'critical'
+        elif used >= Decimal(str(entry['warn_pct'])) * total:
+            level = 'warn'
+        else:
+            level = 'ok'
+        result.update(status='ok', level=level, used_pct=pct, used_bytes=usage.used,
+                      total_bytes=usage.total, free_bytes=usage.free)
+        if level in ('warn', 'critical') and entry['scan_dir']:
+            _scan_disk_dirs(result)
+    return results
+
+
+def _disk_label(value, limit=80):
+    text = ''.join(c if c.isprintable() else repr(c)[1:-1] for c in value)
+    if len(text) <= limit:
+        return text
+    return text[:limit // 2] + '…' + text[-(limit // 2 - 1):]
+
+
+def _disk_details(alerts):
+    """Yield optional fragments in priority order, with the alert each belongs to."""
+    for i, result in enumerate(alerts):
+        if result['scan_timed_out'] or result['scan_error']:
+            yield i, '\n    ' + t('review.disk-scan-fallback', path=_disk_label(result['scan_dir']))
+    for i, result in enumerate(alerts):
+        for j, directory in enumerate(result['top_dirs']):
+            item = f"{_disk_label(directory['name'], 40)} ({directory['human']})"
+            if j == 0:
+                yield i, '\n    ' + t('review.disk-top', path=_disk_label(result['scan_dir']), dirs=item)
+            else:
+                yield i, ', ' + item
+
+
+def disk_summary(results, *, max_chars=520):
+    """Budget the rendered section, including its heading and bullet prefixes."""
+    alerts = sorted((r for r in results if r['level'] in ('critical', 'warn')),
+                    key=lambda r: r['level'] != 'critical')
+    if not alerts:
+        return []
+    remaining = max_chars - len(t('review.disk'))
+    bullet = len('\n  - ')
+    cleanup = ' ' + t('review.disk-cleanup') if alerts[0]['level'] == 'critical' else ''
+    lines = []
+    sizes = []
+    for result in alerts:
+        level = result['level']
+        line = t(f'review.disk-{level}', path=_disk_label(result['path']), pct=result['used_pct'],
+                 threshold=result[f'{level}_pct'])
+        cost = bullet + len(line) + (0 if lines else len(cleanup))
+        if cost > remaining:
+            break
+        lines.append(line)
+        remaining -= cost
+        sizes.append(f" ({_disk_size(result['used_bytes'])} / {_disk_size(result['total_bytes'])})")
+
+    # Drop byte counts before dropping any alert. Reserve a link for omitted details.
+    missing = len(alerts) - len(lines)
+    extras = [] if missing else list(_disk_details(alerts))
+    size_chars = sum(map(len, sizes))
+    detail_chars = sum(len(text) for _, text in extras)
+    if (missing or size_chars + detail_chars > remaining or any('…' in line for line in lines)
+            or any('…' in text for _, text in extras)):
+        while True:
+            note = t('review.disk-more', n=missing) if missing else t('review.disk-details')
+            if bullet + len(note) <= remaining:
+                lines.append(note)
+                remaining -= bullet + len(note)
+                break
+            if not lines:
+                count = f'+{missing}'
+                return [count] if bullet + len(count) <= remaining else []
+            remaining += bullet + len(lines.pop())
+            if not lines:
+                remaining += len(cleanup)
+            missing += 1
+
+    if not missing and size_chars <= remaining:
+        for i, size in enumerate(sizes):
+            lines[i] += size
+        remaining -= size_chars
+    if missing < len(alerts):
+        lines[0] += cleanup
+    if missing:
+        return lines
+    for i, text in extras:
+        if len(text) > remaining:
+            break
+        lines[i] += text
+        remaining -= len(text)
+    return lines
+
+
 def review_text(r):
     parts = [t('daily.review')]
-    for key in ('norms', 'global', 'seats', 'inbox', 'friction', 'lookback'):
+    if r.get('disk'):
+        parts.append(t('review.disk') + ''.join(f'\n  - {line}' for line in r['disk']))
+    keys = ['norms', 'global', 'seats', 'inbox', 'friction', 'lookback']
+    if r.get('disk') and r.get('friction'):
+        # Keep both signals ahead of unbounded findings in the 1500-character inbox.
+        keys.remove('friction')
+        keys.insert(0, 'friction')
+    for key in keys:
         rows = r.get(key) or []
-        limit = 6 if key == 'friction' else 15
-        parts.append(t(f'review.{key}', n=len(rows)) + (''.join(f'\n  - {x}' for x in rows[:limit]) if rows else ' ' + t('review.clean')))
+        heading = t(f'review.{key}', n=len(rows))
+        rows = rows[:6] if key == 'friction' else rows[:15]
+        if key == 'friction' and rows and r.get('disk'):
+            # A single unbounded error key must not hide the other signal types.
+            space = 1500 - len('\n'.join(parts + [heading])) - len('\n  - ') * len(rows)
+            if sum(map(len, rows)) > space:
+                width = max(1, space // len(rows))
+                rows = [row if len(row) <= width else row[:width - 1] + '…' for row in rows]
+        parts.append(heading + (''.join(f'\n  - {x}' for x in rows) if rows else ' ' + t('review.clean')))
     if r.get('promote'):
         parts.append(t('review.promote', names=', '.join(r['promote'][:10])))
     return '\n'.join(parts)
@@ -522,6 +759,9 @@ def run(weekly_day=0):
     govern.prune_inbox()
     memory_verify = []
     r = review(memory_verify)
+    disk_watch = check_disk_watch()
+    if disk_watch:
+        r['disk'] = disk_summary(disk_watch)
     rows += UNAPPROVED  # verify commands in memory wait for the same approval
     unapproved = [x for x in rows if x['state'] == 'unapproved']
     unapproved_id = ''
@@ -547,6 +787,7 @@ def run(weekly_day=0):
     last = store.read_json(store.state('daily.json'), {})
     result = {'checked': store.now(), 'read_from_unix': LOOKBACK.get('until'), 'run': time.time(),
               'todo': rows, 'memory_verify': memory_verify, 'selftest': fails, 'review': r,
+              'disk_watch': disk_watch,
               'friction': FRICTION.get('data', {}), 'zero_hit_rules': FRICTION.get('zero_hit_rules', []),
               'digest_unix': last.get('digest_unix', 0)}
     store.write_json(store.state('daily.json'), result)  # saved first: nothing below can lose today's results
