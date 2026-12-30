@@ -38,12 +38,14 @@ def store_findings(d, label, verify_audit=None):
     lines += [f'{label}: {x}' for x in errors]
     lines += [f'{label}: {x}' for x in warnings if 'reads like a rule' in x or '像一条规则' in x]
     lines += [f'{label}: ' + t('memory.expired', f=p.name, date=date) for p, date in memory.expired(d)]
-    seat = memory.seat_of_home(Path(d).parent) if not memory.is_global(d) else ''
+    global_store = memory.is_global(d)
+    seat = '' if global_store else memory.seat_of_home(Path(d).parent)
     for p, cmd in memory.verify_commands(d):
         title = f'{label}/{p.name}'
         source = todo.approval_source(cmd)
         if not source:
-            UNAPPROVED.append(dict(title=title, output=cmd[:200], cmd=cmd, state='unapproved', seat=seat))
+            UNAPPROVED.append(dict(title=title, output=cmd[:200], cmd=cmd, state='unapproved', source='memory',
+                                   seat='' if global_store else seat or Path(d).parent.name))
             continue
         code, out = todo.run_verify(cmd, seat)
         if verify_audit is not None:
@@ -769,8 +771,16 @@ def run(weekly_day=0):
         commands = sorted((x['title'], x.get('cmd') or x['output']) for x in unapproved)
         fingerprint = hashlib.sha256(json.dumps(commands).encode()).hexdigest()
         command_digests = sorted(hashlib.sha256(json.dumps(command).encode()).hexdigest() for command in commands)
+        opening = t('daily.unapproved') + '\n'
+        actual_pending = todo.pending()
+        shown = {(x.get('cmd') or x['output']).strip(' \t') for x in unapproved}
+        pending_id = todo.list_id(actual_pending) if actual_pending and set(actual_pending) == shown else None
+        # A shortened command is only a preview. Keep the confirmation with the complete list.
+        preview = None
+        if any(x.get('cmd') and 'output' in x and x['cmd'] != x['output'] for x in unapproved):
+            preview = opening + todo.format_unapproved_summary(unapproved, pending_id=pending_id, preview=True)
         unapproved_id = govern.add(
-            'unapproved', t('daily.unapproved') + ''.join(f"\n- {x['title']}: {x['output']}" for x in unapproved),
+            'unapproved', opening + todo.format_unapproved_summary(unapproved, pending_id=pending_id), preview=preview,
             dedupe='unapproved', fingerprint=fingerprint, command_digests=command_digests,
         )
     catalog = rules.all_rules(domains=rules.active_domains())

@@ -1175,30 +1175,41 @@ def _verify_args(name, args):
     return True
 
 
-def _verify_simple_command(c, first):
-    if not c.argv or c.opaque or c.bodies or c.name not in SAFE_READONLY_VERIFY_COMMANDS:
-        return False
+def _simple_verify_rejection(c, first):
+    for op, target in c.redirects:
+        if (op, target) not in _VERIFY_REDIRECTS or getattr(target, 'process', False):
+            return 'disallowed_operator', op.lstrip('0123456789')
+    if c.opaque or c.bodies:
+        return 'shell_expansion', 'substitution'
+    if not c.argv:
+        return 'syntax_error', 'empty command'
     if c.original != c.argv and not (first == '!' and c.original == ['!', *c.argv]):
-        return False
+        return 'disallowed_command', c.name
+    if c.name not in SAFE_READONLY_VERIFY_COMMANDS:
+        if INTERPRETERS.fullmatch(c.name) or c.name in SHELLS or c.name in ('awk', 'sed'):
+            return 'inline_interpreter', c.name
+        return 'disallowed_command', c.name
     prog = c.argv[0]
     if '/' in prog and prog not in (f'/bin/{c.name}', f'/usr/bin/{c.name}'):
-        return False
-    if any((op, target) not in _VERIFY_REDIRECTS or getattr(target, 'process', False)
-           for op, target in c.redirects):
-        return False
-    return _verify_args(c.name, c.argv[1:])
+        return 'disallowed_command', c.name
+    if not _verify_args(c.name, c.argv[1:]):
+        return 'disallowed_flag_or_arg', c.name
+    return None
 
 
-def safe_readonly_verify(cmd):
-    """Accept only static, simple commands suitable for opt-in unattended verification."""
-    if not isinstance(cmd, str) or not cmd.strip() or any(ch in cmd for ch in ('\n', '\r', '\0', '$', '`', '<(', '>(')):
-        return False
+def _verify_rejection(cmd):
+    """The single decision for unattended checks. Keep operands and script text out of diagnostics."""
+    if not isinstance(cmd, str) or not cmd.strip() or any(ch in cmd for ch in ('\n', '\r', '\0')):
+        return 'invalid_command', 'command'
+    for marker in ('$', '`', '<(', '>('):
+        if marker in cmd:
+            return 'shell_expansion', marker
     try:
         tokens, substitutions, bodies = _lex(cmd)
     except ValueError:
-        return False
+        return 'syntax_error', 'quoting'
     if substitutions or bodies:
-        return False
+        return 'shell_expansion', 'substitution'
     # Keep the raw start of each segment. A quoted "!" is a command, not negation.
     starts = [0]
     for i, token in enumerate(tokens):
@@ -1207,15 +1218,40 @@ def safe_readonly_verify(cmd):
             if word in _VERIFY_SEPARATORS:
                 starts.append(i + 1)
             elif word not in ('>', '>&'):
-                return False
+                return 'disallowed_operator', word
         elif word in ('((', '[['):
-            return False
-        elif word != '[' and any(ch in '*?[{' and not quoted for ch, quoted in zip(word, word.quoted)):
-            return False  # expansion could introduce options or additional operands
+            return 'disallowed_operator', word
+        elif word != '[':
+            for ch, quoted in zip(word, word.quoted):
+                if ch in '*?[{' and not quoted:
+                    return 'unquoted_glob', ch
     parsed = commands(cmd, descend=False)
     if len(parsed) != len(starts):
-        return False  # the general parser skips empty segments
-    return all(_verify_simple_command(c, cmd[tokens[i].start:tokens[i].end]) for c, i in zip(parsed, starts))
+        return 'syntax_error', 'empty segment'
+    for c, i in zip(parsed, starts):
+        reason = _simple_verify_rejection(c, cmd[tokens[i].start:tokens[i].end])
+        if reason:
+            return reason
+    return None
+
+
+def safe_readonly_verify(cmd):
+    """Accept only static, simple commands suitable for opt-in unattended verification."""
+    return _verify_rejection(cmd) is None
+
+
+def explain_verify_rejection(cmd):
+    """Explain a static check without running the command or echoing its arguments."""
+    from . import redact
+    from .i18n import t
+    reason = _verify_rejection(cmd)
+    if reason is None:
+        return None
+    code, detail = reason
+    if code == 'disallowed_command':
+        detail = redact.clean(detail, 48) if re.fullmatch(r'[a-zA-Z][\w.+-]{0,47}', detail) else 'command'
+    return dict(code=code, detail=detail, risk=t(f'verify.{code}.risk'),
+                suggestion=t(f'verify.{code}.suggestion'))
 
 
 # ------------------------------------------------------------------ what a command does

@@ -151,6 +151,7 @@ class VerifyCommands(unittest.TestCase):
         for cmd in commands:
             with self.subTest(cmd=cmd):
                 self.assertIs(shell.safe_readonly_verify(cmd), expected)
+                self.assertIs(shell.explain_verify_rejection(cmd) is None, expected)
 
     def test_static_commands(self):
         self.check_commands(True,

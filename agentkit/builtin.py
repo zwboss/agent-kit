@@ -25,6 +25,160 @@ def write(path, text='', **ctx):
     return dict({'event': 'before_tool', 'tool': tool('Write', 'write', paths=[path], text=text)}, **ctx)
 
 
+def _original_edits(text, edits):
+    """Resolve chunks against the original so a replacement cannot become another chunk's target."""
+    changes = []
+    offsets = [0]
+    if any('start_line' in e or 'end_line' in e for e in edits):
+        offsets.extend(m.end() for m in re.finditer('\n', text))
+    for edit in edits:
+        old = edit['old']
+        first, last = edit.get('start_line', 1), edit.get('end_line', len(offsets))
+        if first > len(offsets) or first > last:
+            return None
+        lo, hi = offsets[first - 1], offsets[last] if last < len(offsets) else len(text)
+        start = text.find(old, lo, hi)
+        if start < 0:
+            return None
+        while start >= 0:
+            end = start + len(old)
+            changes.append((start, end, edit['new']))
+            if not edit.get('replace_all'):
+                break
+            start = text.find(old, end, hi)
+    parts, offset = [], 0
+    for start, end, new in sorted(changes):
+        if start < offset:
+            return None
+        parts.extend((text[offset:start], new))
+        offset = end
+    return ''.join(parts) + text[offset:]
+
+
+def _patch_preview(path, patch):
+    """Match each update hunk, including its context, in order in the original file."""
+    if patch is None or 'hunks' not in patch:
+        return None if patch is None else patch['text']
+    try:
+        current = store.expand_path(path).read_text()
+    except (OSError, UnicodeError):
+        return patch['text']
+    lines = current.splitlines()
+    result, offset = [], 0
+    for hunk in patch['hunks']:
+        old, new = hunk['old'], hunk['new']
+        start = offset if old else len(lines)
+        if hunk.get('anchor'):
+            for i in range(offset, len(lines)):
+                if lines[i].strip() == hunk['anchor']:
+                    start = i + 1
+                    break
+            else:
+                return patch['text']
+        last = len(lines) - len(old)
+        if hunk.get('eof') and last >= start and lines[last:] == old:
+            start = last
+        while start + len(old) <= len(lines) and old and (
+                lines[start] != old[0] or lines[start:start + len(old)] != old):
+            start += 1
+        if start + len(old) > len(lines):
+            return patch['text']
+        result.extend(lines[offset:start])
+        result.extend(new)
+        offset = start + len(old)
+    result.extend(lines[offset:])
+    return '\n'.join(result) + ('\n' if result and current.endswith('\n') else '')
+
+
+def merged_write_text(path, tl):
+    """Preview the resulting file without writing. Fall back to the tool text on a missing target."""
+    if tl.get('delete_only'):
+        return None
+    if 'file_patches' in tl:
+        target = store.expand_path(path).resolve()
+        for p, patch in zip(tl['paths'], tl['file_patches']):
+            if store.expand_path(p).resolve() == target:
+                if patch and 'source_index' in patch:
+                    p = tl['paths'][patch['source_index']]
+                return _patch_preview(p, patch)
+        return None
+    text = tl.get('text', '')
+    edits = tl.get('edits') or []
+    if tl.get('edit_path_indices'):
+        target = store.expand_path(path).resolve()
+        edits = [e for e, i in zip(edits, tl['edit_path_indices']) if store.expand_path(tl['paths'][i]).resolve() == target]
+        if not edits:
+            return None
+        text = '\n'.join(e['new'] for e in edits)
+    if not edits and tl.get('old'):
+        edits = [dict(old=tl['old'], new=text)]
+    if not edits and not tl.get('append'):
+        return text
+    try:
+        current = store.expand_path(path).read_text()
+    except (OSError, UnicodeError):
+        return text
+    if not edits:
+        return current + text
+    if any(not e.get('old') for e in edits):
+        return text
+    bounded = any('start_line' in e or 'end_line' in e for e in edits)
+    chunks = tl.get('name') in ('edit_file', 'multi_replace_file_content', 'replace_file_content')
+    if bounded or (len(edits) > 1 and chunks):
+        merged = _original_edits(current, edits)
+        if merged is not None:
+            return merged
+        if bounded:
+            return current  # Never retry a line-bounded edit against the whole file.
+    for edit in edits:
+        if edit['old'] not in current:
+            return text
+        current = current.replace(edit['old'], edit['new'], -1 if edit.get('replace_all') else 1)
+    return current
+
+
+def _verify_writes(e, feature):
+    tl = e.get('tool') or {}
+    if (tl.get('kind') != 'write' or config.policy().get(config.STRICT_READONLY_MEMORY_VERIFY) is not True
+            or not config.feature(feature)):
+        return
+    from . import memory, todo
+    for p in dict.fromkeys(tl.get('paths', [])):
+        if feature == 'memory':
+            if Path(p).suffix != '.md' or Path(p).name == 'MEMORY.md' or memory.store_of(p) is None:
+                continue
+        elif not todo.is_todo_file(p):
+            continue
+        merged = merged_write_text(p, tl)
+        if merged is not None:
+            yield p, merged
+
+
+def memory_verify_readonly(e, ctx):
+    from . import front, todo
+    errors = []
+    for path, text in _verify_writes(e, 'memory'):
+        cmd = front.flat(front.parse(text)[0]).get('verify')
+        if isinstance(cmd, str) and cmd.strip():
+            issue = todo.readonly_verify_issue(cmd)
+            if issue:
+                errors.append(f'{Path(path).name} — {issue}')
+    return '\n'.join(errors)
+
+
+def todo_verify_readonly_warn(e, ctx):
+    from . import todo
+    warnings = []
+    for path, text in _verify_writes(e, 'todo'):
+        for item in todo.parse_lines(path, text.splitlines()):
+            cmd = item.get('verify')
+            if cmd and shell.is_command(cmd):
+                issue = todo.readonly_verify_issue(cmd)
+                if issue:
+                    warnings.append(f"todo.md:{item['line']} — {issue}")
+    return '\n'.join(warnings)
+
+
 def cmd_of(e):
     tl = e.get('tool') or {}
     return tl.get('command', '') if tl.get('kind') == 'shell' else ''
@@ -1864,6 +2018,12 @@ RULES = [
         reversible='no: the running copy reads shifted bytes', evidence='a queued job failed after its script was edited in place',
         detect='the edited .sh appears in the process list'),
         examples=[(write('/tmp/agent-kit-selftest-running.sh'), 'block'), (write('/tmp/not-running.py'), 'pass')]),
+    Rule('AK-memory-verify-readonly', ['before_tool'], memory_verify_readonly, fields=F(
+        reversible='yes', evidence='unapproved scripts in memory wait for manual approval',
+        detect='check the resulting memory entry against the static read-only allowlist')),
+    Rule('AK-todo-verify-readonly-warn', ['before_tool'], todo_verify_readonly_warn, action='remind', fields=F(
+        reversible='yes', evidence='to-do checks may need explicit approval',
+        detect='suggest read-only alternatives for pending to-do checks')),
     Rule('AK-internal-files', ['before_tool'], internal_files, fields=F(
         reversible='yes, but a hand-edited pause or approval bypasses the checks that guard it',
         evidence='review: state/ and config.json could be written directly', detect='writes into state/, config.json or .git/'),
@@ -1972,9 +2132,21 @@ RULES = [
 
 def dynamic_examples():
     """Examples that depend on the data directory or a seat context, built when the self-test runs."""
+    from . import todo
     h = store.home()
     gov = str(h / 'policy.json')
+    note = str(h / 'global' / 'memory' / 'sample.md')
+    tasks = str(h / 'seats' / 'sample' / 'todo.md')
+    check = 'ls *.json'
+    strict = config.policy().get(config.STRICT_READONLY_MEMORY_VERIFY) is True and todo.approval_source(check) != 'manual'
     return {
+        'AK-memory-verify-readonly': [
+            (write(note, f'---\nverify: {check}\n---\n'), 'block' if strict and config.feature('memory') else 'pass'),
+            (write(note, '---\nverify: test -f sample\n---\n'), 'pass')],
+        # The example runner checks whether the rule matches, independently of its action.
+        'AK-todo-verify-readonly-warn': [
+            (write(tasks, f'- [ ] sample\n  verify: {check}'), 'block' if strict and config.feature('todo') else 'pass'),
+            (write(tasks, '- [ ] sample\n  verify: test -f sample'), 'pass')],
         'AK-internal-files': [(write(str(h / 'state' / 'paused.json')), 'block'),
                               (sh(f'agent-kit status > {h}/state/paused.json'), 'block'),
                               (sh(f"echo '{{}}' > {h}/config.json"), 'block'),

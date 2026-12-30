@@ -213,6 +213,14 @@ def approved(cmd):
     return bool(approval_source(cmd))
 
 
+def readonly_verify_issue(cmd):
+    """Explain an out-of-policy check unless the user approved this exact command."""
+    diag = shell.explain_verify_rejection(cmd)
+    if diag and approval_source(cmd) != 'manual':
+        return f"verify [{diag['code']}] {diag['detail']} — {diag['risk']} {diag['suggestion']}"
+    return ''
+
+
 def approve(cmd):
     digest = _command_digest(cmd)
     with store.update_json(store.path('config.json')) as c:
@@ -259,6 +267,66 @@ def pending():
             if not approved(cmd) and normalized not in out:
                 out.append(normalized)
     return out
+
+
+def pending_items():
+    """Keep each source for display, even when several entries share one approval."""
+    from . import memory
+    out = []
+    for f in all_files():
+        seat = seat_of_file(f) or f.parent.name
+        for it in parse(f):
+            if it.get('verify') and shell.is_command(it['verify']) and not approved(it['verify']):
+                out.append(dict(cmd=it['verify'], seat=seat, source='todo', title=it['title']))
+    for d in memory.all_stores():
+        seat = '' if memory.is_global(d) else memory.seat_of_home(d.parent) or d.parent.name
+        for p, cmd in memory.verify_commands(d):
+            # Quoted memory fields can retain padding stripped by the to-do parser.
+            normalized = cmd.strip(' \t')
+            if not approved(cmd):
+                out.append(dict(cmd=normalized, seat=seat, source='memory', title=p.name))
+    return out
+
+
+def format_unapproved_summary(entries, *, pending_id=None, preview=False):
+    """Group source entries for review. The confirmation names the distinct normalized commands."""
+    from . import seats
+    groups, commands = {}, set()
+    registry = seats.registry()['seats']
+    for entry in entries:
+        cmd = entry.get('cmd') or entry['output']
+        commands.add(cmd.strip(' \t'))
+        seat = entry.get('seat') or ''
+        scope = 'seat' if seat or entry.get('source') == 'todo' else 'global'
+        diag = shell.explain_verify_rejection(cmd)
+        code = diag['code'] if diag else 'readonly_pending_approval'
+        shown = entry.get('output', cmd) if preview else cmd
+        _, items = groups.setdefault((scope, seat, code), (diag, []))
+        items.append((entry.get('title'), shown))
+    lines = []
+    for (scope, seat, code), (diag, items) in groups.items():
+        label = t('verify.global')
+        if scope == 'seat':
+            label = seats.label(seat, registry) if ':' in seat else seat
+            if label == t('verify.global'):
+                label = t('verify.seat', seat=label)
+        lines.append(t('verify.group', seat=label, code=code, n=len(items)))
+        lines.append(diag['risk'] if diag else t('verify.readonly_pending_approval.risk'))
+        lines.append(diag['suggestion'] if diag else t('verify.readonly_pending_approval.suggestion'))
+        for title, cmd in items:
+            if title:
+                lines.append(f'  {title}')
+            first, *rest = re.split(r'\r\n?|\n', cmd)
+            lines.append(f'  - {first}')
+            lines.extend(f'    | {line}' for line in rest)
+        lines.append('')
+    if preview:
+        lines.append(t('verify.preview'))
+    if not pending_id:
+        lines.append(t('verify.inspect'))
+    elif commands and not preview:
+        lines.append(t('verify.confirm', id=pending_id, n=len(commands)))
+    return '\n'.join(lines)
 
 
 def all_files():
@@ -327,7 +395,7 @@ def check_all(seats=None):
         for it in parse(f):
             key = hashlib.sha1(f"{f}|{it['title']}".encode()).hexdigest()[:16]
             first = seen.setdefault(key, time.time())
-            base = dict(file=str(f), seat=seat, title=it['title'][:120], waiting=bool(it.get('waiting')))
+            base = dict(file=str(f), seat=seat, source='todo', title=it['title'][:120], waiting=bool(it.get('waiting')))
             due = parse_due(it['due']) if 'due' in it else None
             if 'due' in it and due is None:
                 message = t('todo.bad-date', f=f'{f.parent.name}/todo.md', line=it['line'])
@@ -337,7 +405,8 @@ def check_all(seats=None):
             elif it.get('verify'):
                 source = approval_source(it['verify'])
                 if not source:
-                    rows.append(dict(base, state='unapproved', output=it['verify'][:200], cmd=it['verify']))
+                    rows.append(dict(base, seat=seat or f.parent.name, state='unapproved',
+                                     output=it['verify'][:200], cmd=it['verify']))
                     continue
                 code, out = run_verify(it['verify'], seat)
                 state = 'error' if code != 0 else 'open' if out == it.get('open_if', '') else 'changed'

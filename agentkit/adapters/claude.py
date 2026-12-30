@@ -32,6 +32,10 @@ def to_tool(name, inp, cwd=''):
             text = '\n'.join(e.get('new_string', '') for e in inp.get('edits', []) if isinstance(e, dict))
         t = tool(name, 'write', paths=[inp.get('file_path') or inp.get('notebook_path') or ''], text=text)
         t['old'] = inp.get('old_string') or ''
+        if name in ('Edit', 'MultiEdit'):
+            edits = [inp] if name == 'Edit' else inp.get('edits', [])
+            t['edits'] = [dict(old=e.get('old_string', ''), new=e.get('new_string', ''),
+                               replace_all=e.get('replace_all') is True) for e in edits if isinstance(e, dict)]
         return t
     if name in READ:
         base = inp.get('file_path') or inp.get('path') or ''

@@ -56,6 +56,36 @@ def to_tool(call):
         tl = tool(name, 'write', paths=paths, text=text)
         if name == 'delete_file':
             tl['delete_only'] = True
+        if name == 'write_file' and args.get('Append') is True:
+            tl['append'] = True
+        if name in ('edit_file', 'replace_file_content', 'multi_replace_file_content'):
+            edits, indices = [], []
+            chunks = [args]
+            for key in ('ReplacementChunks', 'Edits'):
+                if isinstance(args.get(key), list):
+                    chunks.extend(c for c in args[key] if isinstance(c, dict))
+            for chunk in chunks:
+                old = chunk.get('TargetContent', chunk.get('Target'))
+                new = chunk.get('ReplacementContent', chunk.get('Replacement'))
+                if isinstance(old, str) and isinstance(new, str):
+                    flags = ('ReplaceAll', 'AllowMultiple', 'replace_all')
+                    options = chunk if any(k in chunk for k in flags) else args
+                    replace_all = any(options.get(k) is True for k in flags)
+                    if name == 'edit_file' and not any(k in options for k in flags):
+                        replace_all = True
+                    edit = dict(old=old, new=new, replace_all=replace_all)
+                    for key, field in (('StartLine', 'start_line'), ('EndLine', 'end_line')):
+                        line = chunk.get(key, args.get(key))
+                        if type(line) is int and line > 0:
+                            edit[field] = line
+                    edits.append(edit)
+                    # Indices survive path normalization against the session's working directory.
+                    target = chunk.get('TargetFile')
+                    indices.append(tl['paths'].index(str(target)) if str(target) in tl['paths'] else 0)
+            if edits:
+                tl['edits'] = edits
+                if len(set(tl['paths'])) > 1:
+                    tl['edit_path_indices'] = indices
         return tl
     if re.search(r'view|read|list|grep|find|search', name):
         return tool(name, 'read', paths=paths)

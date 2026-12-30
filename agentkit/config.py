@@ -18,6 +18,7 @@ PACKS = store.REPO / 'policy' / 'packs'
 LANGUAGE_VALUES = ('', 'auto', 'zh', 'en')
 EXPLICIT_LANGUAGES = ('zh', 'en')
 AUTO_APPROVE_READONLY_VERIFY = 'auto_approve_readonly_verify'
+STRICT_READONLY_MEMORY_VERIFY = 'strict_readonly_memory_verify'
 RULE_ACTIONS = ('block', 'remind', 'trial', 'off')
 SCOPE_LISTS = ('seats', 'except_seats', 'tags', 'except_tags')
 RULE_SCOPE = SCOPE_LISTS + ('permission', 'min_tier')
@@ -161,6 +162,8 @@ def rule_overrides(value):
             bad.append((key, '', 'mapping of override fields'))
             continue
         fields = list(rule_field_problems(override))
+        if rule == 'AK-todo-verify-readonly-warn' and override.get('action') == 'block':
+            fields.append(('action', 'remind, trial or off'))
         fields.extend((field, 'one of action, ' + ', '.join(RULE_SCOPE))
                       for field in override if field not in (*RULE_SCOPE, 'action'))
         if fields:
@@ -398,15 +401,16 @@ def policy():
     if type(lang) is not str or lang not in LANGUAGE_VALUES:
         warnings.append(t('policy.bad-override', key='language', field='language', expected='one of "", auto, zh, en'))
         del user['language']
-    option = AUTO_APPROVE_READONLY_VERIFY
-    if option in user and type(user[option]) is not bool:
-        warnings.append(t('policy.bad-override', key=option, field=option, expected='bool'))
-        del user[option]
+    verify_options = (AUTO_APPROVE_READONLY_VERIFY, STRICT_READONLY_MEMORY_VERIFY)
+    for option in verify_options:
+        if option in user and type(user[option]) is not bool:
+            warnings.append(t('policy.bad-override', key=option, field=option, expected='bool'))
+            del user[option]
     for directory in pack_dirs(user.get('packs', merged.get('packs', [])), warnings):
         settings = directory / 'settings.json'
         try:
             values = decode_policy(settings.read_text())
-            for user_only in (option, 'language', 'direct_peers', 'disk_watch'):
+            for user_only in (*verify_options, 'language', 'direct_peers', 'disk_watch'):
                 if user_only in values:
                     warnings.append(t('policy.user-only', pack=directory.name, key=user_only))
                     del values[user_only]

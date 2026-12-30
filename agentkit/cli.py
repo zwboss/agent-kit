@@ -298,6 +298,21 @@ def cmd_propose(a):
     return 0
 
 
+def _approval_reminder(text):
+    """Check the stored footer in either language, even after a language change."""
+    from .i18n import M
+    now = todo.pending()
+    body, _, footer = text.rpartition('\n')
+    template = next((s for s in M['verify.confirm'] if footer.startswith(s.partition('{id}')[0])), None)
+    if now and (not template or footer == template.format(id=todo.list_id(now), n=len(now))):
+        return text
+    history = body if template else text
+    first, _, rest = history.partition('\n')
+    if first in M['daily.unapproved']:
+        history = rest
+    return t('verify.stale' if now else 'verify.empty') + '\n' + history
+
+
 def cmd_inbox(a, *, reg=None, recovery=False):
     actor = caller(saved_only=recovery)
     if a.action in (None, 'list', 'show'):
@@ -321,6 +336,9 @@ def cmd_inbox(a, *, reg=None, recovery=False):
         return 0
     if a.action == 'show':
         it = next((x for x in govern.inbox()['items'] if x['id'] == a.id and visible(x)), None)
+        if it and it['kind'] == 'unapproved':
+            it = it.copy()
+            it['text'] = _approval_reminder(it.pop('full_text', it['text']))
         print(json.dumps(it, ensure_ascii=False, indent=1) if it else t('inbox.no-item', id=a.id))
         return 0 if it else 1
     if a.action in ('close', 'escalate'):
@@ -776,8 +794,12 @@ def cmd_todo(a):
     if a.action == 'pending':
         seats._require(observer, 'govern', reg=reg)
         now = todo.pending()
-        for c in now:
-            print(f'- {c}')
+        if now:
+            entries = todo.pending_items()
+            if {item['cmd'] for item in entries} != set(now):
+                print(t('todo.list-changed'))
+                return 1
+            print(todo.format_unapproved_summary(entries, pending_id=todo.list_id(now)))
         print(t('todo.list-id', id=todo.list_id(now), n=len(now)))
         return 0
     if a.action == 'revoke':  # taking an approval back needs no quote: it only removes a permission

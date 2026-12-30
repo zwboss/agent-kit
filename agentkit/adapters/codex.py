@@ -3,7 +3,7 @@ rejected), so every reply uses only the keys of Codex's hook output schema."""
 import json
 import os
 
-from . import claude, patch_paths, shell_exit_code, shell_text, tool
+from . import PATCH_FILE, PATCH_MOVE, claude, patch_paths, shell_exit_code, shell_text, tool
 
 
 def patch_lines(patch):
@@ -17,6 +17,40 @@ def patch_lines(patch):
         elif line.startswith('-'):
             removed.append(line[1:])
     return '\n'.join(added), '\n'.join(removed)
+
+
+def file_patches(patch):
+    """Keep previews in patch_paths order so relative paths can be normalized later."""
+    headers = list(PATCH_FILE.finditer(patch))
+    files, moves = [], []
+    for i, header in enumerate(headers):
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(patch)
+        body = patch[header.end():end]
+        if header[0].startswith('*** Delete'):
+            files.append(None)
+            continue
+        preview = dict(text=patch_lines(body)[0])
+        if header[0].startswith('*** Update'):
+            hunks = [dict(old=[], new=[])]
+            for line in body.splitlines():
+                if line.startswith('@@'):
+                    hunks.append(dict(old=[], new=[], anchor=line[2:].strip()))
+                elif line == '*** End of File':
+                    hunks[-1]['eof'] = True
+                elif line.startswith((' ', '-', '+')):
+                    if line[0] != '+':
+                        hunks[-1]['old'].append(line[1:])
+                    if line[0] != '-':
+                        hunks[-1]['new'].append(line[1:])
+            preview['hunks'] = [h for h in hunks if h['old'] or h['new']]
+        if PATCH_MOVE.search(body):
+            preview['source_index'] = i
+            moves.append(preview)
+            files.append(None)
+        else:
+            files.append(preview)
+    return files + moves
+
 
 SHELL = ('Bash', 'shell', 'local_shell', 'exec_command', 'unified_exec', 'container.exec')
 
@@ -35,6 +69,7 @@ def to_tool(name, inp, cwd=''):
         added, removed = patch_lines(str(patch))
         t = tool(name, 'write', paths=patch_paths(str(patch)), text=added)
         t['old'] = removed
+        t['file_patches'] = file_patches(str(patch))
         return t
     return claude.to_tool(name, inp, cwd)
 

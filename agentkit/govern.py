@@ -31,7 +31,7 @@ LEAVES = {
 }
 PROTECTED_KEYS = ('strict', 'strict_scope', 'governance_seat', 'permissions', 'inherit_dir_sessions', 'confirm_new_rules',
                   'features', 'ephemeral_env', 'ephemeral_paths', 'read_commands_extra', 'scope_extra', 'delete_extra',
-                  'governance_files_extra', config.AUTO_APPROVE_READONLY_VERIFY)
+                  'governance_files_extra', config.AUTO_APPROVE_READONLY_VERIFY, config.STRICT_READONLY_MEMORY_VERIFY)
 
 
 # ------------------------------------------------------------ inbox
@@ -44,7 +44,7 @@ def inbox():
 
 
 def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', target=None, origin=None,
-        fingerprint='', command_digests=(), reply_to='', return_created=False, notify=True):
+        fingerprint='', command_digests=(), reply_to='', return_created=False, notify=True, preview=None):
     """Return the inbox ID, or (ID, appended) on request. Deferred callers can skip immediate notification."""
     reg = seats.registry()
     origin = seats.domain(seat, session, reg) if origin is None else origin
@@ -55,6 +55,8 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
         route = origin
     else:
         route = 'governance'
+    # Approval lists must show every exact command and the confirmation at the end.
+    stored_text = (preview or text) if kind == 'unapproved' and fingerprint else text[:1500]
     with store.update_json(store.path(*INBOX)) as d:
         if route == origin and origin and not seats.lead_of(origin):
             route = 'governance'  # the domain may have retired while this item was being queued
@@ -93,11 +95,15 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
                             if not only_removed:
                                 it.update(created_unix=time.time(), created=store.now())
                         it['command_digests'] = command_digests
+                        if preview:
+                            it['full_text'] = text
+                        else:
+                            it.pop('full_text', None)
                     if fingerprint:
                         it['fingerprint'] = fingerprint
                     if not only_removed:
                         it['count'] = it.get('count', 1) + 1
-                    it['text'] = text[:1500]
+                    it['text'] = stored_text
                     return (it['id'], False) if return_created else it['id']
         if kind == 'unapproved' and fingerprint:
             for it in reversed(d['items']):
@@ -108,7 +114,7 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
                 break  # a change since the latest reminder is a new approval list
         iid = f"I-{d['next']:04d}"
         d['next'] += 1
-        item = dict(id=iid, kind=kind, text=text[:1500], seat=seat, project=project, ref=ref, dedupe=dedupe,
+        item = dict(id=iid, kind=kind, text=stored_text, seat=seat, project=project, ref=ref, dedupe=dedupe,
                     created=store.now(), created_unix=time.time(), status='open', blocking=kind in BLOCKING,
                     origin_domain=origin, requested_scope=requested, handler=route)
         if session:
@@ -119,6 +125,8 @@ def add(kind, text, seat='', project='', ref='', dedupe='', *, session='', targe
             item['fingerprint'] = fingerprint
             if kind == 'unapproved':
                 item['command_digests'] = command_digests
+                if preview:
+                    item['full_text'] = text
         d['items'].append(item)
     store.commit(f'inbox: {iid} {kind}', 'agent-kit', [store.path(*INBOX), store.path(*ERRORS)])
     if notify and (kind in BLOCKING or kind == 'daily-review' and not seats.reviewer(reg)):

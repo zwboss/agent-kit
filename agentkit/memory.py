@@ -105,7 +105,9 @@ def seat_dir(seat):
 
 
 def seat_of_home(d):
-    return store.read_json(Path(d) / 'seat.json', {}).get('seat', '')
+    meta = store.read_json(Path(d) / 'seat.json', {})
+    seat = meta.get('seat') if isinstance(meta, dict) else None
+    return seat if isinstance(seat, str) else ''
 
 
 def stores(seat=None, domain=''):
@@ -215,6 +217,8 @@ def index(d):
 # ------------------------------------------------------------------ check
 
 def lint(d):
+    from . import todo
+    strict_verify = config.policy().get(config.STRICT_READONLY_MEMORY_VERIFY) is True
     errors, warnings = [], []
     d = Path(d)
     glob = is_global(d)
@@ -241,8 +245,13 @@ def lint(d):
             errors.append(t('memory.no-stale', f=p.name))
         if fm.get('expires') and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(fm['expires'])):
             errors.append(t('memory.bad-date', f=p.name))
-        if fm.get('verify') and not shell.is_command(str(fm['verify'])):
+        cmd = fm.get('verify')
+        if 'verify' in fm and (not isinstance(cmd, str) or (cmd and not shell.is_command(cmd))):
             errors.append(t('memory.verify-not-command', f=p.name))
+        elif strict_verify and cmd:
+            issue = todo.readonly_verify_issue(cmd)
+            if issue:
+                errors.append(f'{p.name} — {issue}')
         if max_desc and len(str(fm.get('description', ''))) > max_desc:
             errors.append(t('memory.long-desc', f=p.name, n=len(str(fm['description'])), cap=max_desc))
         size = len(p.read_text(errors='replace'))
@@ -528,7 +537,7 @@ def verify_commands(d):
     """(entry, command) for the entries whose verify is a command line; a sentence there is a lint error and is
     never listed for approval nor run."""
     return [(p, fm['verify']) for p in notes(d) for fm in [parse(p)[0]]
-            if fm and fm.get('verify') and shell.is_command(str(fm['verify']))]
+            if fm and isinstance(fm.get('verify'), str) and fm['verify'] and shell.is_command(fm['verify'])]
 
 
 def global_rules():
