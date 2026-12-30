@@ -3405,7 +3405,7 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
           PK-subagent-workspace-remind reminds on custom non-readonly subagent.
         - multi-window pack PK-prefer-structured-seat-inspect reminds on tmux capture-pane;
           PK-governance-precheck self-activates only when governance has a reviewer seat and skips reviewer target.
-        - hook.py injects wakeup.source-line-hint ONLY on Antigravity external wakeups (not self_todo).
+        - hook.py injects wakeup.source-line-hint on Antigravity cross-window wakeups only.
         - governance running `agent-kit dispatch` marks touched_rule so editing norms.md + dispatching Hook passes."""
         from agentkit import hook, rules, session
 
@@ -3458,36 +3458,44 @@ class TestTmuxSeatAndDispatch(Home, FakeTmuxMixin):
         _, r_to_rev, _ = rules.run(ev_to_rev, {'seat': gov_seat, 'governance': True, 'registry': reg_with_rev})
         self.assertNotIn('PK-governance-precheck', [r for r, _ in r_to_rev])
 
-        # 3. External native wakeup injects source-line hint on Antigravity (not on self_todo wakeup).
+        # 3. Only cross-window messages should prompt a plain-language summary.
         tr = self.home() / 'brain' / self.lead_sid / '.system_generated' / 'logs' / 'transcript.jsonl'
         tr.parent.mkdir(parents=True, exist_ok=True)
         s = session.load(self.lead_sid)
         s.update(sid=self.lead_sid, seat='name:frontend-lead', prompt='old', last_user_input='old')
         session.save(self.lead_sid, s)
-        dispatch.record_external_wakeup(self.lead_sid, '请查收收件箱任务 N-0999 并按要求执行', ref='N-0999')
-        out_ext, _, _ = hook.handle('antigravity', {
-            'hookEventName': 'PreInvocation', 'conversationId': self.lead_sid,
-            'cwd': str(self.project), 'invocationNum': 0, 'lastUserInput': 'old', 'transcriptPath': str(tr),
-        })
-        ext_msgs = [x['systemMessage']['systemMessage'] for x in json.loads(out_ext)['injectSteps']]
-        self.assertIn(t('wakeup.source-line-hint'), ext_msgs)
-        # Also verify zh rendering of wakeup.source-line-hint.
-        config.set_config(language='zh')
-        dispatch.record_external_wakeup(self.lead_sid, '请查收收件箱任务 N-0998 并按要求执行', ref='N-0998')
-        out_ext_zh, _, _ = hook.handle('antigravity', {
-            'hookEventName': 'PreInvocation', 'conversationId': self.lead_sid,
-            'cwd': str(self.project), 'invocationNum': 0, 'lastUserInput': 'old', 'transcriptPath': str(tr),
-        })
-        self.assertIn('首行注明', out_ext_zh)
 
-        # self_todo wakeup does NOT inject the external sender source-line hint.
-        dispatch.record_external_wakeup(self.lead_sid, '【空闲待办接力】请处理本窗口待办：Task 1', ref='self-todo:1', kind='self_todo')
-        out_self, _, _ = hook.handle('antigravity', {
-            'hookEventName': 'PreInvocation', 'conversationId': self.lead_sid,
-            'cwd': str(self.project), 'invocationNum': 0, 'lastUserInput': 'old', 'transcriptPath': str(tr),
-        })
-        self.assertNotIn('首行注明', out_self)
-        self.assertNotIn('Woken by an external native message', out_self)
+        def wakeup(trigger, **kwargs):
+            dispatch.record_external_wakeup(self.lead_sid, trigger, **kwargs)
+            out, err, code = hook.handle('antigravity', {
+                'hookEventName': 'PreInvocation', 'conversationId': self.lead_sid,
+                'cwd': str(self.project), 'invocationNum': 0, 'lastUserInput': 'old', 'transcriptPath': str(tr),
+            })
+            self.assertEqual(code, 0, err)
+            self.assertEqual(session.load(self.lead_sid)['j']['prompt'], trigger)
+            return [x['systemMessage']['systemMessage'] for x in json.loads(out).get('injectSteps', [])]
+
+        for lang in ('en', 'zh'):
+            with self.subTest(language=lang):
+                config.set_config(language=lang)
+                hint = t('wakeup.source-line-hint')
+                messages = wakeup('请查收收件箱任务 N-0999 并按要求执行', ref='N-0999')
+                self.assertIn(hint, messages)
+                out_ext = '\n'.join(messages)
+                if lang == 'en':
+                    self.assertIn('brief plain-language summary of who sent what update and what you did', hint)
+                    self.assertIn('without stacking internal ticket IDs or seat codes', hint)
+                    self.assertNotIn('ticket ID on the first line', out_ext)
+                    self.assertNotIn('Received <ticket> from <seat>', out_ext)
+                else:
+                    self.assertIn('简短白话说明收到谁的什么进展以及本窗口的处理结果', hint)
+                    self.assertIn('无需在开头堆砌内部单号或英文席位代号', hint)
+                    self.assertNotIn('首行注明', out_ext)
+                    self.assertNotIn('收到 <来源席位> <单号>', out_ext)
+
+                self.assertNotIn(hint, wakeup('【空闲待办接力】请处理本窗口待办：Task 1', kind='self_todo'))
+                self.assertNotIn(hint, wakeup('Task id 1 completed'))
+                self.assertNotIn(hint, wakeup('Background command is still running'))
 
         # 4. Governance running `agent-kit dispatch` marks touched_rule=True.
         s_gov = session.load(self.gov_sid)
