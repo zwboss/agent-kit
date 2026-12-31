@@ -4,6 +4,7 @@ is registered, else governance. Everything it needs is put into one inbox item, 
   disk           configured paths at or above their usage thresholds
   norms          size and cleanliness, items that only exist as text (candidates for a rule), broken rule refs
   global memory  format, expired, failed verify, rules waiting for confirmation, rules that never fire
+  domain memory  format, expired, failed verify, entries that look like rules or to-dos
   seat memory    format, expired, failed verify, entries that look like rules, the same fact in several seats
                  (candidates for global memory)
   look-back      every seat's turns since the last run, from the journal (corrections and standing
@@ -36,20 +37,20 @@ def store_findings(d, label, verify_audit=None):
     memory.index(d)
     errors, warnings = memory.lint(d)
     lines += [f'{label}: {x}' for x in errors]
-    lines += [f'{label}: {x}' for x in warnings if 'reads like a rule' in x or '像一条规则' in x]
+    markers = ('reads like a rule', '像一条规则', 'looks like a to-do', '像一条待办')
+    lines += [f'{label}: {x}' for x in warnings if any(marker in x for marker in markers)]
     lines += [f'{label}: ' + t('memory.expired', f=p.name, date=date) for p, date in memory.expired(d)]
-    global_store = memory.is_global(d)
-    seat = '' if global_store else memory.seat_of_home(Path(d).parent)
+    seat, owner = memory.verify_context(d)
     for p, cmd in memory.verify_commands(d):
         title = f'{label}/{p.name}'
         source = todo.approval_source(cmd)
         if not source:
             UNAPPROVED.append(dict(title=title, output=cmd[:200], cmd=cmd, state='unapproved', source='memory',
-                                   seat='' if global_store else seat or Path(d).parent.name))
+                                   seat=owner))
             continue
         code, out = todo.run_verify(cmd, seat)
         if verify_audit is not None:
-            verify_audit.append(dict(title=title, cmd=cmd, approval=source, code=code, seat=seat))
+            verify_audit.append(dict(title=title, cmd=cmd, approval=source, code=code, seat=owner))
         if code != 0:
             lines.append(f'{label}: ' + t('memory.verify-failed', f=p.name, out=out[-150:]))
     return lines
@@ -231,7 +232,7 @@ FRICTION = {}
 
 
 def review(verify_audit=None):
-    out = {'norms': [], 'global': [], 'seats': [], 'promote': [], 'friction': [], 'lookback': [], 'inbox': []}
+    out = {'norms': [], 'global': [], 'domains': [], 'seats': [], 'promote': [], 'friction': [], 'lookback': [], 'inbox': []}
     if config.feature('norms'):
         out['norms'] += norms.problems(norms.global_file(), 'global')
         cov = norms.coverage()
@@ -257,6 +258,8 @@ def review(verify_audit=None):
             if len(zero_hits) > 5:
                 sample += ', ...'
             out['global'].append(t('review.no-hits-summary', n=len(zero_hits), names=sample))
+        for d in memory.domain_stores():
+            out['domains'] += store_findings(d, f'domain:{d.parent.name}', verify_audit)
         names = Counter()
         for d in memory.all_stores()[1:]:
             seat = memory.seat_of_home(d.parent)
@@ -518,13 +521,15 @@ def review_text(r):
     parts = [t('daily.review')]
     if r.get('disk'):
         parts.append(t('review.disk') + ''.join(f'\n  - {line}' for line in r['disk']))
-    keys = ['norms', 'global', 'seats', 'inbox', 'friction', 'lookback']
+    keys = ['norms', 'global', 'domains', 'seats', 'inbox', 'friction', 'lookback']
     if r.get('disk') and r.get('friction'):
         # Keep both signals ahead of unbounded findings in the 1500-character inbox.
         keys.remove('friction')
         keys.insert(0, 'friction')
     for key in keys:
         rows = r.get(key) or []
+        if key == 'domains' and not rows:
+            continue
         heading = t(f'review.{key}', n=len(rows))
         rows = rows[:6] if key == 'friction' else rows[:15]
         if key == 'friction' and rows and r.get('disk'):
@@ -845,6 +850,7 @@ def run(weekly_day=0):
     prune_prompts()
     session.prune()
     activity.prune()
-    store.commit('daily', 'agent-kit', [store.path('governance')] + [d / 'MEMORY.md' for d in memory.all_stores()])
-    findings = sum(len(r[k]) for k in ('norms', 'global', 'seats'))
+    indexes = [d / 'MEMORY.md' for d in memory.all_stores() + memory.domain_stores()]
+    store.commit('daily', 'agent-kit', [store.path('governance')] + indexes)
+    findings = sum(len(r[k]) for k in ('norms', 'global', 'domains', 'seats'))
     return t('daily.summary', todo=len([x for x in rows if x['state'] != 'open']), memory=findings, fails=len(fails))

@@ -128,6 +128,7 @@ M = {
                                   'Directory scan incomplete for {path}. See state/daily.json for details.'),
     'review.norms': ('规范 {n} 处：', 'Norms, {n} findings:'),
     'review.global': ('全局记忆 {n} 处：', 'Global memory, {n} findings:'),
+    'review.domains': ('领域记忆 {n} 处：', 'Domain memory, {n} findings:'),
     'review.seats': ('各窗口记忆 {n} 处：', 'Seat memory, {n} findings:'),
     'review.friction': ('摩擦信号 {n} 项（完整数据见 state/daily.json）：', 'Friction signals ({n}; full data in state/daily.json):'),
     'review.lookback': ('回看（上次巡检以来各窗口的每一轮，取自工作日志；把该留下的变成记忆、规范或规则）{n} 行：',

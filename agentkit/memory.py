@@ -37,7 +37,8 @@ ALIASES = {'project': 'fact', 'feedback': 'decision'}
 STALE_KEYS = ('verify', 'expires', 'source', 'evidence')
 APPEND = re.compile(r'已改为|改为了|之前是|此前的规则|已被取代|已推翻|superseded|replaces the earlier|previously|no longer applies|'
                     r'was changed to', re.I)
-TODO = re.compile(r'^\s*[-*\s]*\**\s*(Next|TODO|下一步|待办)\**\s*[:：]|\bnext steps?\b|(?-i:\bTODO\b)|待处理|尚未完成', re.I)
+TODO = re.compile(r'^\s*[-*\s]*\**\s*(Next|TODO|下一步|待办)\**\s*[:：]|\bnext steps?\b|(?-i:\bTODO\b)|待处理|尚未完成|'
+                  r'完成后删|待用户确认后|(?<!模)拟落地|(?<!not )\bdelete after\b|\bremove once done\b', re.I)
 CODE = re.compile(r'`[^`]*`')
 DIRECTIVE = re.compile(r'不要|不能|禁止|必须|一律|务必|绝不|\b[Nn]ever\b|\b[Aa]lways\b|\b[Mm]ust\b')
 MENTION = re.compile(r'`([^`\s]{3,120})`|(?<![\w`~%])(~/[\w.@+-]+(?:/[\w.@+-]+)*/?|/[\w.@+-]+(?:/[\w.@+-]+)+/?)')
@@ -120,6 +121,32 @@ def all_stores():
     if root.exists():
         out += sorted(p / 'memory' for p in root.iterdir() if (p / 'memory').is_dir())
     return out
+
+
+def domain_stores():
+    """Existing domain memory directories safe to inspect and index."""
+    from .seats import DOMAIN_ID
+    root = store.path('domains')
+    if root.is_symlink() or not root.is_dir():
+        return []
+    out = []
+    for p in sorted(root.iterdir()):
+        d = p / 'memory'
+        if DOMAIN_ID.fullmatch(p.name) and not p.is_symlink() and not d.is_symlink() and d.is_dir() \
+                and not (d / 'MEMORY.md').is_symlink():
+            out.append(d)
+    return out
+
+
+def verify_context(d):
+    """Return the execution seat and the source shown for approval. Domains have no seat working directory."""
+    if is_global(d):
+        return '', ''
+    domain = domain_memory(d)
+    if domain:
+        return '', f'domain:{domain}'
+    seat = seat_of_home(Path(d).parent)
+    return seat, seat or Path(d).parent.name
 
 
 def owner(path):
@@ -238,10 +265,13 @@ def lint(d):
                 errors.append(t('memory.missing', f=p.name, key=key))
         if fm.get('name') and fm['name'] != p.stem:
             errors.append(t('memory.name-mismatch', f=p.name, name=fm['name']))
-        typ = ALIASES.get(fm.get('type'), fm.get('type'))
-        if typ and typ not in TYPES:
+        typ = fm.get('type', '')
+        if isinstance(typ, str):
+            typ = ALIASES.get(typ, typ)
+        if not isinstance(typ, str) or (typ and typ not in TYPES):
             errors.append(t('memory.bad-type', f=p.name, type=typ, types=', '.join(TYPES)))
-        if not any(fm.get(k) for k in STALE_KEYS) and not (fm.get('fields') or {}).get('evidence'):
+        fields = fm.get('fields')
+        if not any(fm.get(k) for k in STALE_KEYS) and not (isinstance(fields, dict) and fields.get('evidence')):
             errors.append(t('memory.no-stale', f=p.name))
         if fm.get('expires') and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(fm['expires'])):
             errors.append(t('memory.bad-date', f=p.name))

@@ -260,7 +260,7 @@ def pending():
         for it in parse(f):
             if it.get('verify') and shell.is_command(it['verify']) and not approved(it['verify']) and it['verify'] not in out:
                 out.append(it['verify'])
-    for d in memory.all_stores():
+    for d in memory.all_stores() + memory.domain_stores():
         for _, cmd in memory.verify_commands(d):
             # Quoted memory fields can retain padding stripped by the to-do parser.
             normalized = cmd.strip(' \t')
@@ -278,8 +278,8 @@ def pending_items():
         for it in parse(f):
             if it.get('verify') and shell.is_command(it['verify']) and not approved(it['verify']):
                 out.append(dict(cmd=it['verify'], seat=seat, source='todo', title=it['title']))
-    for d in memory.all_stores():
-        seat = '' if memory.is_global(d) else memory.seat_of_home(d.parent) or d.parent.name
+    for d in memory.all_stores() + memory.domain_stores():
+        _, seat = memory.verify_context(d)
         for p, cmd in memory.verify_commands(d):
             # Quoted memory fields can retain padding stripped by the to-do parser.
             normalized = cmd.strip(' \t')
@@ -307,7 +307,7 @@ def format_unapproved_summary(entries, *, pending_id=None, preview=False):
     for (scope, seat, code), (diag, items) in groups.items():
         label = t('verify.global')
         if scope == 'seat':
-            label = seats.label(seat, registry) if ':' in seat else seat
+            label = seats.label(seat, registry) if ':' in seat and not seat.startswith('domain:') else seat
             if label == t('verify.global'):
                 label = t('verify.seat', seat=label)
         lines.append(t('verify.group', seat=label, code=code, n=len(items)))
